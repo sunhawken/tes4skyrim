@@ -9,12 +9,12 @@ See: docs/commentary/asset_convert_creature.md#creature-mesh-merge
 
 import os
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 from asset_convert.nif.nif_flags import NIF_FLAGS
 from asset_convert.character.skin_bone_cap import cap_skin_bones
+from asset_convert.character.skyrim_overrides import SBP_32_BODY
+from asset_convert.sources import source_files
 
 #: Oblivion havok -> game units; the box is written pre-rescale.
 _PILE_HAVOK_SCALE = 7.0
@@ -41,7 +41,7 @@ def _shape_blocks(root):
             if isinstance(b, (NifFormat.NiTriShape, NifFormat.NiTriStrips))]
 
 
-def _append_child(node, child):
+def append_child(node, child):
     """Append `child` to `node`, growing its children array by one."""
     node.num_children += 1
     node.children.update_size()
@@ -104,8 +104,8 @@ def _center_pile_xy(root):
     return True
 
 
-def _pile_box(half, center):
-    """The bhkTransformShape carrying a box of `half` extents at `center`."""
+def box_shape(half, center, axes=((1, 0, 0), (0, 1, 0), (0, 0, 1))):
+    """A bhkTransformShape carrying a box of `half` extents along `axes` (unit columns) at `center`, Oblivion scale."""
     box = NifFormat.bhkBoxShape()
     box.material.material = 0
     box.radius = 1.0
@@ -118,6 +118,9 @@ def _pile_box(half, center):
     xf.unknown_float_1 = 0.1
     xf.shape = box
     xf.transform.set_identity()
+    for col, axis in enumerate(axes):
+        for row in range(3):
+            setattr(xf.transform, f'm_{row + 1}{col + 1}', float(axis[row]))
     xf.transform.m_14 = center[0] / _PILE_HAVOK_SCALE
     xf.transform.m_24 = center[1] / _PILE_HAVOK_SCALE
     xf.transform.m_34 = center[2] / _PILE_HAVOK_SCALE
@@ -138,37 +141,43 @@ def _fit_pile_collision(root):
     half = [(hi[i] - lo[i]) / 2.0 for i in range(3)]
     half[2] = max(half[2], _PILE_MIN_HALF_Z)
     center = [(hi[i] + lo[i]) / 2.0 for i in range(3)]
+    append_child(root, phantom_node(b'Box01', box_shape(half, center)))
+    return True
 
+
+def phantom_node(name: bytes, shape):
+    """A NiNode carrying a layer-15 phantom of `shape`: the crosshair picks it, nothing collides.
+
+    See: docs/commentary/asset_convert_creature.md#pile-activation-phantom
+    """
     phantom = NifFormat.bhkSimpleShapePhantom()
-    phantom.shape = _pile_box(half, center)
+    phantom.shape = shape
     phantom.havok_col_filter.layer = _PILE_COLL_LAYER
     for i in range(3):
         phantom.unknown_floats_2[i][0] = 1.0
-
     box_node = NifFormat.NiNode()
-    box_node.name = b'Box01'
+    box_node.name = name
     box_node.flags = NIF_FLAGS
     co = NifFormat.bhkSPCollisionObject()
     co.flags = _PILE_CO_FLAGS
     co.target = box_node
     co.body = phantom
     box_node.collision_object = co
-    _append_child(root, box_node)
-    return True
+    return box_node
 
 
 def _read_nif(path):
     """The parsed NIF at `path`, or None when it cannot be read."""
     try:
         data = NifFormat.Data()
-        with open(path, 'rb') as f:
+        with source_files.open_binary(path) as f:
             data.read(f)
         return data
     except Exception:
         return None
 
 
-def _write_nif(data, dst_path):
+def write_nif(data, dst_path):
     """Write `data` to `dst_path`, creating the directory."""
     dst_dir = os.path.dirname(dst_path)
     if dst_dir:
@@ -246,7 +255,7 @@ def _bake_pile_shape(shape, tm, shift):
     shape.controller = None
 
 
-def _add_pile_bsx(out_root):
+def add_havok_bsx(out_root):
     """Flag the pile as having havok, so the engine traces against it."""
     bsx = NifFormat.BSXFlags()
     bsx.name = b'BSX'
@@ -292,19 +301,19 @@ def extract_death_pile(src_skeleton_path, dst_path, reveal_holders=None,
         except Exception:
             tm = None
         if tm is None:
-            _append_child(out_root, shape)
+            append_child(out_root, shape)
             continue
         shift = _holder_shift(holder, holder_node, parent_of, root,
                               holder_offsets)
         _bake_pile_shape(shape, tm, shift)
-        _append_child(out_root, shape)
+        append_child(out_root, shape)
 
     _center_pile_xy(out_root)
     if _fit_pile_collision(out_root):
-        _add_pile_bsx(out_root)
+        add_havok_bsx(out_root)
 
     data.roots = [out_root]
-    _write_nif(data, dst_path)
+    write_nif(data, dst_path)
     return True
 
 
@@ -337,7 +346,7 @@ def source_attachment_node(src_nif_path):
     reads it from the source and hands it to merge_creature_body.
     """
     data = NifFormat.Data()
-    with open(src_nif_path, 'rb') as f:
+    with source_files.open_binary(src_nif_path) as f:
         data.read(f)
     for r in data.roots:
         if r is None:
@@ -377,7 +386,7 @@ def _copy_bone_tree(src_node, dst_parent, mapping):
         cp.flags = child.flags
         cp.set_transform(child.get_transform())
         mapping.setdefault(_node_name(child), cp)
-        _append_child(dst_parent, cp)
+        append_child(dst_parent, cp)
         _copy_bone_tree(child, cp, mapping)
 
 
@@ -411,7 +420,7 @@ def _rebind_skin(si, src_root, root, bones):
             tgt.name = bone.name
             tgt.flags = bone.flags
             tgt.set_transform(bone.get_transform(src_root))
-            _append_child(root, tgt)
+            append_child(root, tgt)
             bones[nm] = tgt
         si.bones[bi] = tgt
     if si.skeleton_root is not None:
@@ -427,7 +436,7 @@ def _graft_part(src_root, root, bones, prn, hidden_nodes):
             _rebind_skin(si, src_root, root, bones)
         if prn in (hidden_nodes or ()):
             shape.flags = int(shape.flags) | 1
-        _append_child(root, shape)
+        append_child(root, shape)
         grafted += 1
     return grafted
 
@@ -468,10 +477,10 @@ def merge_creature_body(part_paths, dst_path, skeleton_path=None,
                    or _part_attachment_node(src_root))
             grafted += _graft_part(src_root, root, bones, prn, hidden_nodes)
 
-    cap_skin_bones([root])
+    cap_skin_bones([root], body_part=SBP_32_BODY)
 
     out_data = datas[0][1]
     out_data.roots = [root]
-    _write_nif(out_data, dst_path)
+    write_nif(out_data, dst_path)
     return {'grafted': grafted, 'shapes': len(_shape_blocks(root)),
             'bones': len(bones)}

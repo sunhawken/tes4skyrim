@@ -172,7 +172,9 @@ Per spec, exactly two shapes:
 > folder's contents (however deeply nested). Otherwise the payload is the
 > archive root.**
 
-Shallowest `Data` wins, so a mod shipping `Docs\Data\` beside a real `Data\`
+Morrowind's `Data Files` counts as a `Data` folder, so a Morrowind-engine install
+(Arktwend: `Data Files\` beside `Morrowind.ini` at the root) imports as its data,
+not as an archive-root payload filed under `misc\`. Shallowest `Data` wins, so a mod shipping `Docs\Data\` beside a real `Data\`
 resolves deterministically. Equal-depth ties are reported, never guessed —
 unless every tied folder is an installer sub-package, which is the case below.
 Everything outside the payload root is ignored — readmes, screenshots,
@@ -227,29 +229,44 @@ no asset stage could see it. Now it reads as 30,930 meshes, 9,246 textures,
 - **Loose beats BSA** — the engine's own rule. BSAs extract first, loose files
   overlay. Outer archive beats nested, matching mod-manager install order.
 
-### 3.3 The retained archive — `export/<plugin>/_source/`
+### <a id="read-in-place"></a>3.3 Read in place — `export/<mod>/_source/`
 
-The imported archive is **copied into the export folder** and kept:
+**Code:** `mod_ingest.ingest`, `source_view.payload_sources`, `archive.zip_members`
+
+A folder or a `.zip` is **read where it is**; nothing of its payload is copied:
 
 ```
-export/ElsweyrAnequina.esp/
+export/ElsweyrAnequina/
   _source/
-    ElsweyrAnequina.esp                  <- the plugin binary
-    Elsweyr Anequina-…rar                <- the original archive, retained
+    ElsweyrAnequina.esp                  <- the plugin binary (hard link for a folder)
+    archives/<payload path>.bsa          <- a zip's BSAs, written out once
     .mod_ingest_manifest.json
-  meshes/  textures/  sound/  misc/      <- ingested payload
 ```
 
-Retaining the archive is what makes re-running work forever (§4.3): the
-original download can be deleted or moved and every step still re-runs. It also
-makes re-ingest exact rather than approximate.
+The registry entry carries `in_place: true`, `archive_original` (absolute) and
+the ordered `payload_root`s. The mod's source view (`source_view.view_for`)
+owns its whole payload: every BSA's entries (sorted by path, later winning,
+damaged entries left out as for a Data folder), then every loose file over them,
+the later payload root winning; plugins, BSAs, nested archives and `.lip` files
+are not assets (`is_payload_asset`). The same rules `_place_payload` applies when
+unpacking, so a mod reads the same either way.
 
-**Cost is real and must be surfaced**: Elsweyr adds 399 MB on top of ~980 MB
-extracted. So the import dialog shows the archive size with a **"Keep a copy of
-the archive (enables re-import later)"** checkbox, default **on**. Unchecked, the
-registry records the original path and re-import falls back to it if still
-present, warning when it is gone. `Manage Imported Mods…` shows the retained
-size and offers "Free space (drop archive copy)".
+A zip entry is an `output_files.Member` of version `ZIP_VERSION`: its data
+offset is read from the local header once, and a deflated payload is raw
+deflate. A BSA inside a zip is written out to `_source/archives/`, because a
+BSA entry is read by offset and a deflated zip member cannot be.
+
+Unpacked into `export/<mod>/` as before: `.7z` and `.rar` (a solid archive makes
+one member cost decompressing everything before it), a zip using another codec
+or encryption, any source nesting an archive, and an ordered stack
+(`asset_target`).
+
+**No copy of the source is kept** (user decision D3, 2026-12-13): re-import and
+sub-package choices read `archive_original`, and fail with "Import it again from
+the download" when it is gone. An archive copy an older build kept in `_source/`
+is still read when the original is gone, and is deleted by the next import of
+that mod from its original. An in-place import clears the mod's old asset
+folders, so an older build's extracted tree never shadows the source.
 
 ### 3.4 Folder import — first class
 
@@ -352,18 +369,12 @@ where the filesystem allows (same volume, NTFS) and copied otherwise, so a
 400 MB mod is not duplicated per plugin. All plugins from one import share a
 `group_id`, which drives the plugin-selector scoping in §4.
 
-### 3.9 `phase_extract` — additive branch
+### 3.9 The Export step for an added mod
 
-```python
-def phase_extract(file_name, tes4_data, config, output_dir=None):
-    src = source_registry.get(file_name)
-    if src:                                   # imported mod
-        return mod_ingest.reingest(file_name, ...)    # cached no-op if unchanged
-    return extract_bsas(...)                  # UNCHANGED existing path
-```
-
-A Data-directory plugin never reaches the new branch. `--extract-only` re-runs
-ingest for an imported mod, so the step name users know works for both kinds.
+There is no Extract step (removed 2026-12-13, [pointers](../plans/source_view.md#pointers)). The
+Export step reads an added mod's plugin from `_source/` and settles nothing: the mod has no Data
+folder, so its view is its payload (§3.3). Re-adding a mod (the GUI's sub-package picker,
+`mod_ingest.reingest`) wipes the payload and adds it again from the source it came from.
 
 ### 3.10 Masters
 
@@ -449,9 +460,8 @@ check if it is not found there. For an imported plugin it instead:
 2. switches the **Source scope** to that mod's group rather than a data dir;
 3. proceeds to the existing `_commit(name)` + step-planning path unchanged.
 
-Because the archive is retained (§3.3) and the payload stays under `export/`,
-every step re-runs indefinitely — including `--extract-only`, which re-ingests
-from the retained copy. That closes the gap where an imported plugin appeared in
+Because the mod is read where it is (§3.3) or its unpacked tree stays under
+`export/`, every step re-runs indefinitely. That closes the gap where an imported plugin appeared in
 `Converted` but could not actually be re-selected.
 
 `scan_converted` ([gui.py:207](../../gui.py#L207)) needs no change: it keys on
@@ -533,7 +543,7 @@ python convert.py -f ElsweyrAnequina.esp        # converts like any plugin
 | `asset_convert/sources/mod_ingest.py` | **New.** Inspect, layout rule, nested archives, safe extraction, routing, archive retention, manifest |
 | `asset_convert/fomod.py` | **New.** `ModuleConfig.xml` → option tree → file mapping; BAIN numbered folders |
 | `asset_convert/sources/source_registry.py` | **New.** Read/write `export/sources.json` |
-| `convert.py` | `resolve_plugin_path`; route `topological_order` + `phase_export`; `phase_extract` branch; `--import-mod` / `--list-mods` / `--remove-mod` |
+| `convert.py` | `resolve_plugin_path`; route `topological_order` + `phase_export`; `--import-mod` / `--list-mods` / `--remove-mod` |
 | `gui.py` | Source-scope selector, sidebar drop zone + cursor, optional `tkinterdnd2` root, `Mods` menu, import + FOMOD dialogs, `_select_converted` registry branch, validation widening |
 | `asset_convert/sources/bsa_extract.py` | Extract `should_extract_file` + the category-routing split into reusable helpers (currently inline in `extract_bsa`) so ingest cannot drift from it |
 | `preflight.py` | `_pip` entries for `py7zr` / `rarfile` / `tkinterdnd2` |
@@ -634,6 +644,7 @@ for Oblivion but not for every game:
 |---|---|
 | `Oblivion.esm` | `Oblivion - Meshes/Textures - Compressed/Sounds/Misc.bsa` |
 | `Knights.esp` | `Knights.bsa` (one archive, smaller DLCs) |
+| `Morrowind_ob.esm` | `Morrowind_ob - Meshes/Meshes2.bsa`, then `Morrowind_ob - Distant Objects.bsa` (1,157 files; claimed after the Meshes archives, so it wins the 45 paths both ship), then textures and the rest |
 | `Nehrim.esm` | `N - Meshes/Textures1/Textures2/Sounds/Misc.bsa`, `L - Voices/Misc.bsa` |
 | `FalloutNV.esm` | `Fallout - Meshes/Meshes2/Misc/Sound/Textures/Textures2/Voices1.bsa`, `Update.bsa` |
 | `Fallout3.esm` | `Fallout - Meshes/Textures/Sound/Voices/Misc/MenuVoices.bsa` (a TTW copy in the New Vegas folder also has `Fallout3 - *.bsa`) |
@@ -652,6 +663,41 @@ registers `Fallout` the way Nehrim registers `N` and `L`. Fallout3 registers
 (its eight are all `Fallout - *` or `Anchorage - *`), and the only Fallout 3
 assets ever extracted were Tale of Two Wastelands' `Fallout3 - *.bsa` from the
 New Vegas folder, which leave out every file New Vegas already ships.
+
+### <a id="archive-association"></a>Which plugin of a Data folder owns an archive
+
+Oblivion loads an archive by association with a plugin's name: `<stem>.bsa`, or
+`<stem>` followed by a space, hyphen or underscore and anything (UESP, *BSAs and
+Archive Invalidation*, "Plugin Association Loading"). Mods ship an empty `.esp`
+of the same name to make the game load their archives. The fixed suffix list
+above missed every other name: TWMP's Tamriel Resource Pack ships
+`TamRes - Meshes.bsa` and `TamRes - Textures.bsa`, which matched, and
+`TamRes - Landscape.bsa` (295 MB), `TamRes - Complement v2_1.bsa` and the 2.5
+update's `TamRes - Complement v2_5.bsa`, which did not. A Data-folder conversion
+built an 11,556-file `TamRes.bsa` where the same mod added from an archive built
+15,585 (one user's logs, 2026-12-15).
+
+The same mod showed the second problem: `TamRes.esm` (the records) and
+`TamRes.esp` (the 0-record loader) share the stem, so both claimed every TamRes
+archive, both converted the whole payload, and each wrote a 2 GB `TamRes.bsa`
+into its own output folder, two files of one name for one Data folder. Skyrim
+loads `<stem>.bsa` for an `.esm` as well as an `.esp`, so exactly one plugin of
+a stem can ship it.
+
+`get_bsa_files` therefore claims the stem's named archives plus every archive
+associated with the stem, and `_owned` gives each archive to ONE plugin of the
+folder: the longest associated stem (`TamRes_LandscapeResource.bsa` belongs to
+`TamRes_LandscapeResource.esm`, not to `TamRes`), and on a tie the `.esm`. The
+`.esp`, which masters that `.esm` in every case measured, reaches the assets
+through it. Extra bases (`_EXTRA_BSA_BASES`, `_MERGED_DLC_BSA_BASES`) are the
+plugin's by registration and skip the test.
+
+Measured over the 243 plugins of the 7 registered Data folders on 2026-12-16,
+three plugins' claims change: `Morrowind_ob.esp` (6 records) and
+`Oscuro's_Oblivion_Overhaul.esp` (30,667 records) leave their archives to
+their same-named `.esm`, which already claimed them (each pair had built two
+copies), and `Nehrim.esm` gains `Nehrim - Invalidation.bsa`, an 83-byte
+archive-invalidation stub holding one `dummy.dds`.
 
 ### <a id="bsa-formats"></a>One reader for every BSA version
 
@@ -715,8 +761,37 @@ has none), so the first-person gun graph had no pose to build on until
 a later archive overwrites, which matches the engine's load order.
 
 Two pattern notes. FNV uses `Sound.bsa` (singular) where Oblivion and Nehrim
-use `Sounds.bsa`, so both spellings are probed. And the base is deliberately
-NOT extended to the DLC or Tale of Two Wastelands archives (`Anchorage -
-Main.bsa`, `TaleOfTwoWastelands - Main.bsa`, `TTWInteriors_Core -
-Meshes.bsa`, 41 in all): only FalloutNV.esm is being converted, so only its own
-six archives are claimed.
+use `Sounds.bsa`, so both spellings are probed. And the base is NOT extended to
+the DLC or other TTW archives (`Anchorage - Main.bsa`, `TTWInteriors_Core -
+Meshes.bsa`, ...): only FalloutNV.esm is being converted.
+
+<a id="merged-archives"></a>**Archives merged into another plugin.**
+`_MERGED_DLC_BSA_BASES` names the bases a plugin extracts after its own, and the
+claim is exclusive: the plugin those archives are named after extracts none.
+
+- GOTY `Oblivion.esm` holds every Shivering Isles record, but the assets stayed
+  in `DLCShiveringIsles - *.bsa` and `DLCShiveringIsles.esp` is an 85-byte
+  header-only stub. Without them SI records resolve to no mesh: OBND falls back
+  to the STAT default (100 units, under `LOD_SIZE_THRESHOLD`), so no SI static is
+  Visible-When-Distant and SEWorld has no distant objects. A second copy in the
+  stub would be the same 15,914 files (~1.2 GB).
+- A Tale of Two Wastelands install's `Fallout - Meshes.bsa` lacks 26 character
+  animations the shipped one has; all 26 are in `TaleOfTwoWastelands - Main.bsa`,
+  among them first-person `1hpattackright.kf`, the pistol's shot, and every `1hp`
+  aim and attack loop. Without that archive New Vegas itself refuses a pistol's
+  trigger pull ([headless_fallout.md](headless_fallout.md#ttw-archive)), so
+  `FalloutNV.esm` owns it whenever the install has it.
+
+## <a id="seed-base"></a>A base game in an ordered stack
+
+`convert.py --import-mod` with several sources merges them into one asset tree
+in load order; a source naming an existing export (`Nehrim.esm`) is the base
+game joining the stack (`mod_ingest.seed_from_export`). It belongs in the stack,
+not beside it: otherwise its own meshes convert without seeing the retextures
+that win in game. Measured on the author's setup, 3,257 of 12,437 Nehrim meshes
+exist in no mod and would have been decided against Nehrim's textures alone.
+
+Since the extract stage stopped extracting ([source_view.md](../plans/source_view.md)),
+the base has no tree of copies to link. Seeding reads every file through
+`source_files.files_under`: a loose file (or one a stage wrote) is hard-linked,
+an archive entry is written out.

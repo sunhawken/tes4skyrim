@@ -14,7 +14,6 @@ from asset_convert.ui.journal_patch import (KIND_QJO, KIND_QUESTS_PAGE, MARKER,
                                             is_patched, patch_movie)
 from asset_convert.ui.swf import (TAG_DO_ACTION, TAG_DO_INIT_ACTION, TAG_END,
                                   TAG_SHOW_FRAME, TWIPS, Swf, Tag, pack_rect)
-from core.gui.config import CLR
 from core.gui.journal import (FAILED, MOD_NAME, PATCHED, SKIPPED,
                               _archive_rank, build_journal_mod, report_status)
 from output_layout import write_mod_zip
@@ -113,25 +112,24 @@ def test_other_movies_untouched():
 
 def test_report_headline():
     """A failure reads red, any patch green, and all-skipped yellow."""
-    assert report_status([PATCHED, FAILED]) == ('Build Failed', CLR['red'])
-    assert report_status([PATCHED, SKIPPED]) == ('Built Successfully',
-                                                 CLR['green'])
-    assert report_status([SKIPPED]) == ('Nothing Patched', CLR['yellow'])
+    assert report_status([PATCHED, FAILED]) == ('Build Failed', 'bad')
+    assert report_status([PATCHED, SKIPPED]) == ('Built Successfully', 'good')
+    assert report_status([SKIPPED]) == ('Nothing Patched', 'warn')
 
 
-def test_mod_zip_holds_the_patched_journal(tmp_path):
-    """The loaded journal is zipped under Interface/, and the game folder is
-    left exactly as it was."""
+def test_mod_folder_holds_the_patched_journal(tmp_path):
+    """The loaded journal is written under Interface/ in the mod folder, and
+    the game folder is left exactly as it was."""
     data, out = tmp_path / 'Data', tmp_path / 'output'
     (data / 'Interface').mkdir(parents=True)
     original = _quests_page_movie()
     (data / 'Interface' / 'quest_journal.swf').write_bytes(original)
-    results, zip_path = build_journal_mod(str(data), out)
+    results, folder = build_journal_mod(str(data), out)
     assert [o for o, _ in results] == [PATCHED, SKIPPED]
-    assert zip_path == out / 'Finished Mods' / f'{MOD_NAME}.zip'
-    with zipfile.ZipFile(zip_path) as zf:
-        assert zf.namelist() == ['Interface/quest_journal.swf']
-        assert is_patched(zf.read('Interface/quest_journal.swf'))
+    assert folder == out / MOD_NAME
+    assert os.listdir(folder / 'Interface') == ['quest_journal.swf']
+    assert is_patched((folder / 'Interface' / 'quest_journal.swf').read_bytes())
+    assert not (out / 'Finished Mods').exists()
     assert os.listdir(data / 'Interface') == ['quest_journal.swf']
     assert (data / 'Interface' / 'quest_journal.swf').read_bytes() == original
 
@@ -139,9 +137,9 @@ def test_mod_zip_holds_the_patched_journal(tmp_path):
 def test_nothing_to_patch_writes_no_zip(tmp_path):
     """With no journal installed there is no mod to write."""
     (tmp_path / 'Data').mkdir()
-    results, zip_path = build_journal_mod(str(tmp_path / 'Data'), tmp_path)
-    assert zip_path is None and [o for o, _ in results] == [SKIPPED, SKIPPED]
-    assert not (tmp_path / 'Finished Mods').exists()
+    results, folder = build_journal_mod(str(tmp_path / 'Data'), tmp_path)
+    assert folder is None and [o for o, _ in results] == [SKIPPED, SKIPPED]
+    assert not (tmp_path / MOD_NAME).exists()
 
 
 def test_mod_zip_swaps_in_whole(tmp_path):

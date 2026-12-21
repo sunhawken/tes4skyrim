@@ -65,6 +65,8 @@ from ..base.conditions import (FUNC_GET_GLOBAL_VALUE, FUNC_GET_NO_RUMORS, FUNC_I
                                build_ctda,
                                convert_ctda_list_with_strings,
                                order_condition_groups)
+from ..packages.conversations_falloutnv import while_scene_plays
+from .talking_as_falloutnv import talking_as
 from ..base.tes5_reader import subrecords
 from .unlocks import said_once_global
 
@@ -73,6 +75,9 @@ _PLAYER_BASE_FID = 0x07     # NPC_ Player — see text_reader.PLAYER_BASE_FID
 
 #: Remapped fids of TES4 topics with NO INFOs; never emitted, so no TCLT dangles.
 EMPTY_DIAL_FIDS: set = set()
+
+#: Remapped fids of topics a plugin with masters never emits (set_unemitted_topics).
+UNEMITTED_DIAL_FIDS: set = set()
 
 #: (info_fid24, resp_num) -> spoken text; the .lip generator needs the transcript.
 lip_texts: dict = {}
@@ -528,17 +533,22 @@ def _build_info_script_properties(result_script: str, xref,
     if not xref:
         return {}
     from script_convert.converter import ScriptConverter
-    offset = get_formid_index_offset()
     try:
         conv = ScriptConverter(xref)
         conv.convert_fragment(result_script, 'TopicInfo')
     except Exception:
         return {}
+    return bind_script_properties(conv._property_refs, xref, well_known_props)
+
+
+def bind_script_properties(property_refs: dict, xref, well_known_props: dict = None) -> dict:
+    """{property: output FormID} for the declared `property_refs` ({name: Papyrus type}) that resolve."""
     from script_convert.constants import (resolve_property_formid,
                                           wants_placed_reference)
+    offset = get_formid_index_offset()
     well_known = well_known_props or {}
     props = {}
-    for prop_edid, ptype in conv._property_refs.items():
+    for prop_edid, ptype in property_refs.items():
         low = prop_edid.lower()
         if low in ('player', 'playerref'):
             props[prop_edid] = (_PLAYER_BASE_FID if ptype == 'ActorBase'
@@ -593,14 +603,15 @@ def convert_INFO(rec: dict, *, injected_ctdas: bytes = b'',
                  xref=None, reveal_props: dict = None,
                  service_menu: str = '', bark_dial_fids: set = None,
                  menu_topic_fids=(), script_vars: dict = None,
-                 speaker: bytes = b'') -> bytes:
-    """INFO record: EDID [VMAD] ENAM CNAM [TCLT...] [TRDT NAM1 NAM2 NAM3]* CTDAs [ANAM ONAM].
+                 speaker: bytes = b'', follow_up: int = 0) -> bytes:
+    """INFO record: EDID [VMAD] ENAM CNAM [TCLT...] [TRDT NAM1 NAM2 NAM3]* CTDAs [RNAM] [ANAM ONAM].
 
     injected_ctdas: packed Skyrim-required gates. reveal_props
     ({global_name: GLOB formid}): AddTopic globals its End fragment sets.
     service_menu ('barter'/'training'): the menu its fragment opens.
     bark_dial_fids / menu_topic_fids (bark INFOs only): the TCLT filter's
     inputs, see _info_tclt.  speaker: a speak-as line's packed ANAM/ONAM.
+    follow_up: a FO3/FNV line's unasked next topic.
 
     See: docs/commentary/tes5_import_dialogue.md#info-tclt-choice-filter
     """
@@ -611,16 +622,26 @@ def convert_INFO(rec: dict, *, injected_ctdas: bytes = b'',
     subs += _info_vmad(rec, reveal_props, service_menu, xref,
                        well_known_props)
     said_once = _said_once_gate(rec, reveal_props)
-    tclt = _info_tclt(rec, bark_dial_fids, menu_topic_fids)
+    tclt = pack_formid_subrecord('TCLT', follow_up) if follow_up else _info_tclt(rec, bark_dial_fids, menu_topic_fids)
     offers = tclt or get_int(rec, 'ChoiceCount') > 0 or get_formid(rec, 'TCLT.Choice')
-    subs += _info_enam(rec, bark_dial_fids if not offers else None, bool(said_once))
+    subs += _info_enam(rec, bark_dial_fids if not offers else None, bool(said_once), bool(follow_up))
     subs += pack_subrecord('CNAM', struct.pack('<B', 0))
     subs += tclt
     subs += _info_responses(rec)
     subs += _info_conditions(rec, injected_ctdas + said_once, script_vars)
+    subs += _info_prompt(rec)
     subs += speaker
     return pack_record('INFO', get_formid(rec, 'FormID'),
                        get_int(rec, 'RecordFlags'), subs)
+
+
+def _info_prompt(rec: dict) -> bytes:
+    """RNAM, the line the player picks for this response (FO3/FNV Prompt), or nothing.
+
+    See: docs/commentary/tes5_import_dialogue.md#fallout-prompts
+    """
+    prompt = get_str(rec, 'RNAM')
+    return pack_string_subrecord('RNAM', prompt) if prompt else b''
 
 
 def _info_vmad(rec: dict, reveal_props, service_menu: str, xref,
@@ -665,12 +686,12 @@ def _info_vmad(rec: dict, reveal_props, service_menu: str, xref,
 _CTDA_LESS = 0x80
 
 
-def in_dialogue_gate() -> bytes:
-    """`IsInDialogueWithPlayer == 1`: the line plays only when talked to.
+def in_dialogue_gate(talked: float = 1.0) -> bytes:
+    """`IsInDialogueWithPlayer == talked`: 1 = only when talked to (a greeting), 0 = never then (a hello bark).
 
     See: docs/commentary/tes5_import_dialogue.md#problem-1-greeting-lines-are
     """
-    return pack_subrecord('CTDA', build_ctda(FUNC_IS_IN_DIALOGUE_WITH_PLAYER, comp_value=1.0))
+    return pack_subrecord('CTDA', build_ctda(FUNC_IS_IN_DIALOGUE_WITH_PLAYER, comp_value=talked))
 
 
 def no_rumors_gate(dial_rec: dict) -> bytes:
@@ -693,14 +714,18 @@ def _said_once_gate(rec: dict, reveal_props) -> bytes:
         FUNC_GET_GLOBAL_VALUE, param1=gfid, comp_value=2.0, operator=_CTDA_LESS))
 
 
-def _info_enam(rec: dict, bark_dial_fids, said_once_gated: bool = False) -> bytes:
+#: Skyrim ENAM flag Invisible Continue: the speaker goes on into the line's one TCLT topic unasked.
+_INVISIBLE_CONTINUE = 0x40
+
+
+def _info_enam(rec: dict, bark_dial_fids, said_once_gated: bool = False, continues: bool = False) -> bytes:
     """ENAM (Flags U16 + Reset U16) from TES4 DATA.Flags.
 
     Reset is the re-play lockout TES4 has no field for; an ambient bark line
     gets _BARK_RESET_TICKS, except SAY-ONCE (0x04) lines, which are already
     permanently locked after one play, and a line the TES4 record gives choices,
     kept as TCLT or not (the caller passes no bark set). A said-once global replaces
-    the engine's Say Once flag.
+    the engine's Say Once flag; a line that `continues` sets Invisible Continue.
 
     See: docs/commentary/tes5_import_dialogue.md#info-enam-reset-timer
     """
@@ -711,6 +736,7 @@ def _info_enam(rec: dict, bark_dial_fids, said_once_gated: bool = False) -> byte
     flags = tes4_flags & _ENAM_COMPATIBLE_MASK
     if said_once_gated:
         flags &= ~0x04
+    flags |= _INVISIBLE_CONTINUE if continues else 0
     return pack_subrecord('ENAM', struct.pack('<HH', flags, reset))
 
 
@@ -724,28 +750,38 @@ def _info_tclt(rec: dict, bark_dial_fids, menu_topic_fids=()) -> bytes:
     See: docs/commentary/tes5_import_dialogue.md#info-tclt-choice-filter
     """
     def _keep_choice(cfid: int) -> bool:
-        """True when this choice target survives the bark/menu/empty filters."""
+        """True when this choice target survives the bark/menu/never-emitted filters."""
         if not cfid:
             return False
         if bark_dial_fids is not None and (cfid in bark_dial_fids
                                            or cfid in menu_topic_fids):
             return False
-        if cfid in EMPTY_DIAL_FIDS:
-            return False
-        return True
+        return cfid not in EMPTY_DIAL_FIDS and cfid not in UNEMITTED_DIAL_FIDS
 
-    out = b''
-    choice_count = get_int(rec, 'ChoiceCount')
-    if choice_count > 0:
-        for i in range(choice_count):
-            cfid = get_formid(rec, f'Choice[{i}]')
-            if _keep_choice(cfid):
-                out += pack_formid_subrecord('TCLT', cfid)
-    else:
-        cfid = get_formid(rec, 'TCLT.Choice')
-        if _keep_choice(cfid):
-            out += pack_formid_subrecord('TCLT', cfid)
-    return out
+    return b''.join(pack_formid_subrecord('TCLT', cfid) for cfid in choice_fids(rec) if _keep_choice(cfid))
+
+
+def choice_fids(rec: dict) -> list:
+    """The INFO's remapped TCLT choice targets, in authored order."""
+    count = get_int(rec, 'ChoiceCount')
+    if count > 0:
+        return [get_formid(rec, f'Choice[{i}]') for i in range(count)]
+    return [get_formid(rec, 'TCLT.Choice')]
+
+
+def set_unemitted_topics(by_type: dict, master_index) -> int:
+    """Refill UNEMITTED_DIAL_FIDS for a plugin with masters; the count.
+
+    Its own skipped topics, and choice targets a converted master owns but never emitted (no base to override).
+    See: docs/commentary/tes5_import_dialogue.md#info-tclt-choice-filter
+    """
+    UNEMITTED_DIAL_FIDS.clear()
+    if master_index is not None:
+        UNEMITTED_DIAL_FIDS.update(get_formid(d, 'FormID') for d in by_type.get('DIAL', []) if should_skip_dial(d))
+        UNEMITTED_DIAL_FIDS.update(
+            f for rec in by_type.get('INFO', []) for f in choice_fids(rec)
+            if f and master_index.owns(f) and f not in master_index)
+    return len(UNEMITTED_DIAL_FIDS)
 
 
 def _info_responses(rec: dict) -> bytes:
@@ -754,13 +790,15 @@ def _info_responses(rec: dict) -> bytes:
     TES4's 12-byte TRDT becomes TES5's 24-byte one: EmotionType(U32)
     EmotionVal(U32) Unused(4) RespNum(U8) Unused(3) Sound(FormID=0)
     Flags(U8=1 UseEmotionAnim) Unused(3). Text and emotion are preserved.
+    A `Response[i].Silent` line is one space, so Skyrim lists its topic.
+    See: docs/commentary/tes4_export_redguard.md#silent-responses
     """
     out = b''
     rc = get_int(rec, 'ResponseCount')
     for i in range(rc):
         emotion = get_int(rec, f'Response[{i}].EmotionType')
         emotion_val = max(0, min(100, get_int(rec, f'Response[{i}].EmotionValue')))
-        text = get_str(rec, f'Response[{i}].ResponseText')
+        text = get_str(rec, f'Response[{i}].ResponseText') or (' ' if get_int(rec, f'Response[{i}].Silent') else '')
         actor_notes = get_str(rec, f'Response[{i}].ActorNotes')
         resp_num = get_int(rec, f'Response[{i}].ResponseNumber') or (i + 1)
         out += pack_subrecord('TRDT', struct.pack('<IiI B3x I B3x',
@@ -777,12 +815,13 @@ def _info_conditions(rec: dict, injected_ctdas: bytes,
                      script_vars) -> bytes:
     """The injected gates plus the translated TES4 CTDAs, cheapest OR group first.
 
-    Each CTDA keeps its CIS2 (the Papyrus variable name of a converted
-    GetScriptVariable/GetQuestVariable read).  A Say-driven parent topic
-    retargets or drops its RunOn=Target conditions per SAY_TOPIC_DISPOSITIONS;
-    an engine-fired one drops only its identity tests.
+    Each CTDA keeps its CIS2. A Say-driven topic retargets or drops its
+    RunOn=Target tests per SAY_TOPIC_DISPOSITIONS; an engine-fired one drops
+    only identity tests. A talked-through GetIsID also passes for its talking
+    activator, and a scene's line while that scene plays.
 
     See: docs/commentary/tes5_import_conditions.md#condition-order
+    See: docs/commentary/tes5_import_dialogue.md#fallout-talking-activators
     """
     kind, say_ref = SAY_TOPIC_DISPOSITIONS.get(
         get_formid(rec, 'ParentDIAL') & 0xFFFFFF, ('', None))
@@ -793,6 +832,7 @@ def _info_conditions(rec: dict, injected_ctdas: bytes,
             drop_identity_target=kind == 'target'):
         pairs.append((ctda, pack_string_subrecord('CIS2', cis2) if cis2
                       else b''))
+    pairs = while_scene_plays(talking_as(pairs), get_formid(rec, 'FormID'))
     return b''.join(pack_subrecord('CTDA', ctda) + extra
                     for ctda, extra in order_condition_groups(pairs))
 
@@ -815,12 +855,12 @@ def _packed_condition_pairs(packed: bytes) -> list:
 # ===========================================================================
 
 def make_dlbr(fid: int, edid: str, quest_fid: int, dial_fid: int,
-              top_level: bool) -> bytes:
-    """DLBR — Dialog Branch. top_level controls menu visibility vs link-only."""
+              top_level: bool, blocking: bool = False) -> bytes:
+    """DLBR — Dialog Branch: top_level shows it in the menu; a blocking one is said instead of Hello."""
     subs = pack_string_subrecord('EDID', edid)
     subs += pack_formid_subrecord('QNAM', quest_fid)
     subs += pack_uint32_subrecord('TNAM', 0)            # Player
-    subs += pack_uint32_subrecord('DNAM', 1 if top_level else 0)
+    subs += pack_uint32_subrecord('DNAM', (1 if top_level else 0) | (2 if blocking else 0))
     subs += pack_formid_subrecord('SNAM', dial_fid)
     return pack_record('DLBR', fid, 0, subs)
 
@@ -891,19 +931,8 @@ def voice_file_prefix(quest_edid: str, topic_edid: str) -> str:
 # ===========================================================================
 
 def collect_tclt_target_fids(by_type: dict) -> set:
-    """DIAL FormIDs that are TCLT choice targets (reachable only via a parent
-    INFO's choice list) -> these get a Normal (non-top-level) branch."""
-    targets = set()
-    for rec in by_type.get('INFO', []):
-        cc = get_int(rec, 'ChoiceCount')
-        for i in range(cc):
-            cfid = get_formid(rec, f'Choice[{i}]')
-            if cfid:
-                targets.add(cfid)
-        cfid = get_formid(rec, 'TCLT.Choice')
-        if cfid:
-            targets.add(cfid)
-    return targets
+    """DIAL FormIDs some INFO offers as a choice; they get a Normal (non-top-level) branch."""
+    return {f for rec in by_type.get('INFO', []) for f in choice_fids(rec) if f}
 
 
 # owner quest fid -> converted GREETING topic fid, filled while bark topics are
@@ -949,12 +978,7 @@ def build_npc_to_vtyp_map(by_type: dict, num_new_masters: int,
     See: docs/commentary/tes4_export_falloutnv.md#voice-files
     """
     from ..base.equivalents import TES4_RACE_FID_TO_EDID, VOICE_TYPE_MAP
-    from ..base.owned_records import FALLOUT_VTYP_BY_EDID
-    authored_vtyp = {get_formid(v, 'FormID') & 0x00FFFFFF: fid
-                     for v in by_type.get('VTYP', ())
-                     for fid in (FALLOUT_VTYP_BY_EDID.get(
-                         (get_str(v, 'EditorID') or '').strip().lower()),)
-                     if fid}
+    from ..base.owned_records import FALLOUT_VTYP_BY_SOURCE
     race_voice, race_edids = _index_race_voices(by_type)
     npc_to_vtyp = {}
     actor_sources = [records_of(master_export, 'NPC_', 'CREA'),
@@ -966,7 +990,7 @@ def build_npc_to_vtyp_map(by_type: dict, num_new_masters: int,
                                     is_own_id=True)
         except (TypeError, ValueError):
             continue
-        vtyp = authored_vtyp.get(get_formid(rec, 'VTCK.Voice') & 0x00FFFFFF)
+        vtyp = FALLOUT_VTYP_BY_SOURCE.get(get_formid(rec, 'VTCK.Voice'))
         if not vtyp:
             gender = 'Female' if (get_int(rec, 'ACBS.Flags') & 1) else 'Male'
             race_fid = get_formid(rec, 'RNAM.Race') & 0x00FFFFFF

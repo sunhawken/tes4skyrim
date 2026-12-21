@@ -601,8 +601,7 @@ class TestFalloutActorValueNames:
 
     @pytest.mark.parametrize('name, skyrim', [
         ('Repair', 'Smithing'), ('Speech', 'Speechcraft'), ('Barter', 'Speechcraft'),
-        ('Lockpick', 'Lockpicking'), ('Medicine', 'Restoration'), ('Guns', 'Marksman'),
-        ('EnergyWeapons', 'Marksman'), ('Unarmed', 'OneHanded')])
+        ('Lockpick', 'Lockpicking'), ('Medicine', 'Restoration'), ('Unarmed', 'OneHanded')])
     def test_renamed_skill_reads_skyrim_name(self, converter, name, skyrim):
         """Each renamed skill reads the Skyrim value its condition reads."""
         result = conv_expr(converter, f'player.getav {name} >= 50', 'Quest')
@@ -617,24 +616,60 @@ class TestFalloutActorValueNames:
         """A write renames the argument too."""
         assert 'ModActorValue("Speechcraft", 5)' in conv_line(converter, 'player.modav Speech 5', 'Quest')
 
-    @pytest.mark.parametrize('name', ['Perception', 'Charisma'])
-    def test_special_read_is_stubbed_open(self, converter, name):
-        """All seven S.P.E.C.I.A.L. stats read alike."""
-        assert conv_expr(converter, f'player.getav {name} >= 6', 'Quest') == '100.0 >= 6'
+    @pytest.mark.parametrize('name, attribute', [('Charisma', 'Personality'), ('Perception', 'Agility'),
+                                                 ('Strength', 'Strength')])
+    def test_special_reads_its_attribute_tenth(self, converter, monkeypatch, name, attribute):
+        """A Fallout SPECIAL read is its attribute on the 1-10 scale.
 
-    def test_special_write_is_dropped(self, converter):
-        """A S.P.E.C.I.A.L. write has nothing to write to."""
-        result = conv_line(converter, 'player.setav Charisma 7', 'Quest')
-        assert result.lstrip().startswith(';') and 'SetActorValue' not in result
+        See: docs/plans/character_sheet.md#special
+        """
+        monkeypatch.setattr(ScriptConverter, 'fallout_source', True)
+        assert conv_expr(converter, f'player.getav {name} >= 6', 'Quest') == (
+            f'Math.Floor(TES4_Attributes.Read(TES4Player{attribute}) / 10.0) >= 6')
+
+    def test_special_write_is_ten_attribute_points(self, converter, monkeypatch):
+        """A Fallout SPECIAL write moves its attribute ten points per point."""
+        monkeypatch.setattr(ScriptConverter, 'fallout_source', True)
+        assert conv_line(converter, 'player.modav Charisma 1', 'Quest').strip() == (
+            'TES4_Attributes.Modify(TES4PlayerPersonality, (1) * 10)')
+
+    def test_special_outside_fallout_is_stubbed_open(self, converter):
+        """Another game's script naming Charisma reads the stub, as before."""
+        assert conv_expr(converter, 'player.getav Charisma >= 6', 'Quest') == '100.0 >= 6'
+
+    @pytest.mark.parametrize('line', ['SetSPECIALPoints 40', 'ShowLoveTesterMenuParams 40', 'ssbmp 40'])
+    def test_special_screen_asks_for_the_attribute_screen(self, converter, monkeypatch, line):
+        """Fallout's SPECIAL screen asks MorrowindRuntime for the attribute screen."""
+        monkeypatch.setattr(ScriptConverter, 'fallout_source', True)
+        assert conv_line(converter, line, 'Quest').strip() == (
+            'TES4_Chargen.AskAttributes(TES4ChargenRequest)')
 
     def test_unmapped_read_is_inert(self, converter):
-        """Karma is no Skyrim actor value: the comparison folds, even against a negative."""
-        assert conv_expr(converter, 'player.getav Karma >= -250', 'Quest') == 'false'
+        """Dehydration is no Skyrim actor value: the comparison folds, even against a negative."""
+        assert conv_expr(converter, 'player.getav Dehydration >= -250', 'Quest') == 'false'
 
     def test_unmapped_write_is_dropped(self, converter):
         """A write to a value Skyrim lacks becomes a comment."""
-        result = conv_line(converter, 'player.modav Science 10', 'Quest')
+        result = conv_line(converter, 'player.modav Dehydration 10', 'Quest')
         assert result.lstrip().startswith(';') and 'ModActorValue' not in result
+
+    @pytest.mark.parametrize('name, skill', [
+        ('Science', 'Science'), ('Explosives', 'Explosives'), ('Guns', 'Guns'), ('SmallGuns', 'Guns'),
+        ('BigGuns', 'Guns'), ('EnergyWeapons', 'Guns')])
+    def test_custom_skill_reads_its_stat_faction(self, converter, name, skill):
+        """Science, Explosives and the gun skills are every actor's stat faction rank, the player's too.
+
+        See: docs/commentary/tes_runtime_custom_skills.md#design
+        """
+        assert conv_expr(converter, f'player.getav {name} >= 50', 'Quest') == (
+            f'TES4_Attributes.ReadCustomSkill(Game.GetPlayer(), TES4Skill{skill}) >= 50')
+
+    def test_custom_skill_write(self, converter):
+        """A write moves the rank, which MorrowindRuntime takes as the player's new level."""
+        assert conv_line(converter, 'player.modav Science 10', 'Quest').strip() == (
+            'TES4_Attributes.ModifyCustomSkill(Game.GetPlayer(), TES4SkillScience, 10)')
+        assert conv_line(converter, 'OtherRef.SetAV Guns 40', 'Quest').strip() == (
+            'TES4_Attributes.WriteCustomSkill(OtherRef, TES4SkillGuns, 40)')
 
     def test_rename_applies_to_the_actor_value_argument_only(self, converter):
         """`lockpick` is also Fallout's bobby-pin item, which must keep its name."""
@@ -820,6 +855,24 @@ End
         loop = result.split('Function TES4_MenuPasses()', 1)[1].split('EndFunction', 1)[0]
         assert 'Utility.WaitMenuMode(' in loop
         assert 'RegisterForSingleUpdate' not in loop
+        assert 'TES4_LastPass' not in result and 'TES4_CarriedPasses' not in result
+
+    def test_carried_gamemode_runs_from_the_holder_events(self, converter):
+        """An inventory item's GameMode runs from a Wait loop its holder events start (SE03's Focus Crystal).
+
+        See: docs/commentary/script_convert.md#carried-gamemode-runs-in-event
+        """
+        converter.sc.on_item = True
+        source = "ScriptName CrystalScript\nBegin OnAdd Player\n  set x to 1\nEnd\nBegin GameMode\n  set x to 2\nEnd\n"
+        result = converter.convert_standalone('CrystalScript', source, 'ObjectReference', 'CrystalScript')
+        changed = result.split('Event OnContainerChanged(', 1)[1].split('EndEvent', 1)[0]
+        assert changed.rstrip().endswith('TES4_CarriedPasses()')
+        update = result.split('Event OnUpdate()', 1)[1].split('EndEvent', 1)[0]
+        assert update.index('TES4_PollPass()') < update.index('TES4_LastPass = Utility.GetCurrentRealTime()')
+        loop = result.split('Function TES4_CarriedPasses()', 1)[1].split('EndFunction', 1)[0]
+        assert 'Utility.Wait(' in loop and 'RegisterForSingleUpdate' not in loop
+        assert 'TES4_LastPass > 2 *' in loop and 'SafeGameModeGate(TES4_Holder)' in loop
+        assert 'TES4_Holder == Game.GetPlayer()' in loop.split('\n')[3]
 
     def test_plain_poll_keeps_its_body_in_onupdate(self, converter):
         """A GameMode-only item has no menu loop and no pass function."""
@@ -957,6 +1010,24 @@ End
         assert 'lesen = 1' in read
         assert 'Activate(' not in read
         assert read.index('Utility.Wait(0.001)') < read.index('OnUpdate()')
+
+    def test_bare_activate_waits_for_a_last_activator(self, converter):
+        """A GameMode bare Activate goes to the last activator only once there is one (Protectron pods).
+
+        See: docs/commentary/script_convert.md#last-activator
+        """
+        source = """ScriptName PodScript
+Begin OnActivate
+  Activate
+End
+Begin GameMode
+  Activate
+End
+"""
+        result = converter.convert_standalone('PodScript', source, 'ObjectReference', 'PodScript')
+        poll = result.split('Event OnUpdate()', 1)[1]
+        assert 'If TES4_LastActivator\n' in poll
+        assert poll.index('If TES4_LastActivator') < poll.index('Activate(TES4_LastActivator')
 
     def test_non_book_gets_no_read_hook(self, converter):
         """Only scripts on BOOK records turn OnActivate into a read hook."""
@@ -1551,6 +1622,59 @@ class TestScroAliasRecovery:
 # Zero-argument commands read bare
 # ===========================================================================
 
+class TestBytecodeAliasRecovery:
+    """TamRes.esm's CellarKeyholeBronzeScript, bytes as exported: the text says AADDBronzeKey, the record is now
+    CellarBronzeKey, and slot 1 is the local ref `parent` (SCRV), slot 2 the player, slot 3 the key."""
+
+    SCDA = ("1d0000001000080002006d00000000000d100500010072020016001b00040017002058051000002030203d3d2073010020302"
+            "03d3d20262615000b0066020006002058131100001c00010013100900020003006e010000001c00020052100a0002007203006e"
+            "0100000015000700730100020020311900000011000000")
+    BODY = ("scn AADDKeyholeBronzeScript\r\n\r\nshort open\r\nref parent\r\n\r\nbegin onactivate\r\n\r\n"
+            "activate player\r\n\r\nif getlocked == 0 && open == 0\r\n\r\nset parent to getparentref\r\n"
+            "parent.playgroup forward 1\r\nplayer.removeitem AADDBronzeKey 1\r\nset open to 1\r\n\r\nendif\r\n"
+            "\r\nend")
+
+    def _rec(self):
+        """The script's exported SCDA and ref list."""
+        return {"SCDA": self.SCDA, "SCRV[0]": "1", "SCRO[0]": "00000014", "SCRO[1]": "01005EB9"}
+
+    def _xref(self):
+        """The key under its new name, and two ingredients."""
+        x = CrossRefGraph()
+        for fid, edid, rtype in (('01005EB9', 'CellarBronzeKey', 'KEYM'), ('01001DAC', 'Yeast', 'INGR'),
+                                 ('01001671', 'Salt', 'INGR')):
+            x.formid_to_edid[fid] = edid
+            x.edid_to_formid[edid.lower()] = fid
+            x.record_type[fid] = rtype
+        return x
+
+    def test_the_slots_put_the_local_variable_first(self):
+        """SCRV and SCRO number one list, in record order."""
+        from script_convert.scro_refs import compiled_slots
+        assert compiled_slots(self._rec())[1] == [None, '00000014', '01005EB9']
+
+    def test_a_stale_name_beside_locals_and_a_non_form_argument_is_recovered(self):
+        """Locals, the block type and `playgroup forward` defeat the set difference; removeitem reads slot 3."""
+        from script_convert.scro_refs import compiled_slots, resolve_scro_aliases
+        assert resolve_scro_aliases(self.BODY, ['00000014', '01005EB9'], self._xref(),
+                                    compiled_slots(self._rec())) == {'aaddbronzekey': 'CellarBronzeKey'}
+
+    def test_two_stale_names_on_one_line_pair_in_order(self):
+        """TamResBakingScript: the statement reads Yeast then Salt, as the text spells them."""
+        from script_convert.scro_refs import bytecode_aliases
+        scda = bytes.fromhex('1c00010052100f0002007202006e01000000720300')
+        aliases = bytecode_aliases('player.removeitem TamResYeast 1 TamResSalt', (
+            scda, ['00000014', '01001DAC', '01001671']), self._xref())
+        assert aliases == {'tamresyeast': 'Yeast', 'tamressalt': 'Salt'}
+
+    def test_lines_that_do_not_pair_with_statements_recover_nothing(self):
+        """A text edited after its last compile has a different statement count: no line is trusted."""
+        from script_convert.scro_refs import compiled_slots, resolve_scro_aliases
+        body = self.BODY.replace('set open to 1', 'set open to 1\r\nset open to 2')
+        assert resolve_scro_aliases(body, ['00000014', '01005EB9'], self._xref(),
+                                    compiled_slots(self._rec())) == {}
+
+
 class TestBareZeroArgCommands:
 
     def test_getcurrentweatherpercent_reaches_the_real_handler(self):
@@ -1682,7 +1806,7 @@ class TestArgParsing:
         assert ', ' in result
 
     def test_comma_separated(self, converter):
-        result = convert_args(converter, 'DarkBrotherhood, 2', 'setfactionrank', 'ObjectReference')
+        result = convert_args(converter, 'DarkBrotherhood, 2', 'modfactionrank', 'ObjectReference')
         assert 'DarkBrotherhood' in result
         assert '2' in result
         # Should have exactly one comma
@@ -2142,6 +2266,11 @@ class TestAnimAndPackage:
                                          'ObjectReference')
         assert 'DoorRef.GetAnimationVariableBool("TES4IsAnimPlaying")' in result
 
+    def test_isanimplaying_names_its_group(self, converter):
+        """Fallout's group argument asks about that sequence only, not the mesh's looping idle."""
+        result = conv_line(converter, 'if ( IsAnimPlaying backward == 0 )', 'ObjectReference')
+        assert 'GetAnimationVariableBool("TES4IsAnimPlayingbackward")' in result
+
     def test_getiscurrentpackage(self, xref_magic):
         conv = ScriptConverter(xref_magic)
         result = conv_line(conv, 'if GetIsCurrentPackage TestWanderPkg',
@@ -2154,6 +2283,16 @@ class TestAnimAndPackage:
         result = conv_line(conv, 'if ( GetCurrentAIPackage == TestWanderPkg )',
                                     'Actor')
         assert 'GetCurrentPackage() == TestWanderPkg' in result
+
+    def test_dialogue_procedure_reads_the_conversation(self, xref_magic):
+        """Procedure 4 (Dialogue) is a scene or a player conversation; another number stays inert.
+
+        See: docs/commentary/script_convert.md#the-dialogue-procedure
+        """
+        conv = ScriptConverter(xref_magic)
+        result = conv_line(conv, 'if ( GetCurrentAIProcedure != 4 )', 'Actor')
+        assert '!(Self.GetCurrentScene() != None || Self.IsInDialogueWithPlayer())' in result
+        assert 'GetCurrentScene' not in conv_line(ScriptConverter(xref_magic), 'if ( GetCurrentAIProcedure == 8 )', 'Actor')
 
     def test_getcurrentaipackage_vs_number_stays_neutral(self, xref_magic):
         conv = ScriptConverter(xref_magic)
@@ -2389,13 +2528,29 @@ class TestSingletonFixes:
             'ObjectReference')
         assert 'SrazirrRef.RemoveFromFaction(claudemaricthugfaction)' in result
 
-    def test_non_negative_setfactionrank_is_unchanged(self, converter):
-        """Rank 0 is a real rank — 374 corpus calls use it — and must not be
-        turned into a removal."""
+    def test_non_negative_setfactionrank_sets_the_rank(self, converter):
+        """Rank 0 is a real rank (374 corpus calls) and is no removal; SetRank
+        also moves a rank the base record lists.
+
+        See: docs/commentary/morrowind_runtime.md#a-base-listed-faction-rank
+        """
         result = conv_line(converter,
             'player.setfactionrank fightersguild 0', 'ObjectReference')
-        assert 'SetFactionRank(fightersguild, 0)' in result
+        assert 'TES4Polyfill.SetRank(' in result and 'fightersguild, 0)' in result
         assert 'RemoveFromFaction' not in result
+
+    def test_attribute_ranks_go_through_the_removing_set_rank(self):
+        """TES4_Attributes.SetRank and the disposition writers use the remove-then-set SetRank.
+
+        See: docs/commentary/morrowind_runtime.md#a-base-listed-faction-rank
+        """
+        poly = open('script_convert/static_scripts/TES4Polyfill.psc', encoding='utf-8').read()
+        attrs = open('script_convert/static_scripts/TES4_Attributes.psc', encoding='utf-8').read()
+        body = poly[poly.index('Function SetRank('):]
+        body = body[:body.index('EndFunction')]
+        assert 'RemoveFromFaction' in body and 'SetFactionRank' in body
+        assert body.index('RemoveFromFaction') < body.index('SetFactionRank')
+        assert 'TES4Polyfill.SetRank(' in attrs
 
     def test_variable_rank_defers_the_sign_test_to_runtime(self, converter):
         """A non-literal rank (Nehrim's `NehrimSymbolVar`) cannot be decided at
@@ -2902,15 +3057,14 @@ class TestSayTimerConversion:
 
         TES4 returned the selected line's length synchronously and the script
         went on at once; SayLine blocks until the engine has BEGUN the line and
-        returns that line's real length (+ tail).  The pre-charge closes this
-        poll's own `T <= 0` guard for the ~2s a SayLine can take, so a second
-        poll tick cannot start a duplicate.
+        returns that line's real length.  T holds SAY_TIMER_HOLD until then, so
+        the poll's own `T <= 0` guard stays closed while SayLine blocks.
         """
         converter._property_refs['ThadonRef'] = 'Actor'
         result = conv_lines(converter,
             'set timer to ThadonRef.Say DeathSpeech01', 'Quest')
         lines = [l.strip() for l in result.split('\n')]
-        assert lines[0].startswith('timer = 1.75')       # pre-charge
+        assert lines[0].startswith('timer = 601.5  ;')
         assert lines[1] == 'timer = TES4Polyfill.SayLine(ThadonRef, DeathSpeech01, 3)'
         # nothing else Says the line
         assert result.count('.Say(') == 0
@@ -2959,6 +3113,23 @@ class TestSayTimerConversion:
             ScriptConverter.force_greet_slots = saved
         assert 'TES4Polyfill.ForceGreet(TES4ForceGreets, 1, 1, GaiusRef)' in result
 
+    def test_startconversation_on_a_talking_activator_is_the_player_activating_it(self, converter):
+        """A TACT receiver opens its dialogue the Skyrim way: the player activates it.
+
+        See: docs/commentary/script_convert.md#a-talking-activator-starts-a-conversation
+        """
+        from script_convert.cross_ref import CrossRefGraph
+        xref = CrossRefGraph()
+        xref.edid_to_formid['mq09edenref'] = '00095986'
+        xref.record_base['00095986'] = '0007DDCE'
+        xref.record_type['0007DDCE'] = 'TACT'
+        saved, converter.xref = converter.xref, xref
+        try:
+            result = conv_lines(converter, 'MQ09EdenRef.StartConversation Player', 'ObjectReference')
+        finally:
+            converter.xref = saved
+        assert result == 'MQ09EdenRef.Activate(Game.GetPlayer())'
+
     def test_startconversation_walk_runs_the_route_script(self, converter):
         """A started topic whose lines continue hands both actors to the plugin's walk.
 
@@ -2993,6 +3164,26 @@ class TestSayTimerConversion:
             ScriptConverter.force_flee_slots = saved
         assert result == 'TES4Polyfill.FillPoolSlot(TES4ForceFlees, 0, 1, Self)'
 
+    def test_useweapon_fills_a_slot_of_its_call_shapes_pool(self, converter):
+        """`<actor>.UseWeapon <weapon> <source> <target> <rounds> ...` fills a three-alias slot; defaults fill gaps.
+
+        See: docs/commentary/script_convert.md#useweapon-is-a-package
+        """
+        from tes5_import.packages.use_weapon_calls import build_use_weapon_slots
+        line = 'MQ11LDPrimeRef.useWeapon libertyPrimeLaser MQ11LDPrimeREF MQ11Partybus01 3 0 0 1'
+        by_type = {'SCPT': [{'SCTX': f'begin GameMode\n{line}\nBatterREF.useWeapon weapBaseballBat BatterMarker '
+                                     'activatron 1\nend'}]}
+        slots = build_use_weapon_slots(by_type)
+        assert slots == {'batterref|weapbaseballbat|1|1|1|0|0': (0, 1), 'mq11ldprimeref|libertyprimelaser|3|0|0|1|0': (3, 1)}
+        saved = ScriptConverter.use_weapon_slots
+        ScriptConverter.use_weapon_slots = slots
+        try:
+            result = conv_lines(converter, line, 'Actor')
+        finally:
+            ScriptConverter.use_weapon_slots = saved
+        assert result.startswith('TES4Polyfill.UseWeapon(TES4UseWeapons, 3, 1, ')
+        assert result.endswith(', libertyPrimeLaser, MQ11LDPrimeREF, MQ11Partybus01)')
+
     def test_sayline_uses_the_topics_measured_maximum_as_fallback(self, converter):
         from script_convert.converter import ScriptConverter
         saved = ScriptConverter.say_durations
@@ -3003,30 +3194,24 @@ class TestSayTimerConversion:
         finally:
             ScriptConverter.say_durations = saved
         assert 'TES4Polyfill.SayLine(Self, CharGenTaunt2, 14.63)' in result
-        # The pre-charge is FIXED at SAY_START_WAIT + 0.25 -- it covers the
-        # window SayLine can block for, not the line, so a 14.63s line does not
-        # hold the guard for 14.63s the way the old length-scaled charge did.
-        assert 'timer = 1.75  ;' in result
+        assert 'timer = 601.5  ;' in result
 
-    def test_precharge_outlasts_saylines_start_timeout(self):
-        """The pre-charge must cover the whole window SayLine can BLOCK for.
+    def test_say_timer_hold_outlasts_every_sayline_wait(self):
+        """The hold covers SayLine's speaker wait and start timeout, as the polyfill states them.
 
-        SayLine returns fast on a line the engine accepts, but on a DROPPED
-        line it waits SAY_START_WAIT and returns 0.0.  If the pre-charge is
-        shorter, the caller's `T <= 0` guard reopens while SayLine is still
-        blocked and a second poll tick re-enters -- the duplicate-line class
-        the pre-charge exists to prevent.  Keep the two in step.
+        A shorter hold reopens the caller's `T <= 0` guard while SayLine still blocks: the stage-16
+        fragment's Emperor line was lost when a late poll pass drained a 1.75 s pre-charge.
+        See: docs/commentary/script_convert.md#a-say-holds-its-timer
         """
         import re as _re
-        from script_convert.converter import SAY_START_WAIT
+        from script_convert.converter import SAY_HOLD, SAY_START_WAIT, SAY_TIMER_HOLD
         src = open('script_convert/static_scripts/TES4Polyfill.psc',
                    encoding='utf-8').read()
-        m = _re.search(
-            r'Float Function SAY_START_WAIT\(\) Global\s*\n\s*Return\s+([\d.]+)',
-            src)
-        assert m, 'SAY_START_WAIT not found in TES4Polyfill.psc'
-        assert float(m.group(1)) == SAY_START_WAIT, (
-            f'converter SAY_START_WAIT={SAY_START_WAIT} but the polyfill waits {m.group(1)}')
+        for name, value in (('SAY_START_WAIT', SAY_START_WAIT), ('SAY_HOLD', SAY_HOLD)):
+            m = _re.search(rf'Float Function {name}\(\) Global\s*\n\s*Return\s+([\d.]+)', src)
+            assert m and float(m.group(1)) == value, f'converter {name}={value}, polyfill {m and m.group(1)}'
+        assert 'While waited < SAY_HOLD() &&' in src
+        assert SAY_TIMER_HOLD > SAY_HOLD + SAY_START_WAIT - 0.01
 
     def test_sayline_returns_length_only_no_tail(self):
         """SayLine must NOT add a tail to the value it returns.
@@ -3553,6 +3738,7 @@ class TestEarlyReturnKeepsPolling:
 
     SRC = """Scriptname TestEarlyReturn
 short foo
+float fQuestDelayTime
 begin gamemode
 if ( foo == 0 )
     return
@@ -3577,8 +3763,9 @@ End
         body = out.split('Event OnUpdate()')[1].split('EndEvent')[0]
         ret = body.index('Return', body.index('foo == 0'))
         before = [line.strip() for line in body[:ret].rstrip().splitlines()[-2:]]
-        assert before == ['RegisterForSingleUpdate(0.5)', 'TES4_PassAt = 0.0']
-        assert body.rstrip().endswith('RegisterForSingleUpdate(0.5)')
+        arm = 'RegisterForSingleUpdate(TES4Polyfill.QuestDelay(fQuestDelayTime))'
+        assert before == [arm, 'TES4_PassAt = 0.0']
+        assert body.rstrip().endswith(arm)
 
     def test_object_script_uses_the_load_gated_form(self, converter):
         """An object/actor script's poll is MEANT to stop on unload, so both
@@ -3938,6 +4125,55 @@ class TestStartCombatIsForced:
         adds = adds[:adds.index('EndFunction')]
         assert 'HeldTargets[n].IsDead()' in adds and 'HeldAt[n] < 1.0' in adds
 
+    def test_two_foes_stopped_together_end_every_fight_against_both(self):
+        """A drained stop notes the foe it fought; two foes stopped within a second both get
+        StopCombatAlarm (SE02's captain and Gatekeeper), never the player.
+
+        See: docs/commentary/script_convert.md#se02-gatekeeper-killed-by-his-ally
+        """
+        src = open('script_convert/static_scripts/TES4_CombatQueue.psc', encoding='utf-8').read()
+        update = src[src.index('Event OnUpdate()'):src.index('EndEvent')]
+        assert (update.index('Actor foe = attacker.GetCombatTarget()')
+                < update.index('TES4Polyfill.EndCombat(attacker') < update.index('NoteStop(attacker, foe)'))
+        note = src[src.index('Function NoteStop('):]
+        note = note[:note.index('EndFunction')]
+        assert 'now - StoppedAt[i] < 1.0' in note and 'StoppedFoes[i] == akActor || akFoe == other' in note
+        assert 'akActor != player && other != player' in note
+        assert 'akActor.StopCombatAlarm()' in note and 'other.StopCombatAlarm()' in note
+
+    def test_equipitem_equips_only_a_carried_item(self, converter):
+        """TES4 EquipItem goes through EquipOwned (no add), lock flag kept, NS variants silent.
+
+        See: docs/commentary/script_convert.md#equipitem-never-adds
+        """
+        assert conv_line(converter, 'EquipItem SE03ObeliskStaff01 1', 'Actor') == \
+            'TES4Polyfill.EquipOwned(Self, SE03ObeliskStaff01, true)'
+        assert conv_line(converter, 'BaurusRef.EquipItem CGTorch') == \
+            'TES4Polyfill.EquipOwned(BaurusRef, CGTorch, false)'
+        assert conv_line(converter, 'player.EquipItemNS SomeSword') == \
+            'TES4Polyfill.EquipOwned(Game.GetPlayer(), SomeSword, false, True)'
+        src = open('script_convert/static_scripts/TES4Polyfill.psc', encoding='utf-8').read()
+        body = src[src.index('Function EquipOwned('):]
+        body = body[:body.index('EndFunction')]
+        assert 'akActor.GetItemCount(akItem) > 0' in body
+
+    def test_getitemcount_creates_an_untouched_inventory(self, converter):
+        """A reference's GetItemCount goes through the polyfill; the player's stays native.
+
+        See: docs/commentary/script_convert.md#getitemcount-untouched-inventory
+        """
+        assert conv_expr(converter, 'SackRef.GetItemCount Orders < 1') == \
+            'TES4Polyfill.GetItemCount(SackRef, Orders) < 1'
+        assert conv_expr(converter, 'GetItemCount Gold001 > 0', 'ActiveMagicEffect') == \
+            'TES4Polyfill.GetItemCount(GetTargetActor(), Gold001) > 0'
+        assert conv_expr(converter, 'player.GetItemCount Gold001 > 0', 'Quest') == \
+            'Game.GetPlayer().GetItemCount(Gold001) > 0'
+        src = open('script_convert/static_scripts/TES4Polyfill.psc', encoding='utf-8').read()
+        body = src[src.index('Int Function GetItemCount('):]
+        body = body[:body.index('EndFunction')]
+        assert 'akRef.GetItemCount(akRef.GetNthForm(0)) == 0' in body
+        assert body.index('AddItem(token, 1, True)') < body.index('RemoveItem(token, 1, True)')
+
     def test_queue_pair_count_matches_the_importer(self):
         """The queue's fixed pair count is the number of alias pairs the importer writes."""
         from tes5_import.actors.combat_approach import PAIRS
@@ -4197,6 +4433,25 @@ class TestInferExtendsDoesNotBreakBinding:
                     'scn X\n\nbegin gamemode\n\tsetghost 1\nend'):
             assert ScriptConverter._infer_extends(src, 'ObjectReference') == 'Actor'
 
+    def test_a_script_also_on_a_non_actor_keeps_objectreference(self):
+        """FO3 MQ09HoldingCellPresIntercomScript (CREA + TACT): `Look Player` is cast, the type stays bindable."""
+        src = 'scn X\nshort x\nBegin GameMode\n\tif x == 1\n\t\tLook Player\n\tendif\nEnd\n'
+        conv = ScriptConverter(CrossRefGraph())
+        conv.sc.on_object = True
+        out = conv.convert_standalone('X', src, 'ObjectReference', 'X')
+        assert 'extends ObjectReference' in out
+        assert '(Self as Actor).SetLookAt(Game.GetPlayer())' in out
+
+    def test_a_bare_evp_on_a_non_actor_is_cast(self):
+        """Nehrim MQ19DachScript (an ACTI): bare `EVP` must cast Self, or the script does not compile."""
+        src = 'scn X\nshort x\nBegin GameMode\n\tif x == 1\n\t\tEVP\n\t\tStopLook\n\tendif\nEnd\n'
+        conv = ScriptConverter(CrossRefGraph())
+        conv.sc.on_object = True
+        out = conv.convert_standalone('X', src, 'ObjectReference', 'X')
+        assert 'extends ObjectReference' in out
+        assert '(Self as Actor).EvaluatePackage()' in out
+        assert '(Self as Actor).ClearLookAt()' in out
+
 
 class TestBareActorCallUsesTheEventActor:
     """Inside an event that hands us the actor it is about, TES4's implicit
@@ -4330,8 +4585,9 @@ class TestGetCurrentAIPackageNumeric:
         out = conv.convert_standalone(
             'T', 'scn T\nbegin gamemode\nif Guard.GetCurrentAIPackage == WanderA\n'
             'set x to 1\nendif\nend', 'Quest', 'T')
-        assert 'GetCurrentPackage() == WanderA' in out
-        assert '||' not in out
+        test = next(line for line in out.splitlines() if 'GetCurrentPackage()' in line)
+        assert 'GetCurrentPackage() == WanderA' in test
+        assert '||' not in test
 
 
 class TestPlayerControlsShadow:
@@ -4378,6 +4634,21 @@ class TestPlayerControlsShadow:
         i = next(i for i, ln in enumerate(lines)
                  if ln.startswith('Game.DisablePlayerControls()'))
         assert lines[i + 1].startswith('TES4ControlsDisabled.SetValue(1)')
+
+    @pytest.mark.parametrize('line, call', [
+        ('DisablePlayerControls 0 0 1',
+         'Game.DisablePlayerControls(false, true, false, false, false, false, false)'),
+        ('DisablePlayerControls',
+         'Game.DisablePlayerControls(true, true, false, false, false, true, false)'),
+        ('EnablePlayerControls 1 1 0',
+         'Game.EnablePlayerControls(true, false, true, true, true, true, true)'),
+    ])
+    def test_fallout_flags_pick_the_controls(self, converter, monkeypatch, line, call):
+        """FO3 `0 0 1` disables fighting only; it froze the player before the G.O.A.T."""
+        monkeypatch.setattr(ScriptConverter, 'fallout_source', True)
+        out = converter.convert_standalone(
+            'T', f'scn T\nbegin gamemode\n{line}\nend', 'Quest', 'T')
+        assert call in out
 
 
 # ===========================================================================
@@ -4722,8 +4993,7 @@ end
         assert 'OnTrigger(akActionRef)' in entry
 
     def test_block_filter_survives_the_delegation(self, converter):
-        """The filter guard lives in the OnTrigger body, so the entry path
-        inherits it rather than running unfiltered."""
+        """The filter guard lives in the body, so every path into it stays filtered."""
         src = "scn T\nshort x\nbegin onTrigger player\n  set x to 1\nend\n"
         out = converter.convert_standalone('T', src, 'ObjectReference', 'T')
         body = out.split('Function TES4_OnTriggerBody(')[1].split('EndFunction')[0]
@@ -5396,6 +5666,18 @@ class TestQuestStartDoesNotClobberSeededWrites:
             < body.index('akQuest.CombatantsKilled = v0')
         assert 'Float v1 = akQuest.OpenTimer' in body
 
+    def test_restart_restores_only_a_variable_still_at_its_reset_value(self, converter):
+        """A stage set by a second caller runs before the write-back ends; its value must stay.
+
+        See: docs/commentary/script_convert.md#setstage-start-keeps-variables
+        """
+        out = converter.convert_standalone(
+            'ArenaScript', 'scn ArenaScript\nshort CombatantsKilled\n'
+            'float OpenTimer\nbegin gamemode\nend', 'Quest', 'ArenaScript')
+        body = out[out.index('Function TES4Start(TES4_ArenaScript akQuest) Global'):]
+        assert body.index('If akQuest.CombatantsKilled == 0') < body.index('akQuest.CombatantsKilled = v0')
+        assert 'If akQuest.OpenTimer == 0.0' in body
+
     def test_setstage_rechecks_alias_packages(self, converter):
         """TES4SetStage sets the stage, then signals the quest's package aliases.
 
@@ -5427,6 +5709,23 @@ class TestQuestStartDoesNotClobberSeededWrites:
         tested = choice_tested_vars(infos, {0x36660: {3: 'ghostTalk'}}, {0x36660: 'MQ09'})
         assert tested == {0x36666: {'MQ09.ghostTalk'}}
 
+    def test_an_added_topic_tests_what_its_lines_test(self):
+        """Jayred's Gatekeeper answer adds SE02Gardens, whose lines need SE02.JayredGardens: that write runs at Begin.
+
+        See: docs/commentary/script_convert.md#choice-gate-writes-run-at-begin
+        """
+        from script_convert.conversation_sequence import choice_tested_vars, split_choice_writes
+        raw = struct.pack('<BxxxfHxxII', 0, 1.0, 79, 0x11F9D, 33).hex()
+        infos = [{'FormID': '0008E4C8', 'ParentDIAL': '00011F97', 'AddTopicCount': '1', 'AddTopic[0]': '0003E7CF'},
+                 {'FormID': '0008E4F7', 'ParentDIAL': '0003E7CF', 'Condition[0].Raw': raw}]
+        tested = choice_tested_vars(infos, {0x11F9D: {33: 'JayredGardens'}}, {0x11F9D: 'SE02'})
+        assert tested == {0x08E4C8: {'SE02.JayredGardens'}}
+        early, rest = split_choice_writes(['  SE02.JayredGardens = 1'], tested[0x08E4C8])
+        assert early == ['  SE02.JayredGardens = 1'] and rest == []
+        stage = struct.pack('<BxxxfHxxII', 0, 1.0, 59, 0x11F9D, 150).hex()
+        infos[1]['Condition[0].Raw'] = stage
+        assert choice_tested_vars(infos, {0x11F9D: {33: 'JayredGardens'}}, {0x11F9D: 'SE02'}) == {}
+
     def test_a_choice_tested_write_moves_to_begin(self):
         """A top-level step of a tested variable moves; one after a read or a return stays.
 
@@ -5457,6 +5756,28 @@ class TestQuestStartDoesNotClobberSeededWrites:
         assert split_choice_writes(['  Foo()', stage], tested) == ([], ['  Foo()', stage])
         other = '  TES4_MQ11Script.TES4SetStage(MQ11 as TES4_MQ11Script, 30)'
         assert split_choice_writes([other], tested) == ([], [other])
+
+    def test_a_begin_write_of_its_own_gate_waits_for_the_end(self):
+        """Sarah (FO3 MQ01): the greeting, gated GetStage MQ01 < 60, sets 60 in its Begin script and offers three
+        replies; Skyrim rechecks the line's conditions when it lists them, so the set waits for the End.
+
+        See: docs/commentary/script_convert.md#own-gate-writes-wait-for-the-end
+        """
+        from script_convert.conversation_sequence import order_writes
+        gate = struct.pack('<BxxxfHxxII', 0x80, 60.0, 58, 0x14E87, 0).hex()
+        greeting = {'FormID': '000228A0', 'ParentDIAL': '000000C8', 'Choice[0]': '000A6D41',
+                    'Condition[0].Raw': gate}
+        stage = '  TES4_MQ01Script.TES4SetStage(MQ01 as TES4_MQ01Script, 60)'
+        names = {0x14E87: 'MQ01'}
+        assert order_writes([stage], ['  Foo()'], set(), greeting, {}, names) == ([], [stage, '  Foo()'])
+        assert order_writes([stage], [], {'stage:mq01'}, greeting, {}, names) == ([stage], [])
+        plain = {k: v for k, v in greeting.items() if k != 'Choice[0]'}
+        assert order_writes([stage], [], set(), plain, {}, names) == ([stage], [])
+        open_gate = dict(greeting, **{'Condition[0].Raw': struct.pack('<BxxxfHxxII', 0x80, 40.0, 58, 0x14E87, 0).hex()})
+        early = '  TES4_MQ01Script.TES4SetStage(MQ01 as TES4_MQ01Script, 36)'
+        assert order_writes([early], [], set(), open_gate, {}, names) == ([early], []), 'a write leaving it open stays'
+        done = dict(greeting, **{'Condition[0].Raw': struct.pack('<BxxxfHxxII', 0, 0.0, 59, 0x14E87, 60).hex()})
+        assert order_writes([stage], [], set(), done, {}, names) == ([], [stage])
 
     def test_object_script_has_no_restart(self, converter):
         """Only a quest script is restarted, so only it carries TES4Start."""
@@ -6203,6 +6524,11 @@ class TestFalloutCastAliases:
                          'Quest')
         assert line == 'TestSpell.Cast(Game.GetPlayer(), Game.GetPlayer())'
 
+    def test_do_is_damage_object(self, converter):
+        """`MQ11Partybus01.do 1000` (the destroy trigger's "make sure vertibird is destroyed") damages the object."""
+        line = conv_line(converter, 'MQ11Partybus01.do 1000', 'ObjectReference')
+        assert line == 'MQ11Partybus01.DamageObject(1000 as Float)'
+
 
 class TestConsoleSavesAreDropped:
     """A save manager's console saves write nothing; `Autosave` still saves.
@@ -6221,6 +6547,69 @@ class TestConsoleSavesAreDropped:
     def test_autosave_still_saves(self, converter):
         """`Autosave` stays the engine's rotating autosave."""
         assert conv_line(converter, 'Autosave', 'Quest') == 'Game.RequestAutoSave()'
+
+
+def test_a_copy_of_the_player_is_frenzied_to_fight_the_player():
+    """SE11's shadow: ForceCombatNow gives an attacker of the player's own base aggression 3 against the player.
+
+    See: docs/commentary/script_convert.md#a-copy-of-the-player-is-not-the-player
+    """
+    poly = open('script_convert/static_scripts/TES4Polyfill.psc', encoding='utf-8').read()
+    body = poly[poly.index('Bool Function ForceCombatNow('):]
+    body = body[:body.index('EndFunction')]
+    rule = body.index('akAttacker.GetActorBase() == player.GetActorBase()')
+    assert 'SetActorValue("Aggression", 3)' in body[rule:] and rule < body.index('StartCombat(akTarget)')
+
+
+def test_sayto_with_a_comma_names_its_topic():
+    """SESheogorathScript's `set Timer to Sayto SESheogorathREF, SE11SheogorathFarewell1` drives that topic."""
+    from script_convert.pipeline import scan_say_topics
+    by_type = {'DIAL': [{'EditorID': 'SE11SheogorathFarewell1'}, {'EditorID': 'Hello'}],
+               'SCPT': [{'SCTX': 'begin GameMode\nset Timer to Sayto SESheogorathREF, SE11SheogorathFarewell1\n'
+                                 'Say Hello\nend'}]}
+    assert scan_say_topics(by_type) == {'se11sheogorathfarewell1', 'hello'}
+
+
+def test_a_ref_tested_against_a_marker_is_not_promoted_to_actor(converter):
+    """SEObeliskNewSCRIPT: `myActivator` holds the SEObeliskTurnOn marker too, so it stays an ObjectReference.
+
+    See: docs/commentary/script_convert.md#ref-tested-against-a-marker
+    """
+    for name, fid, sig in (('SEObeliskTurnOn', '0008D9DB', 'REFR'), ('SEKithlanRef', '00012345', 'ACHR')):
+        converter.sc.property_refs[name] = 'ObjectReference'
+        converter.xref.edid_to_formid[name.lower()] = fid
+        converter.xref.record_type[fid] = sig
+    src = ('scn O\nref myActivator\nshort active\nbegin OnActivate\nset myActivator to GetActionRef\n'
+           'if myActivator.GetInFaction SEOrderPriestFaction == 1\nmyActivator.evp\n'
+           'elseif myActivator.GetIsReference SEObeliskTurnOn == 1\nset active to 1\nendif\nend\n')
+    out = converter.convert_standalone('O', src, 'ObjectReference', 'O')
+    assert 'ObjectReference Property myActivator Auto' in out and '  myActivator = akActionRef\n' in out
+    assert 'myActivator == SEObeliskTurnOn' in out
+    assert '(myActivator as Actor).IsInFaction(' in out and '(myActivator as Actor).EvaluatePackage()' in out
+    npc = converter.convert_standalone('H', src.replace('SEObeliskTurnOn', 'SEKithlanRef'), 'ObjectReference', 'H')
+    assert 'Actor Property myActivator Auto' in npc
+
+
+class TestFrameFadesAreRates:
+    """A GameMode float step that a fade command shows is per frame: x 30 x the pass's seconds.
+
+    See docs/commentary/script_convert.md#frame-fades-are-rates.
+    """
+
+    def test_alpha_fade_steps_by_the_frames_of_the_pass(self, converter):
+        """SESheogorathScript's `alpha - .01` + SetActorAlpha fades at 30 frames a second."""
+        src = ('scn F\nfloat alpha\nbegin GameMode\nset alpha to alpha - .01\n'
+               'setactoralpha alpha\nend\n')
+        out = converter.convert_standalone('F', src, 'Actor', 'F')
+        assert 'alpha = alpha - 0.01 * 30.0 * TES4_SecondsPassed' in out.replace('(', '').replace(')', '')
+        assert 'TES4_SecondsPassed = TES4_Now - TES4_LastTick' in out
+
+    def test_a_step_no_fade_shows_stays_as_written(self, converter):
+        """A say-length padding (`sayLength + 4`) is a one-off add, not a frame step."""
+        src = ('scn S\nfloat sayLength\nbegin GameMode\nset sayLength to sayLength + 4\nend\n')
+        out = converter.convert_standalone('S', src, 'Actor', 'S')
+        assert 'sayLength = sayLength + 4' in out.replace('(', '').replace(')', '')
+        assert 'TES4_SecondsPassed' not in out
 
 
 class TestGameModeStepsAreRates:
@@ -6320,6 +6709,8 @@ def test_compile_dependent_refuses_stale_root_statics(tmp_path, monkeypatch, cap
     import papyrus_compile as compiler
 
     monkeypatch.setattr(compiler, 'SCRIPT_DIR', tmp_path)
+
+    monkeypatch.setattr(compiler, 'DATA_ROOT', tmp_path)
     _shared_pack_export(tmp_path)
     source = _shared_pack_output(tmp_path, False)
     (source / 'TES4Polyfill.psc').write_text('Scriptname TES4Polyfill Hidden\n')
@@ -6341,6 +6732,8 @@ def test_compile_shared_sources_respects_empty_plugin_ownership(tmp_path, monkey
     import papyrus_compile as compiler
 
     monkeypatch.setattr(compiler, 'SCRIPT_DIR', tmp_path)
+
+    monkeypatch.setattr(compiler, 'DATA_ROOT', tmp_path)
     _shared_pack_export(tmp_path)
     source = _shared_pack_output(tmp_path, owns_script)
     output = tmp_path / 'output'
@@ -6362,3 +6755,27 @@ def test_compile_shared_sources_respects_empty_plugin_ownership(tmp_path, monkey
     assert compiled_names == ({'OwnScript'} if owns_script else set())
     assert (source / 'MasterScript.psc').is_file()
 
+
+
+def test_a_quest_poll_follows_its_own_quest_delay():
+    """A TES4 quest without an authored delay re-arms at its fQuestDelayTime (5 s while 0); others keep theirs.
+
+    See: docs/commentary/script_convert.md#a-quest-script-keeps-its-delay
+    """
+    from script_convert.context import ScriptContext
+    from script_convert.poll_interval import rearm_interval, update_interval
+    sc = ScriptContext()
+    sc.var_types = {'fquestdelaytime': 'Float'}
+    assert rearm_interval(sc, 'Quest') == 'TES4Polyfill.QuestDelay(fQuestDelayTime)'
+    assert rearm_interval(sc, 'Actor') == update_interval(sc)
+    sc.var_types = {}
+    assert rearm_interval(sc, 'Quest') == '5.0'
+    sc.quest_delay = 2.0
+    assert rearm_interval(sc, 'Quest') == '2.0'
+
+
+def test_setting_another_quests_delay_stores_it_and_starts_its_pass(converter_with_quests):
+    """`set Q.fQuestDelayTime to N` writes the delay its poll re-arms at, then starts its next pass at that delay."""
+    result = conv_lines(converter_with_quests, 'set MQ01.fQuestDelayTime to 0.1', 'Quest')
+    assert result.split('\n') == ['MQ01.fQuestDelayTime = 0.1',
+                                  'MQ01.RegisterForSingleUpdate(TES4Polyfill.QuestDelay(0.1))']

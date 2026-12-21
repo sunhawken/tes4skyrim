@@ -1,42 +1,42 @@
 """FO3/FNV gun parts: the `##` node tracks of the actor clips become
-NiControllerSequences inside the weapon mesh, one per clip stem.
+NiControllerSequences inside the weapon mesh, one per clip stem and view
+(a first-person clip's named with FIRST_PERSON_PART_SUFFIX).
 
 See: docs/commentary/asset_convert_falloutnv.md#gun-parts
 """
 
-import glob
 import os
 import re
+from types import SimpleNamespace
 
-import numpy as np
-
-from asset_convert.havok.gun_anim_falloutnv import classify_stem
-from asset_convert.havok.gun_vocabulary_falloutnv import PART_PREFIX
-from asset_convert.havok.kf_decode import decode_kf
-from asset_convert.havok.kf_writer import KEY_LINEAR, KEY_QUADRATIC
+from asset_convert.havok.gun_anim_falloutnv import classify_stem, key_times
+from asset_convert.havok.gun_vocabulary_falloutnv import (FIRST_PERSON_PART_SUFFIX, PART_PREFIX, SPIN_ACTIONS,
+                                                          spin_part_event)
+from asset_convert.havok.kf_decode import BoneTrack, decode_kf
+from asset_convert.havok.kf_writer import transform_interpolator
 from asset_convert.nif.morphs import object_palette
-from asset_convert.nif.sequences import transform_manager
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.sequences import CYCLE_CLAMP, CYCLE_LOOP, transform_manager
+from asset_convert.nif.tread_falloutnv import tread_sequences
+from asset_convert.sources import source_files
+from asset_convert.nif.nifcore import NifFormat
 
-#: NiControllerSequence cycle type CLAMP.
-CYCLE_CLAMP = 2
 _NODE_NAME_RE = re.compile(rb'##[A-Za-z0-9_:.]{1,40}')
-#: `_male` clip folder -> {part node: {clip stems animating it}}, built once per process.
+#: (clip folder under characters, sequence name suffix): third person, then first person.
+PART_VIEWS = (('_male', ''), ('_1stperson', FIRST_PERSON_PART_SUFFIX))
+#: clip folder -> {part node: {clip stems animating it}}, built once per process.
 _PART_INDEX = {}
 #: kf path -> DecodedClip, per process.
 _DECODED = {}
 
 
-def clip_dir_for(src_path: str) -> str:
-    """The FNV `_male` clip folder beside a source mesh path, '' if none."""
+def clip_dir_for(src_path: str, folder: str = '_male') -> str:
+    """The FNV clip folder (`_male`, `_1stperson`) beside a source mesh path, '' if none."""
     norm = src_path.replace('\\', '/')
     i = norm.lower().rfind('/meshes/')
     if i < 0:
         return ''
-    d = os.path.join(norm[:i], 'meshes', 'characters', '_male')
-    return d if os.path.isdir(d) else ''
+    d = os.path.join(norm[:i], 'meshes', 'characters', folder)
+    return d if source_files.is_dir(d) else ''
 
 
 def _part_index(clip_dir: str) -> dict:
@@ -45,13 +45,13 @@ def _part_index(clip_dir: str) -> dict:
     if clip_dir in _PART_INDEX:
         return _PART_INDEX[clip_dir]
     index = {}
-    for kf in glob.glob(os.path.join(clip_dir, '*.kf')):
-        stem = os.path.splitext(os.path.basename(kf))[0].lower()
-        c = classify_stem(stem)
+    for name in source_files.listdir(clip_dir):
+        stem, ext = os.path.splitext(name)
+        c = classify_stem(stem.lower()) if ext.lower() == '.kf' else None
         if c is None or c['prefix'].startswith('pa'):
             continue
-        with open(kf, 'rb') as f:
-            names = set(_NODE_NAME_RE.findall(f.read()))
+        names = set(_NODE_NAME_RE.findall(source_files.read_bytes(os.path.join(clip_dir, name))))
+        stem = stem.lower()
         for n in names:
             index.setdefault(n.decode('latin-1'), set()).add(stem)
     _PART_INDEX[clip_dir] = index
@@ -73,49 +73,13 @@ def _part_nodes(root) -> dict:
             and b.name.startswith(PART_PREFIX.encode())}
 
 
-def _interpolator(track, times):
-    """A NiTransformInterpolator holding the track's sampled keys."""
-    interp = NifFormat.NiTransformInterpolator()
-    td = NifFormat.NiTransformData()
-    interp.data = td
-    interp.scale = float(track.scales[0]) if track.scales is not None else 1.0
-    if track.translations is not None:
-        interp.translation.x, interp.translation.y, interp.translation.z = (
-            float(v) for v in track.translations[0])
-        td.translations.interpolation = KEY_LINEAR
-        td.translations.num_keys = len(times)
-        td.translations.keys.update_size()
-        for k, (t, v) in enumerate(zip(times, track.translations)):
-            key = td.translations.keys[k]
-            key.time = float(t)
-            key.value.x, key.value.y, key.value.z = (float(c) for c in v)
-    if track.rotations is not None:
-        (interp.rotation.w, interp.rotation.x, interp.rotation.y,
-         interp.rotation.z) = (float(v) for v in track.rotations[0])
-        td.rotation_type = KEY_QUADRATIC
-        td.num_rotation_keys = len(times)
-        td.quaternion_keys.update_size()
-        for k, (t, q) in enumerate(zip(times, track.rotations)):
-            qk = td.quaternion_keys[k]
-            qk.time = float(t)
-            qk.value.w, qk.value.x, qk.value.y, qk.value.z = (float(v) for v in q)
-    if track.scales is not None and np.ptp(track.scales) > 1e-6:
-        td.scales.interpolation = KEY_LINEAR
-        td.scales.num_keys = len(times)
-        td.scales.keys.update_size()
-        for k, (t, s) in enumerate(zip(times, track.scales)):
-            td.scales.keys[k].time = float(t)
-            td.scales.keys[k].value = float(s)
-    return interp
-
-
-def _sequence(stem: str, clip, tracks: list, root, manager, controller):
+def part_sequence(stem: str, clip, tracks: list, root, manager, controller, cycle=CYCLE_CLAMP):
     """One NiControllerSequence named `stem` over the given part tracks."""
     seq = NifFormat.NiControllerSequence()
     seq.name = stem.encode('latin-1')
     seq.start_time = 0.0
     seq.stop_time = float(clip.duration)
-    seq.cycle_type = CYCLE_CLAMP
+    seq.cycle_type = cycle
     seq.frequency = 1.0
     seq.weight = 1.0
     seq.manager = manager
@@ -134,7 +98,7 @@ def _sequence(stem: str, clip, tracks: list, root, manager, controller):
         cb.controller_type = b'NiTransformController'
         cb.priority = 0
         cb.controller = controller
-        cb.interpolator = _interpolator(tr, clip.times)
+        cb.interpolator = transform_interpolator(tr, clip.times)
     return seq
 
 
@@ -144,32 +108,78 @@ def _manager(root, nodes: dict):
     return transform_manager(root, palette, list(nodes.values()))
 
 
-def add_gun_part_sequences(data, src_path: str) -> list:
-    """Give a FNV weapon mesh one sequence per actor clip that animates its
-    `##` nodes; the sequence carries the clip's stem as its name, which the
-    actor clip raises as an event. Returns the names of the sequences added.
+def _clip_span(clip, tracks: list, start: float, stop: float) -> tuple:
+    """(clip, tracks) of the clip's frames from `start` to `stop` seconds, rebased to start at 0: a sequence
+    plays from 0, holding its first key until a later start time."""
+    keep = (clip.times >= start - 1e-4) & (clip.times <= stop + 1e-4)
+    times = clip.times[keep] - clip.times[keep][0]
+
+    def cut(a):
+        """The kept rows of one channel."""
+        return None if a is None else a[keep]
+
+    return (SimpleNamespace(duration=float(times[-1]), times=times),
+            [BoneTrack(bone=t.bone, translations=cut(t.translations), rotations=cut(t.rotations),
+                       scales=cut(t.scales)) for t in tracks])
+
+
+def _spin_phases(stem: str, suffix: str, clip, tracks: list) -> list:
+    """A spin clip's held loop (`Fire` to `Loop` key, cycled) and stop (its first, resting frame, clamped)
+    sequences, named as the spin machine's part events; [] for any other clip.
+    See: docs/commentary/asset_convert_falloutnv.md#spin-release
     """
-    clip_dir = clip_dir_for(src_path)
-    if not clip_dir or '/weapons/' not in src_path.replace('\\', '/').lower():
+    keys = key_times(clip, {'fire', 'loop'})
+    if classify_stem(stem)['action'] not in SPIN_ACTIONS or len(keys) < 2:
+        return []
+    event = stem + suffix
+    held = _clip_span(clip, tracks, keys['fire'], keys['loop'])
+    rest = _clip_span(clip, tracks, 0.0, float(clip.times[1]))
+    return [(spin_part_event(event, '_loop'), *held, CYCLE_LOOP),
+            (spin_part_event(event, '_stop'), *_first_frame(*rest), CYCLE_CLAMP)]
+
+
+def _first_frame(clip, tracks: list) -> tuple:
+    """(clip, tracks) holding the first frame's pose over the span's length."""
+    def held(a):
+        """Every row set to the first."""
+        return None if a is None else a[:1].repeat(len(a), axis=0)
+    return clip, [BoneTrack(bone=t.bone, translations=held(t.translations), rotations=held(t.rotations),
+                            scales=held(t.scales)) for t in tracks]
+
+
+def _view_sequences(clip_dir: str, suffix: str, nodes: dict) -> list:
+    """[(sequence name, clip, tracks, cycle)] for one view's clips that animate the mesh's part nodes."""
+    index = _part_index(clip_dir)
+    out = []
+    for stem in sorted(set().union(*(index.get(n, set()) for n in nodes))):
+        clip = _decoded(os.path.join(clip_dir, stem + '.kf'))
+        tracks = [t for t in (clip.tracks if clip else []) if t.bone in nodes]
+        if tracks:
+            out.append((stem + suffix, clip, tracks, CYCLE_CLAMP))
+            out += _spin_phases(stem, suffix, clip, tracks)
+    return out
+
+
+def add_gun_part_sequences(data, src_path: str) -> list:
+    """Give a FNV weapon mesh one sequence per actor clip and view that animates its `##` nodes, named as the
+    actor clip's part event (the stem, plus the first-person suffix). Returns the names added.
+
+    The two views move a carried part differently (the Fat Man's round 55 units apart), and each view's
+    weapon model plays its own. See: docs/commentary/asset_convert_falloutnv.md#gun-parts
+    """
+    if '/weapons/' not in src_path.replace('\\', '/').lower():
         return []
     added = []
-    index = _part_index(clip_dir)
     for root in data.roots:
-        if not isinstance(root, NifFormat.NiNode):
-            continue
-        nodes = _part_nodes(root)
-        stems = set().union(*(index.get(n, set()) for n in nodes))
-        if not stems:
+        nodes = _part_nodes(root) if isinstance(root, NifFormat.NiNode) else {}
+        seqs = [s for folder, suffix in PART_VIEWS if (d := clip_dir_for(src_path, folder))
+                for s in _view_sequences(d, suffix, nodes) + tread_sequences(d, suffix, nodes)] if nodes else []
+        if not seqs:
             continue
         mgr, ctrl = _manager(root, nodes)
-        for stem in sorted(stems):
-            clip = _decoded(os.path.join(clip_dir, stem + '.kf'))
-            tracks = [t for t in (clip.tracks if clip else []) if t.bone in nodes]
-            if not tracks:
-                continue
-            seq = _sequence(stem, clip, tracks, root, mgr, ctrl)
+        for name, clip, tracks, cycle in seqs:
             mgr.num_controller_sequences += 1
             mgr.controller_sequences.update_size()
-            mgr.controller_sequences[-1] = seq
-            added.append(stem)
+            mgr.controller_sequences[-1] = part_sequence(name, clip, tracks, root, mgr, ctrl, cycle)
+            added.append(name)
     return added

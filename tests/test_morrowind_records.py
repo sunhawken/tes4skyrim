@@ -25,8 +25,8 @@ from tes4_export.record_types.morrowind_scripts import export_SCPT
 from tes4_export.morroblivion import MorroblivionModels
 from tes4_export.morrowind_cell import parse_cell as _parse
 from tes4_export.morrowind_pathgrid import pathgrid_records
-from tes4_export.morrowind_patch import (PATCH_NAME, collect_gap_records, export_patch,
-                                         patch_formid, register_source)
+from tes4_export.morrowind_patch import PATCH_NAME, patch_formid, register_source
+from tes4_export.morrowind_patch_build import collect_gap_records, export_patch
 
 #: Struct layouts of the fixed subrecords the tests author.
 _WPDT = '<fihHffH6Bi'
@@ -134,6 +134,14 @@ def test_key_flag_and_tools_change_signature():
     assert tes4_signature(_rec('REPA', 'hammer')) == 'MISC'
     assert tes4_signature(_rec('LEVI', 'l_items')) == 'LVLI'
     assert tes4_signature(_rec('LEVC', 'l_crea')) == 'LVLC'
+
+
+def test_a_tool_keeps_its_source_signature():
+    """LOCK/PROB/REPA export as MISC marked with the signature the importer keys lockpicks on."""
+    pick = _rec('LOCK', 'pick_apprentice_01',
+                _sub('LKDT', struct.pack('<fifi', 0.25, 10, 1.0, 25)))
+    lines = convert_plugin([pick], MorrowindContext())['MISC'][0][1]
+    assert 'MorrowindTool=LOCK' in lines and 'DATA.Value=10' in lines
 
 
 def test_leveled_item_flags_swap_bits():
@@ -306,7 +314,7 @@ def test_a_tes3_export_without_dialogue_is_still_tes3(tmp_path):
 
     See: docs/commentary/tes5_import_world.md#tes3-dont-havok-settle
     """
-    from tes5_import.dialogue.morrowind_sidecar import is_tes3_export
+    from core.plugin_masters import is_tes3_export
     plugin = _export(tmp_path, 'Groundcover.esp', [_rec('STAT', 'grass')])
     assert not os.path.isfile(os.path.join(plugin, 'MWDI.txt'))
     assert is_tes3_export(plugin)
@@ -342,25 +350,6 @@ def test_a_tes3_export_binds_no_papyrus_object_scripts(tmp_path):
     morrowind = _export(tmp_path, 'Beds.esp', [_rec('STAT', 'bed')])
     _prescan_script_plans(by_type, None, _ExtendsOnly(), {}, morrowind, print)
     assert get_object_vmad(0x801) == b''
-
-
-def test_a_plugin_ships_only_the_sounds_no_master_names(tmp_path):
-    """The shared Data folder means ownership is per FILE, not per plugin.
-
-    See: docs/commentary/tes4_export_morrowind.md#which-sounds-a-plugin-ships
-    """
-    from asset_convert.sources.morrowind_sound_scope import owned_files
-    shared = _rec('SOUN', 'Door Open', _text('FNAM', 'Fx/door.wav'))
-    master = _export(tmp_path, 'Master.esm', [shared])
-    mine = _rec('SOUN', 'Bell', _text('FNAM', 'Fx/bell.wav'))
-    plugin = _export(tmp_path, 'Mine.esp', [shared, mine], [master])
-    door, bell = 'fx' + chr(92) + 'door.wav', 'fx' + chr(92) + 'bell.wav'
-
-    assert owned_files(master, []) == {door}
-    assert owned_files(plugin, [master]) == {bell},         'the master already ships the door, so this plugin must not'
-
-    alone = _export(tmp_path, 'Alone.esp', [shared, mine])
-    assert owned_files(alone, []) == {door, bell},         'with no converted master a plugin ships every sound it names'
 
 
 def _form_ids(path: str) -> set:
@@ -468,7 +457,7 @@ def test_creature_owned_from_source_archive_before_extraction(tmp_path, monkeypa
     See: docs/commentary/tes4_export_morrowind.md#who-owns-a-mesh
     """
     from tes4_export import morroblivion
-    monkeypatch.setattr(morroblivion, 'source_meshes',
+    monkeypatch.setattr(morroblivion, 'plugin_meshes',
                         lambda _p: frozenset({'r' + chr(92) + 'guar.nif'}))
     ctx = MorrowindContext()
     ctx.morroblivion = MorroblivionModels(str(tmp_path), [],

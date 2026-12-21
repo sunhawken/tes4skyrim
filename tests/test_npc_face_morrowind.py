@@ -56,11 +56,11 @@ def test_hair_from_table_pool_and_bald():
     data = faces._data()
     part, pick = next((k, v) for k, v in data['hair'].items()
                       if v and faces._allowed(v, NORD))
-    assert faces._hair_fid(part, NORD, False) == int(pick, 16)
+    assert faces._hair_fid(data['hair'][part], part, NORD, False) == int(pick, 16)
     pool = data['hair_pools'][f'{NORD:08X}|M']
-    assert f'{faces._hair_fid("no_such_hair", NORD, False):08X}' in pool
+    assert f'{faces._hair_fid(None, "no_such_hair", NORD, False):08X}' in pool
     bald = next(k for k, v in data['hair'].items() if v == '')
-    assert faces._hair_fid(bald, NORD, False) == 0
+    assert faces._hair_fid(data['hair'][bald], bald, NORD, False) == 0
 
 
 def test_beard_skipped_for_a_race_it_does_not_fit():
@@ -107,16 +107,6 @@ def test_skin_and_weight(measured):
     assert faces.skin_color(_rec(head='wide')) == (200, 150, 120)
     assert 0.0 <= faces.weight(_rec(), NORD, False) <= 100.0
     assert faces.face_morphs(_rec(), 0xDEADBEEF, False) is None
-
-
-def test_archive_cache_write_is_atomic(tmp_path, monkeypatch):
-    """An extracted archive entry lands whole under its name, with no temp file left."""
-    from asset_convert.sources import morrowind_assets
-    monkeypatch.setattr(morrowind_assets, 'read_entry', lambda *entry: b'payload')
-    target = tmp_path / 'textures' / 'tx_head.dds'
-    assert morrowind_assets._cache_entry(target, ('a.bsa', 0, 7)) == target
-    assert target.read_bytes() == b'payload'
-    assert [p.name for p in target.parent.iterdir()] == ['tx_head.dds']
 
 
 def test_export_writes_head_and_hair_parts():

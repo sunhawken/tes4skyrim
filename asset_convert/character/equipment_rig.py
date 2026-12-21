@@ -20,6 +20,8 @@ import numpy as np
 from asset_convert import paths
 from asset_convert.character.body_wrap import wrap_available, wrap_has_head
 from asset_convert.character.bow_rig import add_bow_rig
+from asset_convert.character.fist_weapon_falloutnv import fist_seat
+from asset_convert.character.held_light_morrowind import HELD_LIGHT_PRN, held_light_rotation
 from asset_convert.character.head_gear import (fit_prn_head_blocks,
                                                remap_bone_names)
 from asset_convert.character.prn_skin import (BODY_PART_FALLBACK_PRN_BONE,
@@ -31,13 +33,14 @@ from asset_convert.character.prn_skin import (BODY_PART_FALLBACK_PRN_BONE,
 from asset_convert.character.skin_replacement import (apply_armor_offset,
                                                       collect_skin_info,
                                                       strip_body_skin_geometry)
-from asset_convert.character.wearable_plan import mesh_is_ammo, mesh_weapon_prn
+from asset_convert.character.wearable_plan import HELD_PRN, mesh_is_ammo, mesh_is_fist_weapon, mesh_weapon_prn
 from asset_convert.character.skin_retarget import (dominant_body_part,
                                                    regen_skin_partition,
                                                    retarget_skin_to_skyrim)
 from asset_convert.character.skyrim_overrides import (
     ARMOR_PIECE_OFFSETS,
     ARMOR_PIECE_OFFSETS_PRN,
+    SBP_32_BODY,
     SHIELD_INV_MARKER_ROT_X,
     SHIELD_INV_MARKER_ROT_Y,
     SHIELD_INV_MARKER_ROT_Z,
@@ -56,15 +59,13 @@ from asset_convert.collision.collision_falloutnv import is_fallout_source
 from asset_convert.collision.collision_constraints import (
     enforce_ragdoll_tree, scale_constraint_pivots,
     strip_marker_collision_bodies)
-from asset_convert.havok.hkx_skeleton import BONE_RENAMES
+from asset_convert.havok.hkx_skeleton import BONE_RENAMES, SHEATH_RENAMES
 from asset_convert.nif.inv_marker import compute_inv_rotation
 from asset_convert.nif.nif_converter_morrowind import is_morrowind
-from asset_convert.nif.nif_flags import NIF_FLAGS
+from asset_convert.nif.nif_flags import NIF_FLAG_HIDDEN, NIF_FLAGS
 from asset_convert.nif.nif_passes import add_bsx_flags
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 
 # ---------------------------------------------------------------------------
@@ -73,12 +74,12 @@ from pyffi.formats.nif import NifFormat
 
 #: Oblivion Prn -> Skyrim skeleton node; see the doc, none of it is derivable.
 _PRN_REMAP: dict[str, str] = {
-    'BackWeapon':  'WeaponBack',
-    'SideWeapon':  'WeaponSword',
+    **SHEATH_RENAMES,
     'Quiver':      'QUIVER',
     'Weapon':      'Weapon',
     'Shield':      'SHIELD',
     'Torch':       'SHIELD',
+    HELD_LIGHT_PRN: 'SHIELD',
     'Bip01 L ForearmTwist': 'SHIELD',
     'Bip01 Head': 'NPC Head [Head]',
 }
@@ -97,9 +98,9 @@ _WEAPON_FILENAME_PRN: list[tuple[str, str]] = [
     ('hammer',    'WeaponMace'),
 ]
 
-#: Oblivion Prn values marking weapons/equipment, which also get a BSInvMarker.
+#: Source Prn values marking weapons/equipment, which also get a BSInvMarker.
 _WEAPON_PRN_VALUES = frozenset({
-    'SideWeapon', 'BackWeapon', 'Weapon', 'WeaponSword', 'WeaponBack',
+    'SideWeapon', 'BackWeapon', 'Weapon', 'WeaponSword', 'WeaponBack', 'WeaponBow',
     'WeaponMace', 'WeaponAxe', 'WeaponDagger', 'WeaponStaff', 'QUIVER',
     'Quiver',
 })
@@ -236,20 +237,27 @@ def _prn_value(root):
     return None
 
 
+def _set_rotation(fade, rot):
+    """Write the 3x3 row-vector rotation `rot` onto the node's rotation."""
+    for r in range(3):
+        for c in range(3):
+            setattr(fade.rotation, f'm_{r + 1}{c + 1}', float(rot[r, c]))
+
+
 def _apply_shield_transform(fade):
     """Seat a shield on the forearm exactly where Oblivion had it.
 
     See: docs/commentary/asset_convert_armor.md#shield-attachment
     """
-    t = shield_attach_transform()
+    _set_transform(fade, shield_attach_transform())
+
+
+def _set_transform(fade, t):
+    """Write the 4x4 row-vector transform `t` onto the node; None leaves it alone."""
     if t is None:
         return
-    for r in range(3):
-        for c in range(3):
-            setattr(fade.rotation, f'm_{r + 1}{c + 1}', float(t[r, c]))
-    fade.translation.x = float(t[3, 0])
-    fade.translation.y = float(t[3, 1])
-    fade.translation.z = float(t[3, 2])
+    _set_rotation(fade, t)
+    fade.translation.x, fade.translation.y, fade.translation.z = (float(v) for v in t[3, :3])
 
 
 def _apply_axe_flip(fade):
@@ -279,17 +287,19 @@ def add_inv_marker(node, rot_x, rot_y, rot_z, zoom):
     node.extra_data_list[node.num_extra_data_list - 1] = marker
 
 
-def _seat_equipment(fade, prn_val, remapped):
-    """Add the inventory marker and attach transform this gear type needs."""
+def _seat_equipment(fade, prn_val, remapped, held=False):
+    """Add the inventory marker and attach transform this gear type needs; a `held` mesh keeps its frame."""
     if prn_val in _WEAPON_PRN_VALUES:
         add_inv_marker(fade, WEAPON_INV_MARKER_ROT_X,
                        WEAPON_INV_MARKER_ROT_Y, WEAPON_INV_MARKER_ROT_Z,
                        WEAPON_INV_MARKER_ZOOM)
-        if remapped != 'WeaponBow':
+        if remapped != 'WeaponBow' and not held:
             _apply_axe_flip(fade)
-    elif remapped == 'SHIELD' and prn_val == 'Torch':
+    elif prn_val in ('Torch', HELD_LIGHT_PRN):
         add_inv_marker(fade, TORCH_INV_MARKER_ROT_X, TORCH_INV_MARKER_ROT_Y,
                        TORCH_INV_MARKER_ROT_Z, TORCH_INV_MARKER_ZOOM)
+        if prn_val == HELD_LIGHT_PRN:
+            _set_rotation(fade, held_light_rotation())
     elif remapped == 'SHIELD':
         add_inv_marker(fade, SHIELD_INV_MARKER_ROT_X,
                        SHIELD_INV_MARKER_ROT_Y, SHIELD_INV_MARKER_ROT_Z,
@@ -298,7 +308,11 @@ def _seat_equipment(fade, prn_val, remapped):
 
 
 def _add_prn(fade, value: str):
-    """Append the `Prn` NiStringExtraData naming the attach node."""
+    """Set the `Prn` NiStringExtraData naming the attach node, appending one when the node has none."""
+    for ed in fade.extra_data_list:
+        if isinstance(ed, NifFormat.NiStringExtraData) and bytes(ed.name).rstrip(b'\x00') == b'Prn':
+            ed.string_data = value.encode('latin-1')
+            return
     new_prn = NifFormat.NiStringExtraData()
     new_prn.name = b'Prn'
     new_prn.string_data = value.encode('latin-1')
@@ -317,19 +331,23 @@ def name_morrowind_shield(data) -> None:
 def convert_prn(root, fade, src_path):
     """Carry the authored Prn onto the new root, remapped to a Skyrim node.
 
-    A Morrowind weapon takes the Prn its WEAP record gives it; an AMMO model
-    without one hangs on QUIVER, unseated. A torch shares the SHIELD node but
-    never the shield's attach transform.
+    A WEAP record's Prn wins over the mesh's (a thrown Morrowind one keeps
+    its frame), a carried light `Shield Bone`; an AMMO model without one
+    hangs on QUIVER, unseated. A torch never takes the shield's transform.
     See: docs/commentary/asset_convert_armor.md#shield-attachment
+    See: docs/commentary/asset_convert_falloutnv.md#weapon-prn
+    See: docs/commentary/asset_convert_armor.md#morrowind-held-lights
     See: docs/commentary/asset_convert_falloutnv.md#ammo-prn
     """
-    prn_val = _prn_value(root) or mesh_weapon_prn()
+    prn_val = mesh_weapon_prn() or _prn_value(root)
     if prn_val is None:
         if mesh_is_ammo():
             _add_prn(fade, 'QUIVER')
         return
     remapped = _remap_prn(prn_val, os.path.basename(src_path))
-    _seat_equipment(fade, prn_val, remapped)
+    _seat_equipment(fade, prn_val, remapped, _prn_value(root) is None and prn_val == HELD_PRN)
+    if mesh_is_fist_weapon():
+        _set_transform(fade, fist_seat(src_path))
     _add_prn(fade, remapped)
 
 
@@ -337,18 +355,18 @@ def convert_prn(root, fade, src_path):
 # Creature rigs
 # ---------------------------------------------------------------------------
 
-#: (name, anchors, transform source). See: docs/commentary/asset_convert_creature.md#equip-node-synthesis
-_CREATURE_EQUIP_NODES = (
-    ('WeaponSword',  ('Bip01 Pelvis', 'Bip01 Spine'),           'WEAPON'),
-    ('WeaponDagger', ('Bip01 Pelvis', 'Bip01 Spine'),           'WEAPON'),
-    ('WeaponAxe',    ('Bip01 Pelvis', 'Bip01 Spine'),           'WEAPON'),
-    ('WeaponMace',   ('Bip01 Pelvis', 'Bip01 Spine'),           'WEAPON'),
+#: (name, anchors, the rig's sheath it sits beside). See: docs/commentary/asset_convert_creature.md#equip-node-synthesis
+_CREATURE_SHEATH_NODES = (
+    ('WeaponSword',  ('Bip01 Pelvis', 'Bip01 Spine'),           'WeaponSword'),
+    ('WeaponDagger', ('Bip01 Pelvis', 'Bip01 Spine'),           'WeaponSword'),
+    ('WeaponAxe',    ('Bip01 Pelvis', 'Bip01 Spine'),           'WeaponSword'),
+    ('WeaponMace',   ('Bip01 Pelvis', 'Bip01 Spine'),           'WeaponSword'),
     ('WeaponBack',   ('Bip01 Spine2', 'Bip01 Spine1',
-                      'Bip01 Spine'),                           'QUIVER'),
+                      'Bip01 Spine'),                           'WeaponBack'),
     ('WeaponBow',    ('Bip01 Spine2', 'Bip01 Spine1',
-                      'Bip01 Spine'),                           'QUIVER'),
+                      'Bip01 Spine'),                           'WeaponBack'),
     ('WeaponStaff',  ('Bip01 Spine2', 'Bip01 Spine1',
-                      'Bip01 Spine'),                           'QUIVER'),
+                      'Bip01 Spine'),                           'WeaponBack'),
 )
 
 #: Spell-cast attach points: one per hand plus a body-center node, as vanilla rigs carry.
@@ -360,12 +378,15 @@ _CREATURE_MAGIC_NODES = (
 
 
 def add_creature_equip_nodes(data):
-    """Give a converted creature rig the equip/sheath nodes Skyrim expects.
+    """Give a converted creature rig the sheath and magic nodes Skyrim expects; returns the count added.
 
-    Returns the number of nodes added.  Runs AFTER the BONE_RENAMES pass so the
-    renamed WEAPON/SHIELD/QUIVER nodes are available as transform sources, and
-    is a no-op for any node the rig already has (so re-running is safe and a rig
-    that legitimately ships one keeps its own).
+    Runs AFTER the BONE_RENAMES pass and the node walk, which resets every
+    node's flags, and keeps any node the rig already has.
+    A sheath beside one the rig authors (Nehrim's SideWeapon/BackWeapon) takes
+    its placement. One with no authored sheath is HIDDEN: Oblivion and
+    Morrowind creatures never show a sheathed weapon, they create it in the
+    hand on draw.
+    See: docs/commentary/asset_convert_creature.md#equip-node-synthesis
     """
     added = 0
     for root in data.roots:
@@ -381,28 +402,39 @@ def add_creature_equip_nodes(data):
             for child in block.children or []:
                 if isinstance(child, NifFormat.NiNode):
                     parent_of[id(child)] = block
-
-        for name, anchors, source in (_CREATURE_EQUIP_NODES
-                                      + _CREATURE_MAGIC_NODES):
-            if name in by_name:
-                continue
-            parent = next((by_name[a] for a in anchors if a in by_name), None)
-            if parent is None:
-                continue
-            node = NifFormat.NiNode()
-            node.name = name.encode('latin-1')
+        authored = dict(by_name)
+        for name, anchors, sheath in _CREATURE_SHEATH_NODES:
+            own = authored.get(sheath)
+            parent = parent_of.get(id(own)) if own is not None else _first(by_name, anchors)
+            added += _add_rig_node(by_name, name, parent, own, own is None)
+        for name, anchors, source in _CREATURE_MAGIC_NODES:
+            parent = _first(by_name, anchors)
             src = by_name.get(source) if source else None
-            if src is not None and parent_of.get(id(src)) is parent:
-                node.translation.x = src.translation.x
-                node.translation.y = src.translation.y
-                node.translation.z = src.translation.z
-                node.rotation = src.rotation
-            node.scale = 1.0
-            node.flags = parent.flags
-            parent.add_child(node)
-            by_name[name] = node
-            added += 1
+            same = src is not None and parent_of.get(id(src)) is parent
+            added += _add_rig_node(by_name, name, parent, src if same else None, False)
     return added
+
+
+def _first(by_name: dict, anchors) -> object:
+    """The first of `anchors` the rig has, else None."""
+    return next((by_name[a] for a in anchors if a in by_name), None)
+
+
+def _add_rig_node(by_name: dict, name: str, parent, src, hidden: bool) -> int:
+    """Add node `name` under `parent`, at `src`'s local transform when given; 1 if added."""
+    if name in by_name or parent is None:
+        return 0
+    node = NifFormat.NiNode()
+    node.name = name.encode('latin-1')
+    if src is not None:
+        node.translation.x, node.translation.y, node.translation.z = (
+            src.translation.x, src.translation.y, src.translation.z)
+        node.rotation = src.rotation
+    node.scale = 1.0
+    node.flags = parent.flags | (NIF_FLAG_HIDDEN if hidden else 0)
+    parent.add_child(node)
+    by_name[name] = node
+    return 1
 
 
 def _is_dead_controller(ctrl) -> bool:
@@ -454,7 +486,7 @@ def strip_creature_bone_controllers(data):
 
 
 def prepare_creature_rig(data):
-    """Rename the rig to Skyrim's contract and add the equip nodes.
+    """Rename the rig to Skyrim's contract; `add_creature_equip_nodes` follows the node walk.
 
     The rig root MUST be 'NPC Root [Root]': the engine binds the graph to the
     actor through that name, so a 'Bip01' root spawns an invisible actor. The
@@ -475,7 +507,6 @@ def prepare_creature_rig(data):
             key = bytes(nm).rstrip(b'\x00')
             if key in renames:
                 block.name = renames[key]
-    add_creature_equip_nodes(data)
 
 
 def rigid_skin_creature_parts(data):
@@ -497,10 +528,14 @@ def regen_creature_skins(data, authored_bp, authored_allowed):
 
     Creature skins keep their Oblivion bones, weights and bind matrices
     verbatim -- the skeleton is the same -- so only the partition changes. It
-    must run after the strips-to-shapes pass, which is what gives
+    runs after the strips-to-shapes pass, which gives
     update_skin_partition triangles to read. The 80-bone cap is applied later,
-    in merge_creature_body, because part NIFs store bones flat.
+    in merge_creature_body, because part NIFs store bones flat. With no
+    record's slot, a creature partition is the body slot its skin claims.
+    See: docs/commentary/asset_convert_creature.md#creature-partitions-are-body
     """
+    if authored_bp is None:
+        authored_bp = SBP_32_BODY
     for root in data.roots:
         if root is None:
             continue

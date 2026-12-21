@@ -12,14 +12,17 @@ from asset_convert.character.hair_plan import (mesh_name_family, output_model_pa
                                                variant_tag)
 from ..base.master_export import values_of
 from ..actors import hair_variants
+from ..actors.actor_spells import authored_spells, spell_list_subs
 from ..actors.combat_style import actor_combat_style
 from ..actors.confidence import flee_memberships, flee_spells
 from ..actors.stat_factions import stat_memberships
 from ..base.constants import TES5_SKILL_ORDER
 from ..actors.creature_races import TES5_HEALTH_LEVEL_BONUS, spell_record
 from ..actors.disease_contact import HUMANOID_ATTACKS, actor_diseases, attack_subs
+from ..packages.continue_in_combat_falloutnv import ecor_subrecord
 from ..actors import npc_face_morrowind as morrowind_faces
 from ..actors.npc_face_mapper import build_face_tail_subs, build_pnam_subs
+from ..actors.leveled_actors import template_npc
 from ..actors.outfits import split_inventory
 from ..actors.vampirism_morrowind import carrier_bloods
 from ..packages.actor_wiring import (CSTY_DEFAULT, DPLT_NPC_LIST, authored_packages,
@@ -27,11 +30,12 @@ from ..packages.actor_wiring import (CSTY_DEFAULT, DPLT_NPC_LIST, authored_packa
 from ..base.equivalents import map_hair_color
 from ..base.race_factions import race_faction
 from .actor_common import (GOLD001_FID, NAM5_UNKNOWN, SOUND_LEVEL_NORMAL,
-                           attacks_player_on_sight, disposition_ranks, in_evil_faction,
+                           attacks_player_on_sight, disposition_ranks, no_crime_victim,
                            build_aidt, build_outfit, origin_memberships,
                            get_trainer_class_fid, get_trainer_faction_fid,
                            get_vendor_faction_fids_for_actor, read_items,
                            resolve_actor_voice, resolve_npc_race)
+from ..base.writer import pack_snam
 from .common import (
     get_formid,
     get_int,
@@ -46,6 +50,7 @@ from .common import (
     prefix_path,
 )
 from .crime import IS_GUARD_FACTION, crime_faction, is_guard_class
+from .actors_falloutnv import npc_health
 from .spell_tomes import tome_items
 from .npc_morrowind import TES5_RACE_BASE_HEALTH, is_morrowind_npc, tes3_pools
 
@@ -57,6 +62,12 @@ _T4N_PC_LEVEL_OFFSET = 0x80
 
 #: ACBS bit 4, Auto calc stats: the only NPCs the engine gives a per-level health bonus.
 _AUTO_CALC_STATS = 0x10
+
+#: Export key naming a Skyrim.esm OTFT the NPC wears outright (Redguard's stand-in clothes).
+SKYRIM_OUTFIT = 'SkyrimOutfit'
+
+#: Export key: the source game leaves this actor standing until a script moves it (Redguard has no AI packages).
+STANDS_STILL = 'StandsStill'
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +96,8 @@ def _pools(rec: dict) -> tuple:
     See: docs/commentary/tes5_import_actors.md#morrowind-health-is-absolute
     """
     derived = tes3_pools(get_str(rec, 'EditorID'))
-    return (get_int(rec, 'DATA.Health', derived.get('health', 50)),
+    health = npc_health(rec) if 'DATA.BaseHealth' in rec else get_int(rec, 'DATA.Health', derived.get('health', 50))
+    return (health,
             get_int(rec, 'ACBS.SpellPoints', derived.get('magicka', 0)),
             get_int(rec, 'ACBS.Fatigue', derived.get('fatigue', 100)))
 
@@ -155,9 +167,6 @@ def npc_acbs(rec: dict) -> bytes:
                        tes5_acbs_flags, magicka_offset, stamina_offset, tes5_level,
                        min(calc_min, 65535), min(calc_max, 65535),
                        100, 0, 0, health_offset, 0)
-def _pack_snam(fid: int, rank: int = 0) -> bytes:
-    """One SNAM faction membership."""
-    return pack_subrecord('SNAM', struct.pack('<IbBBB', fid, rank, 0, 0, 0))
 
 
 def _npc_snams(rec: dict, vendor_fids: list, trainer_clas_fid: int) -> bytes:
@@ -174,30 +183,30 @@ def _npc_snams(rec: dict, vendor_fids: list, trainer_clas_fid: int) -> bytes:
     """
     subs = b''
     for i in range(get_int(rec, 'FactionCount')):
-        subs += _pack_snam(get_formid(rec, f'Faction[{i}].FormID'),
+        subs += pack_snam(get_formid(rec, f'Faction[{i}].FormID'),
                            get_int(rec, f'Faction[{i}].Rank'))
     for vfid in vendor_fids:
-        subs += _pack_snam(vfid)
+        subs += pack_snam(vfid)
     if trainer_clas_fid and get_trainer_faction_fid():
-        subs += _pack_snam(get_trainer_faction_fid())
+        subs += pack_snam(get_trainer_faction_fid())
     for origin_fid in origin_memberships():
-        subs += _pack_snam(origin_fid)
+        subs += pack_snam(origin_fid)
     for flee_fid, rank in flee_memberships(rec):
-        subs += _pack_snam(flee_fid, rank)
+        subs += pack_snam(flee_fid, rank)
     race_fact = race_faction(get_formid(rec, 'RNAM.Race'))
     if race_fact:
-        subs += _pack_snam(race_fact)
+        subs += pack_snam(race_fact)
     for stat_fid, rank in stat_memberships(rec) + disposition_ranks(rec):
-        subs += _pack_snam(stat_fid, rank)
+        subs += pack_snam(stat_fid, rank)
     return subs + _crime_snams(rec)
 
 
 def _crime_faction_of(rec: dict) -> int:
-    """The crime faction this NPC reports to; 0 for one that hunts the player or is Evil.
+    """The crime faction this NPC reports to; 0 for one that hunts the player or is no crime victim.
 
     See: docs/commentary/tes5_import_actors.md#evil-factions
     """
-    if (attacks_player_on_sight(rec) or in_evil_faction(rec)) and \
+    if (attacks_player_on_sight(rec) or no_crime_victim(rec)) and \
             not is_guard_class(get_formid(rec, 'CNAM.Class')):
         return 0
     return crime_faction(get_formid(rec, 'FormID'))
@@ -208,23 +217,9 @@ def _crime_snams(rec: dict) -> bytes:
     subs = b''
     crime = _crime_faction_of(rec)
     if crime:
-        subs += _pack_snam(crime)
+        subs += pack_snam(crime)
     if is_guard_class(get_formid(rec, 'CNAM.Class')):
-        subs += _pack_snam(IS_GUARD_FACTION)
-    return subs
-
-
-def _spell_subs(rec: dict) -> bytes:
-    """SPCT + SPLO for the actor's spell list (b'' when it has none)."""
-    fids = [get_formid(rec, f'Spell[{i}]')
-            for i in range(get_int(rec, 'SpellCount'))]
-    fids += flee_spells(rec)
-    fids = [f for f in fids if f]
-    if not fids:
-        return b''
-    subs = pack_subrecord('SPCT', struct.pack('<I', len(fids)))
-    for fid in fids:
-        subs += pack_formid_subrecord('SPLO', fid)
+        subs += pack_snam(IS_GUARD_FACTION)
     return subs
 
 
@@ -288,7 +283,7 @@ def _appearance_subs(rec: dict, race_edid: str, gender: str, writer,
 
 
 def _identity_subs(rec: dict, skyrim_race: int, gender: str, carried: list,
-                   vendor_fid: int, trainer_clas_fid: int) -> bytes:
+                   vendor_fid: int, trainer_clas_fid: int, writer) -> bytes:
     """Death item through DNAM: the record's identity, stats and behaviour.
 
     A trainer NPC gets its synthesized CLAS clone; FULL follows CNAM in TES5
@@ -306,9 +301,10 @@ def _identity_subs(rec: dict, skyrim_race: int, gender: str, carried: list,
         subs += pack_formid_subrecord('VTCK', voice)
 
     subs += pack_formid_subrecord('RNAM', skyrim_race)
-    subs += _spell_subs(rec)
+    subs += spell_list_subs(authored_spells(rec), flee_spells(rec), writer)
     subs += attack_subs(skyrim_race, HUMANOID_ATTACKS,
                         carrier_bloods(rec) + actor_diseases(rec, spell_record))
+    subs += ecor_subrecord(get_formid(rec, 'FormID'), npc_packages(authored_packages(rec)))
     subs += _inventory_subs(carried,
                             get_int(rec, 'ACBS.BarterGold') if vendor_fid else 0)
     subs += pack_subrecord('AIDT', build_aidt(rec))
@@ -353,6 +349,8 @@ def convert_NPC_(rec: dict, writer=None) -> bytes:
     COCT CNTO[] AIDT PKID[] KSIZ KWDA CNAM FULL SHRT DATA DNAM
     PNAM[] HCLF ZNAM GNAM NAM5 NAM6 NAM7 NAM8 DOFT SOFT ...
     """
+    if rec.get('Template'):
+        return template_npc(rec)
     race_edid, skyrim_race, gender = resolve_npc_race(rec)
 
     subs = b''
@@ -366,24 +364,25 @@ def convert_NPC_(rec: dict, writer=None) -> bytes:
     subs += pack_subrecord('ACBS', npc_acbs(rec))
 
     trainer_clas_fid = get_trainer_class_fid(get_formid(rec, 'FormID'))
-    vendor_fids = get_vendor_faction_fids_for_actor(
-        get_formid(rec, 'FormID'), get_int(rec, 'AIDT.Services'))
+    vendor_fids = get_vendor_faction_fids_for_actor(get_formid(rec, 'FormID'))
     subs += _npc_snams(rec, vendor_fids, trainer_clas_fid)
     vendor_fid = vendor_fids[0] if vendor_fids else 0
 
     outfit_fids, carried = split_inventory(read_items(rec))
     carried += tome_items(get_formid(rec, 'FormID'))
     subs += _identity_subs(rec, skyrim_race, gender, carried,
-                           vendor_fid, trainer_clas_fid)
+                           vendor_fid, trainer_clas_fid, writer)
 
     subs += _appearance_subs(rec, race_edid, gender, writer, skyrim_race)
 
-    if writer is not None and outfit_fids:
+    if get_str(rec, SKYRIM_OUTFIT):
+        subs += pack_formid_subrecord('DOFT', int(get_str(rec, SKYRIM_OUTFIT), 16))
+    elif writer is not None and outfit_fids:
         subs += pack_formid_subrecord(
             'DOFT', build_outfit(writer, (edid or 'NPC') + '_Outfit',
                                   outfit_fids, get_formid(rec, 'FormID')))
 
-    standing = stand_still_list() if is_morrowind_npc(rec) else DPLT_NPC_LIST
+    standing = stand_still_list() if is_morrowind_npc(rec) or get_int(rec, STANDS_STILL) else DPLT_NPC_LIST
     subs += pack_formid_subrecord('DPLT', default_package_list(authored_packages(rec), standing))
     crime = _crime_faction_of(rec)
     if crime:

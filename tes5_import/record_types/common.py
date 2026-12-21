@@ -4,9 +4,9 @@ Shared helper functions for TES5 record converters.
 
 import struct
 
-from asset_convert.game_paths import ascii_path, current_namespace
+from asset_convert.game_paths import ascii_path, asset_namespace
 from ..base.mesh_bounds import get_mesh_obnd
-from ..base.obstacles import OBSTACLE_FLAG, is_obstacle
+from ..base.obstacles import OBSTACLE_FLAG, has_obstacle_flag
 from ..base.text_reader import get_float, get_formid, get_int, get_str
 from ..base.writer import (
     pack_float_subrecord,
@@ -40,7 +40,7 @@ def prefix_path(path: str) -> str:
     p = path
     if p.lower().startswith('textures\\') or p.lower().startswith('textures/'):
         p = p[9:]
-    return current_namespace() + '\\' + ascii_path(p)
+    return asset_namespace(p) + '\\' + ascii_path(p)
 
 
 def landscape_texture_path(icon_path: str) -> str:
@@ -59,12 +59,12 @@ def landscape_texture_path(icon_path: str) -> str:
     return prefix_path(icon_path)
 
 
-def _common_header_subs(rec: dict, need_obnd: bool = True, need_full: bool = True,
-                        obnd_sig: str = '', obnd_override: tuple = None) -> bytes:
+def common_header_subs(rec: dict, need_obnd: bool = True, need_full: bool = True,
+                        obnd_sig: str = '', obnd_override: tuple = None, vmad: bytes = b'') -> bytes:
     """Build common leading subrecords: EDID, VMAD, OBND, FULL.
 
-    VMAD carries the converted TES4 object script (SCPT via SCRI) when
-    one was bound, and Skyrim orders it right after EDID.
+    VMAD carries `vmad` (packed script data) if given, else the converted TES4
+    object script (SCPT via SCRI) when one was bound; Skyrim orders it right after EDID.
 
     The `object_scripts` import stays INSIDE the body.
     See: docs/reference/tes5_import_architecture.md#object-scripts-import-is-deferred
@@ -76,8 +76,9 @@ def _common_header_subs(rec: dict, need_obnd: bool = True, need_full: bool = Tru
     edid = get_str(rec, 'EditorID')
     if edid:
         subs += pack_string_subrecord('EDID', edid)
-    from ..base.object_scripts import get_object_vmad
-    subs += get_object_vmad(get_formid(rec, 'FormID'))
+    from ..base.object_scripts import authored_vmad, get_object_vmad
+    subs += pack_subrecord('VMAD', vmad) if vmad else (get_object_vmad(get_formid(rec, 'FormID'))
+                                                        or authored_vmad(rec))
     if need_obnd:
         bounds = obnd_override if obnd_override is not None else _resolve_obnd(rec, obnd_sig)
         subs += pack_obnd(*bounds)
@@ -200,14 +201,14 @@ def _simple_object(rec: dict, sig: str, has_full: bool = True,
     Produces: EDID + OBND + FULL + MODL + extra_subs; an obstacle base gets the Obstacle flag.
     See: docs/commentary/tes5_import_navmesh.md#scripted-blockers-are-obstacles
     """
-    subs = _common_header_subs(rec, need_full=has_full, obnd_sig=sig)
+    subs = common_header_subs(rec, need_full=has_full, obnd_sig=sig)
     if has_model:
         path = get_str(rec, 'Model.MODL')
         if path:
             subs += pack_string_subrecord('MODL', prefix_path(path))
     subs += extra_subs
     flags = get_int(rec, 'RecordFlags')
-    if is_obstacle(rec, sig):
+    if has_obstacle_flag(rec, sig):
         flags |= OBSTACLE_FLAG
     return pack_record(sig, get_formid(rec, 'FormID'), flags, subs)
 

@@ -24,10 +24,12 @@ See: docs/commentary/asset_convert_creature.md#5-key-technical-facts-verified-fr
 
 from asset_convert.game_paths import current_namespace
 from asset_convert.havok.behavior_clips import (
+    bow_phase_defs,
     build_attack_events,
     cast_phase_defs,
 )
 from asset_convert.havok.behavior_getup import GETUP_EVENTS
+from asset_convert.havok.gun_vocabulary_falloutnv import DRAW_HOLD_VAR, GUN_CLASS_VAR, GUN_FIRE_EVENTS
 
 #: Engine-set/read variables every creature declares: (name, type, init).
 ENGINE_VARIABLES = [
@@ -90,6 +92,11 @@ MAGIC_EVENTS = [
 #: Added when a guard clip exists.
 BLOCK_EVENTS = ['blockStart', 'blockStop', 'blockHitStart', 'blockHitStop']
 
+#: The engine's bow handshake: bowAttackStart and attackRelease come in, the rest go out.
+BOW_EVENTS = ['bowAttackStart', 'bowDrawn', 'attackRelease', 'arrowAttach',
+              'arrowRelease', 'BowDraw', 'BowRelease', 'bowReset',
+              'arrowDetach']
+
 
 # ---------------------------------------------------------------------------
 # Table builders
@@ -122,6 +129,10 @@ def graph_events(clips, vocal_states=None, sound_events=None, getup=False):
         events += MAGIC_EVENTS
     if clips.get('block', {}).get('idle'):
         events += BLOCK_EVENTS
+    if bow_phase_defs(clips):
+        events += BOW_EVENTS
+    if clips.get('gun'):
+        events += [e for e in GUN_FIRE_EVENTS if e not in events]
     events += [evt for _s, evt, _a in (vocal_states or [])]
     events += [e for e in dict.fromkeys(sound_events or [])
                if e not in events]
@@ -132,21 +143,21 @@ def graph_events(clips, vocal_states=None, sound_events=None, getup=False):
     return events
 
 
-def movement_type_names(name: str, has_swim: bool = False) -> list:
+def movement_type_names(name: str, has_swim: bool = False, unstrafed_caster: bool = False) -> list:
     """The creature's engine movement-type names.
 
-    The engine registers an actor's movement types by enumerating the ROOT
-    graph's `iState_<X>` variables and looking up the MOVT whose MNAM == X.
-    A graph with none gives the movement controller ZERO movement types and
-    the actor cannot move at all.  There is deliberately NO casting movement
-    type; pinning a caster is bAnimationDriven's job.  The game namespace is
-    upper-cased so Oblivion keeps the exact `TES4<name>` spelling it shipped.
-    See: docs/commentary/asset_convert_creature.md#7b-ii-casters-slide-while-casting--pinned-with-banimationdriven-2026-08-26
+    The engine finds them by the ROOT graph's `iState_<X>` variables (MOVT
+    MNAM == X); with none the actor cannot move.  A caster with no strafe
+    clips gets a `Magic` type for while it casts.  The upper-cased namespace
+    keeps Oblivion's exact `TES4<name>` spelling.
+    See: docs/commentary/asset_convert_creature.md#caster-strafe-speeds
     """
     base = f'{current_namespace().upper()}{name.lower()}'
     out = [f'{base}Default', f'{base}Run']
     if has_swim:
         out.append(f'{base}Swim')
+    if unstrafed_caster:
+        out.append(f'{base}Magic')
     return out
 
 
@@ -162,6 +173,8 @@ def graph_variables(clips: dict, movement_types: list) -> list:
         variables += MAGIC_VARIABLES
     if clips.get('block', {}).get('idle'):
         variables += BLOCK_VARIABLES
+    if clips.get('gun'):
+        variables += [(GUN_CLASS_VAR, 'INT32', 0), (DRAW_HOLD_VAR, 'INT32', 0)]
     if any(mt.endswith('Swim') for mt in movement_types):
         variables.append(('isSwimming', 'BOOL', 0))
     variables += [(f'iState_{mt}', 'INT32', 30 + i)

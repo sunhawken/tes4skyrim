@@ -16,7 +16,6 @@ from `conversion_config.json` on any OS (see
 python convert.py                          # full pipeline
 python convert.py -f Oblivion.esm          # single file, all stages
 python convert.py -f Oblivion.esm --export-only
-python convert.py -f Oblivion.esm --no-cache      # force re-export
 python convert.py -f Oblivion.esm --scripts-only  # Papyrus only
 python gui.py                              # GUI front-end
 ```
@@ -34,10 +33,11 @@ selected step the run refuses instead of silently rebuilding everything.
 
 | Stage | `--only` names | Shared output a scoped run keeps |
 |---|---|---|
-| `--creatures-only` | creature folder names (`rat`, `mudcrab`) | every other project in the animation fragment, and its gun appends |
+| `--creatures-only` | creature folder names (`rat`, `mudcrab`); `guns` rebuilds a FO3/FNV plugin's gun clips and humanoid graph | every other project in the animation fragment, and its gun appends unless `guns` is named |
 
 ```bash
 python convert.py -f Oblivion.esm --creatures-only --only rat
+python convert.py -f FalloutNV.esm --creatures-only --only guns
 ```
 
 The Morrowind creature split still runs over the whole plugin first. That is
@@ -100,6 +100,22 @@ label when the mod ships plugins, and names the plugins to use instead
 (`source_registry.mod_plugins`). `python convert.py --list-mods` lists every
 mod with its plugins.
 
+### <a id="fallout3-data-dir"></a>🛑 Fallout 3 builds name the Fallout 3 Data folder
+
+The developer's configured `tes4DataPath` is the New Vegas install, a Tale of
+Two Wastelands install that ships its own `Fallout3.esm`. A bare
+`-f Fallout3.esm` converts that copy into `export/Fallout3.esm (Fallout New Vegas)/`
+and `output/Fallout3.esm (Fallout New Vegas)/`
+([same-named plugins](../commentary/asset_convert_mod_ingest.md#same-named-plugins)),
+and a stage that needs the export prints "No export directory". Fallout 3 itself
+always builds with:
+
+```bash
+python convert.py -f Fallout3.esm <stage> --data-dir "C:/Program Files (x86)/Steam/steamapps/common/Fallout 3 goty/Data"
+```
+
+The run's `Files:` line must read `Fallout 3 goty/Data -> export/Fallout3.esm`.
+
 ### <a id="plugin-source-resolution"></a>Where a plugin's binary comes from
 
 **Code:** `convert.py` `resolve_plugin_path`
@@ -143,6 +159,33 @@ non-Windows host has no `winreg` at all, and a Windows user whose registry
 entry points at the wrong install needs a way to override it. Both keys are
 empty by default, so on a normal Windows box this changes nothing.
 
+A configured path may name the game's install folder or its `Data` folder (Setup's Change button
+picks the install folder); `data_folder` turns either into `Data`, and `find_game_path` is the one
+reader, so `skyrim_assets` and `papyrus_compile` go through it. Before, only Setup and the script compiler
+accepted the install folder; the pipeline looked for the Skyrim archives in it, found none, and a
+fresh install with no cached templates died at book inventory art ("no SSE install detected").
+
+**First start: finding every source game.** `installed_game_dirs` lists the
+install folders three launchers record: Bethesda's registry keys (only some games
+write one; Steam Morrowind does not), GOG's `GOG.com\Games` keys, and every Steam
+library in `libraryfolders.vdf`. It keeps an install whose `Data` or `Data Files`
+folder holds a root master in a format the converter reads (`is_source_plugin`):
+
+| Header | Game | Kept |
+|---|---|---|
+| `TES3` | Morrowind | yes |
+| `TES4`, 20 bytes (HEDR at offset 20) | Oblivion, Nehrim | yes |
+| `TES4`, 24 bytes, form version < 43, HEDR 0.94 or ≥ 1.2 | Fallout 3, New Vegas | yes |
+| form version 43/44 | Skyrim LE/SE | no |
+| form version 131 or 0, HEDR 0.95/1.0 | Fallout 4 | no |
+
+The format check matters because the name alone misleads: converted copies of
+`Oblivion.esm`/`Morrowind.esm` sit in Skyrim's Data folder, and Fallout 4
+conversion mods ship `Fallout3.esm`/`FalloutNV.esm` in Fallout 4's own format.
+It reads one header per master (no folder walk) and measured 35 ms. The GUI runs
+it once (`gamesAsked` in the config), then asks which folders to keep; an
+unticked one is hidden like a removed game.
+
 ### Unreferenced textures are dropped at PACK time, never deleted
 
 Oblivion's BSAs carry textures for content the conversion never emits, so the
@@ -155,7 +198,7 @@ This used to be its own phase (11a) that unlinked from `output/`, which was
 wrong twice over and is why a broken keep-set went unnoticed for months:
 
 - The **meshes** phase re-copies the *entire* extracted texture tree into
-  `output/` on every run (`asset_pipeline._copy_tree`, no incremental check),
+  `output/` on every run (`asset_pipeline._copy_and_fix_textures`, no incremental check),
   so the deletions were silently undone before anyone looked. A wrong keep-set
   only ever showed up *inside the BSA*, never as a missing file on disk.
 - The user tests with **loose files**, so deleting from `output/` removed the
@@ -200,7 +243,7 @@ python -m pytest tests/test_import.py -v          # targeted tests only
 ```
 
 `tes4DataPath` / `tes5DataPath` (Oblivion's and Skyrim SE's `Data` folders)
-and `bsarchPath` (an explicit BSArch.exe location) are also read from here —
+are also read from here —
 see [Running off Windows](#running-off-windows) for why these matter more on
 Linux/Mac than on Windows.
 
@@ -209,7 +252,7 @@ Linux/Mac than on Windows.
 
 `conversion_config.json` is the only file the running application mutates: the
 GUI writes it whenever a setting changes (data paths, output directory, worker
-count, navmesh-cache toggle, collision winding, navmesh generator, LOD detail,
+count, navmesh-cache toggle, two-sided collision, navmesh generator, LOD detail,
 Morrowind source).
 It is therefore **gitignored** — committing it would ship one machine's paths to
 every user, and any updater that overwrote it would wipe the real ones.
@@ -237,7 +280,21 @@ outside the install is still saved in full.
 (`convert_cli.apply_config_overrides`): `--morrowind-source vanilla|morroblivion|hybrid`
 picks the Morrowind export mode, so an agent can build Arktwend in authored mode
 and Tamriel Rebuilt in Morroblivion mode back to back without touching the
-saved setting; `--no-engine-branches` forces the Python SpeedTree generator.
+saved setting; `--no-engine-branches` forces the Python SpeedTree generator;
+`--keep-loose` keeps the loose copies of packed files after the Pack step
+(saved: `"deleteLooseAfterPack": false`; see
+[archive-only output](../commentary/asset_convert_bsa.md#archive-only-output)).
+
+<a id="morrowind-mode-guard"></a>**A `--morrowind-source` other than the
+configured mode asks first** (`convert_cli.confirm_mode_change`): it prints a
+notice naming both modes and asks `Really build in '<mode>' mode? [y/N]`.
+Anything but `y`, or no console to answer (an agent's shell), stops the run before any
+stage starts. `--confirm-mode-change` answers yes. Naming the configured mode
+(vanilla when none is saved) never asks. The guard exists because building in
+the wrong mode rewrites `export/` and `output/` for that mode and removes what
+only the configured mode builds: a vanilla rebuild of Morrowind.esm under a
+hybrid config deleted `Morrowind - Morroblivion Hybrid.esp`. The GUI has no
+guard; it always builds in the saved mode.
 
 **A hybrid companion plugin** `<plugin> - Morroblivion Hybrid.esp` (furniture
 and grass) is written by each hybrid plugin's own Export and Import steps, into
@@ -298,9 +355,9 @@ else does — every bundled tool, code path and config key behaves identically
 either way.
 
 1. **Install Wine.** `subprocess_flags.windows_cmd()` transparently prepends
-   `wine` to every invocation of a bundled `.exe` (BSArch, hkxcmd, the papyrus
+   `wine` to every invocation of a bundled `.exe` (hkxcmd, the papyrus
    compiler, LODGen, the Havok mopp bridge) when not on Windows — callers never
-   branch on platform themselves. Verified by hand under Wine 11.0: all five
+   branch on platform themselves. Verified by hand under Wine 11.0 (BSArch too, before our own archive writer replaced it): all five
    run correctly with ordinary Linux paths as arguments, no prefix or drive
    mapping needed for any of them, with ONE exception -- `hkxcmd.exe` parses
    its own argv and treats a leading `/` as a switch prefix, silently
@@ -351,8 +408,14 @@ either way.
 
 - Export text is cached per record type in `export/<filename>/` (`ACTI.txt`,
   `NPC_.txt`, …).
-- Processing `Knights.esp` reuses the cached `Oblivion.esm` export.
-- `--no-cache` forces a re-export.
+- Processing `Knights.esp` reuses the cached `Oblivion.esm` export. A plugin's
+  own export is rewritten on every Export step (there is no flag to skip it).
+- An imported mod's shared asset work (the NIF batch, texture copy and repair,
+  SpeedTrees) runs once: each stage stamps the output folder's ledger
+  (`export/<folder>/_output/.stage_stamps.json`) and is skipped while its inputs, options and converter
+  code are unchanged, whichever plugin of the mod runs it and whenever. Delete
+  the file to force a rebuild. See
+  [stage stamps](../commentary/asset_convert_stage_stamps.md#what-a-stamp-covers).
 
 ### Versioned stage artifacts
 
@@ -425,21 +488,26 @@ If you see that class of symptom now, it is NOT id drift; look elsewhere.
    transformation, writes the binary ESM/ESP. Type mapping (CREA→NPC_,
    CLOT→ARMO, LVLC→LVLN), FormID remapping, GRUP hierarchy (CELL/WRLD/DIAL),
    companion records (TXST for LTEX, SNDR for SOUN), LAND binary data.
-3. **Assets** (`asset_convert`) — BSA extraction, NIF/texture/SpeedTree/sound
+3. **Assets** (`asset_convert`) — source preparation, NIF/texture/SpeedTree/sound
    conversion, LOD generation, BSA packing.
 
-### The extract stage has two sources
+### The Export step settles the sources; nothing is extracted
 
-`phase_extract` branches on `export/sources.json`:
+There is no Extract step. The Export step (`convert.py::phase_export`,
+`asset_convert/sources/export_sources.py`) first deletes the plugin's pointers and any
+source copy an older build left under `export/<plugin>/` (an unpacked `.7z`/`.rar`
+mod's folders excepted: they are its only copy), writes the record dump, then
+settles which loose files in the plugin's Data folder it owns (kept as
+`export/<plugin>/_LOOSE_OWNED.txt`) and points at Morrowind barks
+([loose files](../commentary/asset_convert_loose_files.md),
+[pointers](../plans/source_view.md#pointers)). An added mod has no Data folder: its
+view is its payload, read in place.
 
-- a plugin **imported from a mod archive** re-runs its ingest
-  (`asset_convert/sources/mod_ingest.py::reingest`), unpacking from the archive copy
-  retained under `export/<plugin>/_source/`;
-- **everything else** extracts the BSAs beside it in the Oblivion Data
-  directory, exactly as before.
-
-Both produce the same `export/<plugin>/{meshes,textures,sound,trees,misc}`
-tree, so no later stage knows which ran. A plugin's binary is located by
+Stages name a source by its path under `export/<plugin>/{meshes,textures,sound,music,trees,misc}`
+and read it through `asset_convert/sources/source_files.py`: a real file there
+(an imported mod's tree, or one a stage wrote) wins, else the plugin's source
+view answers from its owned loose files, claimed archives and masters
+([plan](../plans/source_view.md#source-files)), so no later stage knows which ran. A plugin's binary is located by
 `convert.py::resolve_plugin_path` — the Data directory, or the imported copy —
 and **every** path that used to be `os.path.join(tes4_data, name)` must go
 through it. With no imported mods the registry is absent and behaviour is
@@ -538,20 +606,22 @@ TESConversion/
     worker_budget.py      # parallel worker count
     subprocess_flags.py   # POPEN_FLAGS, windows_cmd, run_streamed
     process_job.py        # Win32 Job Object containment
-    collision_options.py  # collision winding-repair toggle
+    collision_options.py  # two-sided collision toggle
     navmesh_options.py    # navmesh generator (--navmesh-generator), user pin folder (--navmesh-pins)
     plugin_masters.py     # master lists from binary headers
 
-    gui/                  # the converter window
-      app.py              # GuiApp carrier, palette, OS chrome, assembly order
+    gui/                  # the converter window (Slint): docs/commentary/core_gui.md
+      ui/*.slint          # every screen, dialog, widget and the theme
+      window.py           # loads the UI, shared helpers, rail, dialogs, the 50 ms tick
+      native.py           # Win32 pickers, dropped files, icon, dark mode
+      session.py          # settings and the current choices
+      setup_view.py checks.py            # Step 1, Setup
+      choose_view.py games.py mods.py morrowind.py   # Step 2, Choose
+      run_view.py runner.py              # Step 3, Convert: commands, logs, stamps
+      loadorder_view.py loadorder.py journal.py      # Step 4, Load order
+      install_view.py install.py vortex_state.py     # Step 5, Install & play
       config.py           # step tables, settings, scanners, run_process
-      widgets.py          # dialogs, scroller, tooltips, plugin combobox
-      menus.py            # the dark menu bar
-      selection.py        # sources, step checkboxes, Upgrade, drop zone
-      panels.py           # the five modal panels
-      runner.py           # log, run state, commands, stamps, execution
-      mods.py             # Plugins ▸ import mod entries
-      morrowind.py        # Settings > Morrowind source
+      navmesh_editor.py   # the navmesh editor server
 
   logs/                   # run-<timestamp>-<plugin>.log (gitignored)
 

@@ -14,6 +14,7 @@
   - [The input file's shape, and the per-base memo](#lodgen-input-shape)
   - [The scan reads each reference's enable parent](#enable-parent-scan)
   - [Object LOD lists the new-game state](#object-lod-selection)
+  - [Blended shapes get no generated LOD](#blended-shapes-get-no-lod)
 - [Terrain LOD invents ground over cells that own no LAND](#lod-invents-terrain-over-cells-with-no-land)
 - [GENERATED `_far.nif` belong to the LOD mod](#generated-far-nif-belong-to-the-lod-mod)
   - [Why one LOD folder, not one per plugin](#one-lod-folder-not-one-per-plugin)
@@ -543,6 +544,48 @@ Disabled or Deleted, and a non-VWD reference that has any enable parent. By
 those two tests it would also skip 521 references kept here, all on at new
 game, and list 14 VWD trees left out here.
 
+### <a id="blended-shapes-get-no-lod"></a>Blended shapes get no generated LOD
+
+**Code:** `asset_convert/lod/lod_far_gen.py` (`is_blend_only`,
+`_collect_decimatable`, `_far_nif_worker`)
+
+**The rule.** A generated `_far.nif` leaves out every shape whose
+`NiAlphaProperty` blends (flags bit 0) without alpha testing (bit 9). A model
+with no shape left gets no `_far.nif`. The worker then deletes any generated
+`_far` and tiers an earlier bake left, so `_resolve_base_entry` finds no LOD
+mesh and the base gets no LODGen row. Shapes that alpha-test, with or without
+blending, are kept. Hand-made `_far`/`_lod` meshes are never touched.
+
+**Why.** Object LOD only draws opaque or alpha-tested geometry, so a blended
+shape bakes as a solid slab. Neither source game has a record flag that keeps
+an object out of distant view. Oblivion's REFR flags (xEdit
+`wbDefinitionsTES4.pas`) are Turn Off Fire, Cast Shadows, Persistent,
+Initially Disabled and Visible When Distant, and Fallout 3's STAT flag is the
+positive Visible When Distant too. Converted statics get Has Distant LOD from
+their size (`LOD_SIZE_THRESHOLD`, since Oblivion's own LOD is too sparse). The
+authored "do not draw this as solid" is the mesh's own transparency setting:
+
+| Model | Authored | Was in LOD |
+|---|---|---|
+| Knights.esp `NDCloudLayer` (the ND10 sky-battle cloud deck, z 50,064, disabled when Umaril dies) | 4 shapes, `NiAlphaProperty` 0x10ED (blend, no test), scrolling-texture controller, no collision | opaque purple disk over the Great Forest on the world map |
+| Fallout3.esm `FXGlowSimpleFillSkyline` (Megaton) | 0x100D (additive blend, no test), `BSShaderNoLightingProperty` | glow dome over Megaton |
+
+**Census (2026-12-13)**, models whose `_far` the LOD step generates, read from
+the converted full model:
+
+| World | Models | All shapes blend-only | Some shapes blend-only |
+|---|---|---|---|
+| TES4Tamriel | 1,567 | 55 (233 refs) | 33 |
+| Wasteland | 834 | 17 (75 refs) | 135 |
+
+In Wasteland the blend-only models are all effects: smoke wisps, light beams,
+glows, mist, `FakeFog01`, electric arcs. In TES4Tamriel they are the cloud deck,
+ground mist, Pale Pass ice layers (44 refs), snow overlays on cave entrances,
+35 Unique Landscapes `ufdfinvisiblecollisiontree`, about 40 blended moss/rock
+"Streifen" strips, a waterfall and the grummite totem pole. Partly blended
+models (farmhouse windows, Bravil lamp-post glows, the water sheet of FO3's
+`PoolWasteland*`) keep their solid parts and lose only the blended shapes.
+
 
 ## <a id="prescreening-the-lodgen-input"></a>Prescreening the LODGen input
 
@@ -685,6 +728,12 @@ reconcile it afterwards.
 What lives in `AutoConvertLOD` is what belongs to the whole load order —
 LODSettings, the baked `.btr`/`.bto`/`.dds` tiles, and every GENERATED
 `_far.nif`. An AUTHORED `_far.nif` is the plugin's own art and stays with it.
+Generated copies persist between bakes, so when a plugin gains a hand-made LOD
+the old generated one (and its `_far8`/`_far16` tiers) is deleted before the
+hand-made one is staged (`drop_generated`): staging skips a path already in the
+bake tree, and the marker made `_lod_meshes_for` read it as generated. Hybrid
+Morrowind's 99 Morroblivion LODs were all shadowed this way on their first bake
+([hybrid LOD meshes](tes4_export_morrowind.md#hybrid-lod-meshes)).
 `ZZZ Merged Sibling LOD` is the previous merged-tile folder, recognised only so
 an existing install can be cleaned up; nothing writes there any more.
 
@@ -873,6 +922,54 @@ line as it arrives and still returns the full text the retry logic parses.
 `--skyblivionTexPath` is deliberately NOT passed: it prepends an extra `tes4\`
 to texture paths already under `textures	es4\`, doubling the prefix and
 causing null-pointer crashes.
+
+## <a id="morrowind-format-worldspaces"></a>Morrowind-format worldspaces always get LOD
+
+**Code:** `_add_always_lod` and `ALWAYS_LOD` in `asset_convert/lod/sibling_lod.py`
+
+A Morrowind-format plugin ships no Oblivion-format LOD, so the shipped-LOD test never qualifies its
+exterior: `WrldMorrowind` qualified only through Morroblivion's shipped LOD, and Arktwend's `WrldArktwend`
+was offered only under the dialog's Force tick. The converted Morrowind exteriors (`WrldMorrowind`,
+`WrldArktwend`, `WrldMyarAranath`) are listed by name instead. Any `Source=TES3` export whose converted ESM defines one gets it, so neither needs Force.
+Redguard's island (`RGISLAND`, from a `Source=Redguard` export of `Redguard.esm`) ships no Oblivion-format
+LOD either and is listed the same way.
+
+## <a id="converted-worldspace-names"></a>The LOD scan names worldspaces as the importer does
+
+**Code:** `world_renames` in `asset_convert/lod/terrain_lod.py`
+
+The bake looks worldspaces up by EditorID in the converted ESM, but the scan reads them from the export, under
+the source's name. The importer renames some (`core/worldspace_names.py`: Oblivion's `Tamriel` becomes
+`TES4Tamriel` everywhere, and Arktwend's `WrldMorrowind` becomes `WrldArktwend`), so the scan converts every
+name it reports through the same table, for the plugin and its masters. The scan used to apply only a private
+copy of the Tamriel rule. Arktwend's cells were therefore read as `WrldMorrowind` and joined Morrowind's
+LOD as an overlay.
+
+## <a id="lod-owner-is-the-base"></a>The LOD order and owner: masters first
+
+**Code:** `create_lod_order` and `owner_map` in `asset_convert/lod/sibling_lod.py`; `masters_first` in
+`core/plugin_masters.py`.
+
+The default order is `plugins.txt` (the real Skyrim load order, as the user chose it) first, then every
+other plugin, alphabetical at equal master depth (`.esm` before `.esp`). Alphabetical alone would let
+`AAAPatch.esp` (mastered on `Tamriel.esp`) apply first and be overwritten by the plugin it patches. This
+differs from `load_order`, which puts unlisted plugins first: that suits a merge nobody looks at, while
+this list is shown, reorderable and confirmed.
+
+`plugins.txt` lists only what is installed, so a converted master not installed yet sorted below its
+installed dependent. With `Tamriel_Data.esm` installed and `Morrowind.esm` not, the order began
+`Tamriel_Data, Morrowind, Bloodmoon, Tribunal, TR_Mainland`; nobody ships Oblivion-format LOD for
+`WrldMorrowind` in authored mode, so the owner fell to the first plugin defining it, Tamriel_Data (which
+overrides Morrowind's worldspace record), and Morrowind, Tribunal and Bloodmoon, its masters, could not
+overlay it: Vvardenfell baked with no land. Morroblivion mode never showed it, since Morrowind_ob ships
+LOD and owns the worldspace in the first pass. Now the order is finished by `masters_first` (each plugin
+below every master of it, otherwise kept), and `owner_map`'s second pass walks the order masters first
+too, so a worldspace's base owns it whatever order the user set by hand.
+
+Owners resolve in two passes over the whole order at once (re-listing every export per worldspace cost
+80 passes): a plugin that shipped LOD for a worldspace outranks one that merely defines it, which keeps
+Oblivion.esm owning TES4Tamriel rather than Tamriel.esp (sourcing from the extender drops Oblivion's
+terrain); the second pass covers worldspaces nobody ships LOD for.
 
 ## <a id="lod-for-plugins-that-only-edit"></a>LOD for plugins that only EDIT a worldspace
 
@@ -1625,10 +1722,25 @@ Two scanner bugs each invented purples that did not exist:
   into a following `.dds`. It invented `JEYE.Dds` (float bytes at offset
   359,278 glued to a real path's tail) and `default.dds` (from
   `EyeDefault.dds`). Zero NUL-delimited runs in all 1,760 tiles equal either
-  name. A texture path is a COMPLETE NUL-delimited run, never a slice of one.
+  name.
 
-Both `jeye.dds` and `default.dds` appear in earlier purple counts and are
-artifacts, not defects. `default_land_texture()` is correctly namespaced
+The fix for that was wrong in its own way. A tile stores each path with a
+uint32 length before it, so a path is often followed by the NEXT path's
+length, not a NUL: `...rockcanyon01nv.dds` then `4\x00\x00\x00` (52). Requiring
+a whole NUL-delimited run dropped every such diffuse, and the scan reported
+"NO PURPLE" over 4,541 refs on WastelandNV while 9,140 were named, purple DynDOLOD
+rocks included ([already-Skyrim meshes](asset_convert_texture.md#already-skyrim-meshes)).
+The scan now walks back from each `.dds` (`texture_refs_in`), which stops at
+the length's zero bytes. It also counts archived output (`output_files`), not
+only loose files. After the DynDOLOD fix WastelandNV reports two: `jeye.dds` is
+still float bytes (`...JEYE.D"...EYE.Dds;E`), but `default.dds` is REAL: 59
+tiles name `Data\Textures\Default.dds`, which vanilla does not ship. LODGen
+writes that placeholder for a shape it finds no texture set on
+(`ShapeDesc.cs` in `references/xLODGen-master`); which models do it is not yet
+traced.
+
+`jeye.dds` is an artifact; `default.dds` is one on the FNV bake above but a real
+LODGen placeholder on WastelandNV. `default_land_texture()` is correctly namespaced
 (`<game>\landscape\default.dds`) and is a read path for baking, not a name
 written into a tile.
 

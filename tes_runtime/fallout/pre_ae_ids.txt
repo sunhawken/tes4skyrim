@@ -1,0 +1,226 @@
+# The ids FalloutRuntime may resolve on the pre-AE builds (SE 1.5.97, VR 1.4.15).
+# Every struct offset and vtable slot these paths read was checked on both builds;
+# an id not listed stays unresolved there, so a feature whose layout was never
+# checked can never run on a wrong offset.
+# See: docs/reference/address_library_formats.md#pre-ae-tables
+
+# The shared engine services every feature resolves its sidecar forms through
+# (tes_runtime/common/engine.cpp ResolveEngine).
+kFixedStringCtor
+kFixedStringDtor
+kGetFormFromFile
+kLookupFormByID
+
+# Armor: the biped attach the Pip-Boy sleeves follow (pipboy.cpp). The biped
+# layout (42 entries of 0x78 from +0x10, form +0, model +0x20, handle +0x2770)
+# is the same on both builds; VR's node flags and children are read at its own
+# offsets. The addon slot test is found by its byte pattern on every build.
+# See: docs/commentary/asset_convert_falloutnv.md#pipboy-sleeves
+kBipedUpdate
+kBipedAttachObject
+kBipedPlaceAddon
+
+# Papyrus natives, each proven by its own registration block in both builds
+# (Actor.GetEquippedItemType and ObjectReference.ApplyHavokImpulse read off
+# theirs by hand: SE 0x94aed0/0x993370, VR 0x985190/0x9cde90). The mines and
+# guns that call them stay off until their engine hooks are proven.
+kActorFactionReactionNative
+kActorIsChildNative
+kActorIsDeadNative
+kActorIsFlyingNative
+kActorIsGhostNative
+kCellIsInteriorNative
+kEquippedItemTypeNative
+kApplyHavokImpulse
+kActorIsSneakingNative
+kActorIsRunningNative
+
+# Gun spread (gun_spread.cpp): the engine's FNV spread formula, called with the
+# actor's ActorValueOwner (ActorField), and the skill read inside it that is
+# repointed; the cone lands in Projectile::LaunchData's yaw/pitch (+0x48/+0x4c),
+# as TESObjectWEAP::Fire stores them on every build.
+# See: docs/commentary/tes_runtime_guns.md#spread
+kGunSpreadFormula
+kWeaponSkillValue
+
+# A locked terminal's lock on the HUD (terminal_lock.cpp): the activator's and the
+# door's activate text, slot 76 of their vtables on every build; the door's never
+# reads its `this` and tests the lock flags byte at +0x10, as GetLock returns it
+# (checked with tools.disasm.pre_ae_fields on 1.5.97 and VR).
+kActivatorVtable
+kActivatorActivateText
+kDoorVtable
+kDoorActivateText
+kRefGetLock
+
+# Gun holsters (gun_holster.cpp): the weapon draw/sheathe, hooked at its callers
+# with the same (unused, weapon, draw, root, left) arguments on every build, and
+# the anim-type sheath-name table it calls, which returns a BSFixedString*.
+# The hook reads no field of either; its arguments pass through unchanged.
+# See: docs/commentary/asset_convert_falloutnv.md#holster-draw
+kWeaponMoveModel
+kWeaponSheathName
+
+# Shared engine services, proven where the TES and Morrowind parts list them:
+# menus, movies, UI messages, sounds, glides, animation sequences, handles.
+kAddEventSink
+kControlMapAllowTextInput
+kControlMapSingleton
+kControllerManagerVtable
+kDataHandler
+kFixedStringHash
+kGFxLoaderLoadMovie
+kGFxLoaderSingleton
+kGfxObjectInvoke
+kGfxReleaseManaged
+kGfxSetString
+kLookupByHandle
+kLookupModByName
+kMenuManagerIsMenuOpen
+kMenuManagerRegister
+kMenuManagerSingleton
+kMovieFileExists
+kPlayerSingleton
+kPlayerVtable
+kProcessListsSingleton
+kRefGetPositionX
+kRefGetPositionY
+kRefGetPositionZ
+kRefSetAngle
+kRefSetPosition
+kRefTranslateTo
+kScaleformAllocator
+kSequenceActivate
+kSequenceDeactivate
+kSoundPlay
+kSoundSetInstanceVolume
+kSoundStopInstance
+kUIAddMessage
+kUIManagerSingleton
+
+# Terminal choices (legacy/terminal.cpp): Message.Show calls TESCondition::IsTrue
+# on each button's conditions at +8 with the player and a null target while it
+# walks the button list, in every build (AE 0xa0185a, SE 0x9683ba, VR 0x9a216a).
+kConditionIsTrue
+
+# Gun routing (legacy/guns.cpp): GetHandAnimType is the call both
+# GetEquippedItemType functions make (condition +0x5f SE, native +0x35), inside
+# the 0x100 span; the int/float graph setters are the same instructions on every
+# build (AE has two copies); iRightHandType is the string table's +0x390 in each
+# constructor. The graphs: the process (ActorField) +8, +0x1a8, then the small
+# array (size +0x50, local bit 31 of +0x40, data +0x48), as the SE and VR array
+# helpers read it.
+kHandAnimType
+kEquippedItemTypeCondition
+kGraphSetVariableInt
+kGraphSetVariableFloat
+kAnimStringTable
+
+# Firing (legacy/fire.cpp): Fire, GetEquippedObject, Launch, PerformAction, the
+# firing and nock nodes and GetObjectByName pass the shape check on every build;
+# EquipItem, UnequipItem and GetItemCount from their registrations. The anim
+# sinks are Character's and PlayerCharacter's vtables at +0x30 (slot 1), the
+# graph holder +0x38 (slot 1 NotifyAnimationGraph); action data actor +8, action
+# +0x18, BGSAction editor id +0x20; the firing node holder's +8; the current ammo
+# is Character slot 158 (159 on VR); a node's children through NodeChildren.
+kWeaponFire
+kProcessEquipped
+kEquipItemNative
+kUnequipItemNative
+kGetItemCountNative
+kProjectileLaunch
+kPerformAction
+kObjectByName
+kCrossbowFiringNode
+kBowNockNode
+kCharacterAnimSinkVtable
+kPlayerAnimSinkVtable
+
+# Zoom (legacy/zoom.cpp): the console's SetCameraFOV handler (SE 0x317420) writes
+# PlayerCamera +0x13c/+0x140 through the same render state, SetFOV and
+# recompute, and the two cached defaults; PlayerCamera::Update has the same
+# callers. VR's handler writes neither camera field (the headset owns the FOV),
+# so its cached defaults stay unresolved and the zoom stays off there.
+kPlayerCamera
+kRenderCameraState
+kRenderSetFov
+kFovRecompute
+kCachedWorldFov
+kCachedFirstFov
+kPlayerCameraUpdate
+
+# HUD magazine counter (fallout/hud.cpp): HUDMenu::ProcessMessage loads the one
+# "ShowArrowCount" string into r9 and calls GFxMovieView::Invoke right after, on
+# every build (SE +0x806, VR +0xb59, inside the 0x2000 scan); the movie-view
+# slots 0x10/0x11/0x17 and the 0x18-byte GFxValue are the shared menus' own.
+kGfxInvoke
+kHudProcessMessage
+kShowArrowCountName
+
+# Projectiles (legacy/beam.cpp, mines.cpp, thrown.cpp): a Projectile's own fields
+# sit 8 lower on SE and VR, as TESObjectREFR's do (ActorField): the proximity
+# check reads the shooter at +0x120 for +0x128, the beam's on-loaded slot sets
+# +0x1cc for +0x1d4 and reads the spell at +0x158 for +0x160. That slot is 192 on
+# AE and SE, 193 on VR. The launch code that hands a round to Havok makes the
+# same calls in the same order with the same arguments on every build (flag,
+# motion 4, flag, motion 1, enable, velocity), pinning the flag and enable.
+kBeamProjectileVtable
+kProjectileProximityCheck
+kRefInitHavok
+kNodeHavokFlag
+kNodeSetMotionType
+kNodeHavokEnable
+kNodeSetLinearVelocity
+
+# Dismemberment (legacy/sever.cpp). ApplyHit reads the HitData's aggressor at
+# +0x18 then its +0x30 in the same order on every build. GetBodyPartData and the
+# NiRTTI cast match by body; the engine's own partition walk (37641; SE
+# 0x5f2da0, VR 0x5fb4e0) casts through that cast with the BSDismemberSkinInstance
+# RTTI and reads BSGeometry's skin at +0x130 (VR +0x170), the partition count,
+# array and summary at +0x88/+0x90/+0x98 (VR +0x68/+0x70/+0x78). ReapplyDismember
+# is the SE/VR function their shared caller calls after the walk's neighbor,
+# identical but for the actor's fields 8 lower. NiNode's AsNode and AsGeometry
+# are slots 3 and 9 on every build; GetObjectByName is slot 42, 43 on VR.
+kApplyHit
+kShouldQueue3DTask
+kReapplyDismember
+kActorBodyPartData
+kRttiCast
+kDismemberSkinRtti
+kPlaceAtMe
+kSetPosition
+# Severed-limb spawn (legacy/sever_effects.cpp): Papyrus natives SetScale,
+# PlayImpactEffect and GetMass.
+kSetScale
+kPlayImpactEffect
+kGetMass
+# Severed-limb drop (legacy/sever_limb.cpp), each call as the engine's own
+# dismember (37640) makes it: the clone, the limb bone list and skin test, the
+# node allocation, name and update, the cell's havok world and the velocity,
+# the collision setup on the piece and the removal of the body's limb bodies.
+kNiObjectClone
+kFillLimbBones
+kSkinnedToLimb
+kMemoryManager
+kMemoryAllocate
+kNiNodeCtor
+kNiSetName
+kNiUpdate
+kCellHavokWorld
+kHavokAddVelocity
+kCollisionObjectOf
+kRigidBodyOf
+kRigidBodyReset
+kCollisionEnable
+kLimbHavokSetup
+kHavokRemove
+kHavokDisable
+# The model loader that borrowed gore caps (a capless body's) load their body mesh through.
+kModelDemand
+
+# Zoom on VR (legacy/zoom.cpp): VR's `fov` command calls the same render SetFOV
+# and recompute, writes PlayerCamera +0x158/+0x15c (+0x13c/+0x140 elsewhere),
+# stores the fDefaultWorldFOV / fDefault1stPersonFOV:Display values and hands
+# each setting to the setting-changed dispatch read off its calls at +0x140 and
+# +0x154.
+kFovCommand

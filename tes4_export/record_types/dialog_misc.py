@@ -35,6 +35,7 @@ def _emit_formid_list(lines: list, rec: Record, sig: str, name: str):
 
 
 def export_DIAL(rec: Record) -> list:
+    """A topic: EditorID, quests, name, type, and Fallout's second DATA byte (Rumors 1, Top-level 2)."""
     lines = []
     emit_string(lines, "EditorID", get_subrecord(rec, "EDID"))
     _emit_formid_list(lines, rec, "QSTI", "Quest")
@@ -42,6 +43,8 @@ def export_DIAL(rec: Record) -> list:
     data = get_subrecord(rec, "DATA")
     if data and len(data.data) >= 1:
         lines.append(f"DATA.Type={data.data[0]}")
+    if data and len(data.data) >= 2:
+        lines.append(f"DATA.Flags={data.data[1]}")
     return lines
 
 
@@ -83,6 +86,7 @@ def export_INFO(rec: Record) -> list:
     emit_conditions(lines, rec)
     _emit_formid_list(lines, rec, "TCLT", "Choice")
     _emit_formid_list(lines, rec, "TCLF", "LinkFrom")
+    _emit_formid_list(lines, rec, "TCFU", "FollowUp")
 
     begin, end = info_result_scripts(rec)
     if begin:
@@ -295,6 +299,9 @@ def export_SCPT(rec: Record) -> list:
         lines.append(f"SCHR.CompiledSize={struct.unpack_from('<I', d, 8)[0]}")
         lines.append(f"SCHR.VariableCount={struct.unpack_from('<I', d, 12)[0]}")
         lines.append(f"SCHR.Type={struct.unpack_from('<H', d, 16)[0]}")
+    scda = get_subrecord(rec, "SCDA")
+    if scda:
+        lines.append(f"SCDA={scda.data.hex()}")
     sctx = get_subrecord(rec, "SCTX")
     if sctx:
         lines.append(f"SCTX={escape_value(get_string(sctx))}")
@@ -318,12 +325,24 @@ def export_SCPT(rec: Record) -> list:
         i += 1
     if i:
         lines.append(f"VariableCount={i}")
-    # Script references (FormIDs referenced in the compiled script)
-    scros = get_all_subrecords(rec, "SCRO")
-    for i, scro in enumerate(scros):
-        if len(scro.data) >= 4:
-            lines.append(f"SCRO[{i}]={get_formid_str(struct.unpack_from('<I', scro.data, 0)[0])}")
+    emit_script_refs(lines, rec)
     return lines
+
+
+def emit_script_refs(lines: list, rec: Record) -> None:
+    """`SCRO[i]=<FormID>` per form reference, and `SCRV[i]=<slot>` for each local-variable reference.
+
+    SCRO and SCRV entries share one list, numbered from 1 in record order: the slot SCDA's bytecode names.
+    See: docs/commentary/script_convert.md#bytecode-names-stale-script-text
+    """
+    forms = variables = 0
+    for slot, sub in enumerate((s for s in rec.subrecords if s.type in ("SCRO", "SCRV") and len(s.data) >= 4), 1):
+        if sub.type == "SCRO":
+            lines.append(f"SCRO[{forms}]={get_formid_str(struct.unpack_from('<I', sub.data, 0)[0])}")
+            forms += 1
+        else:
+            lines.append(f"SCRV[{variables}]={slot}")
+            variables += 1
 
 
 def export_GLOB(rec: Record) -> list:

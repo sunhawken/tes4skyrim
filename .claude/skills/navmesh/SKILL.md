@@ -11,9 +11,56 @@ description: >-
 
 # Navmesh
 
-The hard rules are in CLAUDE.md ("Navmesh changes"): protected cells, pinned
-cells, being mindful of whole-plugin rebuilds (one when needed, never several
-in a row). This is the how-to.
+The hard rules come first, then the how-to.
+
+## Hard rules
+
+- 🛑 **Protected cells never change without explicit consent:** Oblivion
+  `ImperialDungeon*`, Nehrim `SchattenrufMine*` (Morrowind has none). Check them
+  on every change (`tools/navmesh/navmesh_ab.py build` + `protected`); any
+  differs → stop and ask.
+- 🛑 **Pinned cells are a separate by-name check, not protected cells.** Your own
+  pins must be clean (no overlaps, holes, slivers), proven by the walk, and
+  shipped via `tools.cellview.bake.mesh_to_esm`, never a reimport.
+- **Be mindful of whole-plugin navmesh rebuilds:** one when the work needs it,
+  never several in a row. The one build is cellview's (`world.cell_entries`).
+- A regression gets the smallest fix in the step that regressed. Navmesh logic
+  is C++ only (`native/src/navgrow/`), in the per-cell build cellview runs;
+  changes touch only the cells that need them and keep speed.
+- Every comparison reports every health trait (topology, width, connectivity,
+  coverage, height, slope, doors, `engine_check`), per plugin, interiors and
+  exteriors apart, with protected and pinned cells by name.
+- Look first (`render.py --collision`, cellview, a screenshot); a walk stall goes
+  through `pathfind_calibrate.py` first.
+
+## <a id="shared-navmesh-cache"></a>The shared navmesh cache
+
+Navmesh generation is the slowest import stage; per-cell results are cached and
+published as a GitHub Release asset.
+
+```bash
+python tools/navmesh/navmesh_cache.py verify  --plugin Oblivion.esm   # publishable?
+python tools/navmesh/navmesh_cache.py install --plugin Oblivion.esm   # get the cache
+python tools/navmesh/navmesh_cache_hook.py --install                  # gate pushes
+python tools/navmesh/navmesh_cache_hook.py --run                      # publish manually
+```
+
+- **Never ship `collision_cache.bin`**: it holds Bethesda's Havok triangles keyed
+  by asset path. Only our own `navmesh_geom_cache` pickles go in.
+- Never put mtime, absolute paths or worker counts in a cache key; they're
+  machine-local, so every downloader misses.
+- **The cache tag is a SHA-1 over the bytes of every `tes5_import/navmesh/*.py`**
+  (`navmesh/pool.py:navmesh_geom_cache`). Any edit to a top-level navmesh file,
+  whitespace included, invalidates everyone's cache: republish when you touch it.
+  The experimental `lattice/` package feeds only its own local
+  `navmesh_geom_cache_lattice/` and never gates a push.
+- `NAVMESH_PATHS`/`NAVMESH_FUNCS` in `navmesh_cache_hook.py` gate the push; a
+  function added directly below a gated one reads as a navmesh change (git's
+  `-U0` hunk header names the function above an insertion). Check with
+  `navmesh_cache_hook.py --check`.
+
+Rationale and contracts:
+[tes5_import_navmesh.md](../../../docs/commentary/tes5_import_navmesh.md#the-shared-navmesh-cache--design-rationale).
 
 ## A navmesh problem in a cell: show the user
 
@@ -24,7 +71,7 @@ pinch), send it to the user to look at in cellview. Every time, give:
 - a clickable link to the picture below, showing the **WHOLE cell** with the spot
   marked (`--game-stop x,y,z`). The user always wants the whole cell: a zoomed
   crop tells them nothing about where the spot is. Add a zoom only as a second
-  link, never instead (user, 2026-11-13, said more than once);
+  link, never instead;
 - one plain line on what looks wrong and where (coordinates).
 
 The user opens it in cellview (`python tools/cellview/server.py`; it prints its
@@ -32,8 +79,7 @@ URL). Don't stop the rest of the work while they look.
 
 ### The picture: `tools/navmesh/route_pic.py`
 
-Use this tool. Never write another one-off renderer (several were rewritten
-across compactions before it existed).
+Use this tool. Never write another one-off renderer.
 
 ```bash
 python tools/navmesh/route_pic.py --plugin <P> --world <WRLD> "<start x,y,z>" "<target x,y,z>" temp/<task>/<cell>_walk.png \
@@ -109,7 +155,7 @@ extension elsewhere by pointing `native/build.py`'s `OUT_DIR` at a scratch
 folder and register that `.pyd` as `sys.modules['_navgrow_native']` before
 importing `tes5_import` (the loader reuses a module already registered).
 
-All three checks use `tools/navmesh/navmesh_ab.py`: `build` rebuilds cells with the
+These checks use `tools/navmesh/navmesh_ab.py`: `build` rebuilds cells with the
 current code into a pickle (run it before your change and after); the other
 subcommands compare the two pickles.
 
@@ -120,7 +166,7 @@ subcommands compare the two pickles.
 3. **Every health trait** on the changed cells: `build --cells all` (or the cells
    the change can touch) on each side, then `compare`, plus
    `tools/navmesh/engine_check.py`.
-4. **One plugin build**, cellview's own (`world.plugin_meshes`), for the plugin the
+4. **One plugin build**, cellview's own (`world.cell_entries`), for the plugin the
    user will look at; copy the saved cellview pickle first as the baseline.
 5. Report per plugin, interiors and exteriors apart: changed cells, merges/splits,
    pathgrid nodes covered/uncovered, OFF/ON timing, protected and pinned cells by

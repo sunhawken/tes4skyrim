@@ -123,7 +123,13 @@ no root-motion simplification; it only splices lines and rewrites counts.
    One extra name with no matching block desyncs every later project, so the
    first registration always wins and nothing is ever merged into it.
 4. `*_append` entries splice into the named existing project. Missing targets
-   are ignored.
+   are ignored. Each splice re-reads the project offsets, so several plugins
+   may append to one project. A set file a fragment appends to a project that
+   an earlier fragment already appended there (Fallout 3 and New Vegas both add
+   `TES4Guns.txt` to DefaultMale / DefaultFemale / FirstPerson) is skipped, with
+   that fragment's `animdata_append` to the same project: the first stays, as in
+   rule 3. Splicing both at stale offsets made the engine's AnimData parser read
+   a missing line (`atof(NULL)`, a fast-fail at load) with both games installed.
 5. The composed text is CRLF, latin-1 — what the vanilla files use.
 6. With no fragments present the DLL hands the engine the original stream
    untouched.
@@ -162,10 +168,90 @@ It reads `Data\SKSE\Plugins\CreatureRuntime\animation\*.json`, the
 [singlefile copies](#singlefile-copies) in that folder's subfolders, and the
 pre-split folder ([below](#legacy-sidecar-paths)).
 
-## <a id="legacy-sidecar-paths"></a>Pre-split sidecar paths (deprecated, to be removed)
+## <a id="behavior-patches"></a>Behavior patches
+
+The humanoid project is one set of graphs every race shares, so a plugin that
+adds a weapon type or a pose has to change `0_master.hkx`, `1hm_behavior.hkx`
+and the character files themselves. Shipping patched copies at the vanilla
+paths makes two plugins (or any behavior mod) overwrite each other. Instead a
+plugin ships what it changes, and CreatureRuntime applies every plugin's
+changes, in folder order, to whatever copy of the file the game opens: the one
+in `Skyrim - Animations.bsa`, a Nemesis/Pandora output, or another mod's.
+
+```
+Data\SKSE\Plugins\CreatureRuntime\behavior\<plugin>\<target>.json
+Data\SKSE\Plugins\CreatureRuntime\behavior\<plugin>\<target>.objects.hkx
+```
+
+`<target>` is the file's path under `meshes\` (`actors\character\behaviors\1hm_behavior.hkx`).
+Loose only, like the fragments. The converter writes them
+(`asset_convert/havok/behavior_patch.py`, recorded by `humanoid_graph.HumanoidGraph`)
+and deletes the patched vanilla copies older builds shipped.
+
+```json
+{
+  "version": 1,
+  "target": "actors\\character\\behaviors\\1hm_behavior.hkx",
+  "objects": "1hm_behavior.hkx.objects.hkx",
+  "events": ["...every event name of the patched file, in id order"],
+  "variables": [["iGunShots", 3, 0], ["fGunLoopSpeed", 4, 1065353216]],
+  "properties": ["...character property names, in index order"],
+  "stubs": {"#0153": {"class": "hkbBlenderGenerator", "name": "X", "path": ["children", 0, "boneWeights"]}},
+  "ops": [{"op": "state", "machine": {"class": "hkbStateMachine", "name": "1HM_Behavior"},
+           "name": "TES4Gun_AttackState", "id": null, "generator": "#10549"}]
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `objects` | a packfile of the new objects plus one stub per vanilla object they point at; its root container lists each by its XML id (`#NNNN`) |
+| `events` / `variables` / `properties` | the patched file's tables. Each name is looked up in the loaded file (missing events and variables are appended; `[name, type, initial word]`), and every event, variable and property index in the new objects is renumbered to match |
+| `stubs` | XML id -> anchor: the pointers to a stub are bound to the object the anchor reaches |
+| anchor | `{class, name}` of an object whose name is unique in its class, plus an optional member `path` (a member name, then an index for an array) |
+| ref | `"#NNNN"` (a new object), an anchor, or `null` |
+
+| `op` | Does |
+|---|---|
+| `state` | adds state `name` (generator a ref) to `machine`; `id` null takes the next free id. Skipped when the machine already has a state so named |
+| `transition` | adds `event -> to` (a state name) to `state: {machine, state}` or the `wildcard` machine, copying the layout of the first transition there, with `condition` (an expression or null), `priority`, `flags`; `first` puts it ahead of the rest. Skipped when an identical one exists |
+| `gate` | gives every unconditioned transition on `event` the `condition` |
+| `widen` | `(iRightHandType == old)` becomes `((... == old) \|\| (... == new))` in every expression, `!=` likewise; on transitions of `skip` events only the `!=` tests |
+| `slots` | gives every selector or machine keyed on a hand type an entry for `type` (`replace` maps a node name to its generator; the rest copy type `last`) |
+| `generator` | appends a generator to a manual selector |
+| `animations` | registers animation file names in a character file (case-insensitive, appended) |
+
+A patch applies whole or not at all; a failure is logged (`behavior: ... NOT applied`).
+The animdata appends of a plugin whose clips a character patch registers name
+their animation instead of its index: a line `${anim:<name>}` in `clips` or
+`motions`, and `"character": "<target>"` on the entry, resolve to the name's
+position in the patched character file. An entry whose names do not all
+resolve (its plugin's character patch is absent) is left out, and so are the
+same fragment's `animsetdata_append` entries for that project: a set naming
+unregistered clips stalls the engine's hand-type change for every weapon of
+that hand type ([hand-type write](../commentary/tes_runtime_guns.md#hand-type-write)).
+
+### <a id="claims"></a>Claims: one plugin's set when two ship the same
+
+Two games' conversions can add the same thing: Fallout 3 and New Vegas both patch the humanoid graphs with the
+same gun states, generator names and hand type, and append the same set file (`TES4Guns.txt`). Applied
+together, the states never started. A patch, an `animdata_append` entry or an `animsetdata_append` entry may
+carry
+
+```json
+"claim": {"set": "TES4Guns.txt", "precedence": 2}
+```
+
+Before anything is applied, CreatureRuntime keeps, per `set`, only the claims of the highest `precedence`
+(ties all stay) and drops the rest, logging `claim: <set> from <plugin> dropped; <winner> ships it`. Entries
+without a claim are untouched. The converter's precedence table is `GUN_SET_PRECEDENCE`
+(`gun_vocabulary_falloutnv.py`): New Vegas 2, Fallout 3 1, so with both installed every gun, Fallout 3's
+included, plays New Vegas's clips through New Vegas's graph. Morrowind's thrown weapons claim their own set
+(`TES3Throw.txt`).
+
+## <a id="legacy-sidecar-paths"></a>Old sidecar paths (deprecated, to be removed)
 
 Users install new runtime DLLs over converted output of any age, so every
-sidecar the runtime split moved is still read from where an older converter
+sidecar a runtime change moved is still read from where an older converter
 wrote it. The current location always wins; each fallback that is used logs a
 `DEPRECATED` line naming the file and what to rebuild. Remove these once no
 supported release writes the old layout.
@@ -173,9 +259,10 @@ supported release writes the old layout.
 | Runtime | Current | Also read (deprecated) | Code |
 |---|---|---|---|
 | CreatureRuntime | `CreatureRuntime\animation\<plugin>.json` | `TESRuntime\animation\<plugin>.json`, when no current fragment has the same `source` | `creature/plugin.cpp` `AddLegacyFragments` |
-| FalloutRuntime | `FalloutRuntime\<plugin>.guns.json` | `TESRuntime\<plugin>.guns.json`, when the current folder lacks that file | `fallout/guns.cpp`, `common/engine.cpp` `ForEachLegacySidecar` |
-| FalloutRuntime | `FalloutRuntime\FalloutRuntime.ini` | `TESRuntime\TESRuntime.ini` (keys a player already set), when the current one is absent | `fallout/fire.cpp` `IniPath` |
-| TESRuntime | `TESRuntime\<plugin>.apparatus.json` | `MorrowindRuntime\<plugin>\APPA.txt`, with that folder's `GMST.txt` and `NPC_.txt` for the settings and the player's Intelligence and Luck, when the plugin has no `apparatus.json` | `tes/alchemy_hooks.cpp` `LoadLegacySidecars` |
+| LegacyRuntime | `LegacyRuntime\<plugin>.<kind>.json` (crime, apparatus, guns, armor, terminals) | the same name under `FalloutRuntime\`, `MorrowindRuntime\`, then `TESRuntime\`, when no earlier folder has it (so FalloutRuntime's guns win over the pre-split `TESRuntime\<plugin>.guns.json`) | `common/engine.cpp` `ForEachSidecar` |
+| LegacyRuntime | `LegacyRuntime\<plugin>\` (Morrowind dialogue, scripts, tables) and the root files `chargen.txt`, `skyrim_skills.txt`, `<plugin>.anims.txt` | `MorrowindRuntime\<plugin>\` and the same root files, for a plugin the current folder lacks | `morrowind/plugin/store.cpp` `SidecarPlugins`, `PluginDir`; `common/paths.cpp` `FindSidecar` |
+| LegacyRuntime | `LegacyRuntime\LegacyRuntime.ini`, key by key | `MorrowindRuntime\MorrowindRuntime.ini`, `FalloutRuntime\FalloutRuntime.ini`, `TESRuntime\TESRuntime.ini` (keys a player already set), for a key the current file does not set | `common/paths.cpp` `IniInt` |
+| LegacyRuntime | `LegacyRuntime\<plugin>.apparatus.json` | `MorrowindRuntime\<plugin>\APPA.txt`, with that folder's `GMST.txt` and `NPC_.txt` for the settings and the player's Intelligence and Luck, when the plugin has no `apparatus.json` | `tes/alchemy_hooks.cpp` `LoadLegacySidecars` |
 | TESRuntime | a patched journal movie's `_root.TESRT_Patched` / `_root.TESRT_Runtime` | `_root.MWRT_Patched` / `_root.MWRT_Runtime`, a movie patched before the split | `tes/journal_objectives.cpp` `InstallInto` |
 
 Body parts (`bodyparts.json`) moved too, but limb severing is dormant, so no
@@ -184,6 +271,29 @@ carried over: journal history from before the split is lost.
 
 Rebuilding a plugin removes its old copies: the import's
 [sidecar sweep](../commentary/tes5_import_pipeline.md#stale-runtime-sidecars)
-deletes `TESRuntime\<plugin>.guns.json` and `MorrowindRuntime\<plugin>\APPA.txt`
-once they are no longer written, and the creature stage deletes the old
-fragment when it writes or drops the current one.
+deletes the plugin's files under `TESRuntime\`, `FalloutRuntime\` and
+`MorrowindRuntime\` (none is written any more), and the creature stage deletes
+the old fragment when it writes or drops the current one.
+
+### <a id="old-runtime-dlls"></a>The DLLs LegacyRuntime replaced
+
+`LegacyRuntime.dll` replaced `TESRuntime.dll`, `FalloutRuntime.dll` and
+`MorrowindRuntime.dll`. One of them still in `Data\SKSE\Plugins` would hook
+what LegacyRuntime hooks, so LegacyRuntime then installs nothing and logs
+`OFF: <dll> is still installed` (`legacy/plugin.cpp` `OldRuntimeInstalled`);
+the old DLLs keep working until they are deleted. The packaged mod keeps the
+name `TESRuntime`, so reinstalling it replaces the folder and takes them out;
+the test instances delete them at `build`.
+
+### <a id="old-co-saves"></a>Co-saves made with the old DLLs
+
+SKSE hands a plugin only the co-save records saved under the one id it
+registers (`Serialization.cpp` `HandleLoadGame` matches each plugin block's
+signature to a loaded plugin's id and skips the rest). LegacyRuntime registers
+MorrowindRuntime's `'MWRT'`, so the Morrowind state (`MWST`) of every old save
+loads as before. TESRuntime saved the journal's records (`JRNL`) under
+`'TES4'`: for a save whose load hands the shared part no record,
+`legacy/old_cosave.cpp` reads them from the `.skse` file itself, found as SKSE's
+`MakeSavePath` builds it (each `Documents\My Games\Skyrim*` folder's
+`sLocalSavePath`, else `Saves\`), during the load callback, so their FormIDs
+resolve through the same save's plugin list. FalloutRuntime saved nothing.

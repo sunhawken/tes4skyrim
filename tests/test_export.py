@@ -11,6 +11,7 @@ Usage:
 """
 
 import os
+import struct
 import unittest
 
 # Determine Oblivion.esm path
@@ -638,6 +639,40 @@ class TestSkillData:
         assert float(got['DATA.UseValue2']) == 0.5
 
 
+class TestFalloutFactionData:
+    """FO3/FNV FACT keeps XNAM's Group Combat Reaction and DATA's Track Crime byte.
+
+    See: docs/commentary/tes5_import_actors.md#fallout-track-crime
+    """
+
+    def _lines(self, *subs):
+        """export_FACT of a FACT holding the given (signature, bytes) subrecords."""
+        from tes4_export.tes4_reader import Record, Subrecord
+        from tes4_export.record_types.actors import export_FACT
+        rec = Record(type='FACT', data_size=0, flags=0, form_id=0x21476,
+                     subrecords=[Subrecord(t, d) for t, d in subs])
+        return dict(line.partition('=')[::2] for line in export_FACT(rec))
+
+    def test_raider_enemy_relation_keeps_its_reaction(self):
+        """Fallout3.esm RaiderFaction -> 0001D1EB, modifier 0, Enemy; Hidden + Evil, no Track Crime."""
+        got = self._lines(('XNAM', bytes.fromhex('ebd101000000000001000000')),
+                          ('DATA', bytes.fromhex('03000000')))
+        assert got['Relation[0].Faction'] == '0001D1EB'
+        assert got['Relation[0].Disposition'] == '0'
+        assert got['Relation[0].Reaction'] == '1'
+        assert got['DATA.Flags'] == '3' and got['DATA.Flags2'] == '0'
+
+    def test_track_crime_byte(self):
+        """Fallout3.esm MS09VanceHollyFaction DATA 01 01: Hidden, Track Crime."""
+        assert self._lines(('DATA', bytes.fromhex('01010000')))['DATA.Flags2'] == '1'
+
+    def test_tes4_layout_writes_no_fallout_keys(self):
+        """An 8-byte TES4 XNAM and a 1-byte DATA add neither Reaction nor Flags2."""
+        got = self._lines(('XNAM', bytes.fromhex('cddb0100b0ffffff')), ('DATA', b'\x02'))
+        assert got['Relation[0].Disposition'] == '-80'
+        assert 'Relation[0].Reaction' not in got and 'DATA.Flags2' not in got
+
+
 class TestFalloutActorAcbs:
     """FO3/FNV ACBS drops TES4's SpellPoints, shifting every later field.
 
@@ -693,6 +728,86 @@ class TestFalloutActorAcbs:
     def test_a_tes4_sized_acbs_is_left_to_the_shared_exporter(self):
         """A 16-byte ACBS is TES4's, so this emitter must not touch it."""
         assert self._lines(('ACBS', self.RAW[:16])) == {}
+
+    def test_a_creature_names_its_voice_type(self):
+        """FO3's MQ03 robobrain speaks as RobotRoboBrain; without VTCK its lines fell to an Imperial voice.
+
+        See: docs/commentary/tes5_import_actors.md#fallout-creature-voices
+        """
+        from tes4_export.record_types.actors import export_CREA
+        lines = export_CREA(self._rec(('VTCK', (0x0002B3B8).to_bytes(4, 'little'))))
+        assert 'VTCK.Voice=0002B3B8' in lines
+
+
+class TestFalloutSkillsExport:
+    """FO3/FNV NPC_ DNAM skill values and the WEAP DNAM skill (custom skills' sources).
+
+    See docs/commentary/tes_runtime_custom_skills.md#data-facts.
+    """
+
+    def _lines(self, sig: str, *subs):
+        """The FO3/FNV delta lines for a record of `sig`, as a key -> value dict."""
+        from tes4_export.record_types.falloutnv import export_deltas
+        from tes4_export.tes4_reader import Record, Subrecord
+        rec = Record(type=sig, data_size=0, flags=0, form_id=0x1234,
+                     subrecords=[Subrecord(t, d) for t, d in subs])
+        return dict(line.partition('=')[::2] for line in export_deltas(rec))
+
+    def test_npc_skills_follow_wbdefinitions_order(self):
+        """14 values then 14 offsets: Science is the ninth, Guns the tenth."""
+        values = bytes(range(10, 24)) + bytes(range(1, 15))
+        got = self._lines('NPC_', ('DATA', bytes(11)), ('DNAM', values))
+        assert got['DNAM.Skill.Science'] == '18' and got['DNAM.Skill.Guns'] == '19'
+        assert got['DNAM.SkillOffset.Barter'] == '1' and got['DNAM.Skill.Unarmed'] == '23'
+
+    def test_weapon_skill_is_dnam_104(self):
+        """The weapon's skill actor value: 41 Guns."""
+        dnam = bytearray(204)
+        dnam[104:108] = (41).to_bytes(4, 'little')
+        assert self._lines('WEAP', ('DNAM', bytes(dnam)))['DNAM.Skill'] == '41'
+
+
+class TestFalloutArmorExport:
+    """FO3/FNV ARMO: EITM, the 8-byte BMDT, DATA and DNAM DR.
+
+    See docs/commentary/tes4_export_falloutnv.md#armor-dr.
+    """
+
+    def _armor(self):
+        """An FO3 lab coat: EITM 0003D322, upper body + body add-on 1, value 6, health 100, DR 1."""
+        from tes4_export.tes4_reader import Record, Subrecord
+        subs = [('EDID', b'LabCoat\x00'), ('EITM', bytes.fromhex('22d30300')),
+                ('BMDT', struct.pack('<IB3x', (1 << 2) | (1 << 17), 0x80)),
+                ('DATA', struct.pack('<iif', 6, 100, 1.5)), ('DNAM', struct.pack('<hH', 100, 0))]
+        return Record(type='ARMO', data_size=0, flags=0, form_id=0x1234,
+                      subrecords=[Subrecord(t, d) for t, d in subs])
+
+    def test_armor_fields(self):
+        """The shared export reads EITM and the wide BMDT; the delta adds DATA and DR."""
+        from tes4_export.record_types.equipment import export_ARMO
+        from tes4_export.record_types.falloutnv import export_deltas
+        rec = self._armor()
+        got = dict(line.partition('=')[::2] for line in export_ARMO(rec) + export_deltas(rec))
+        assert got['ENAM'] == '0003D322'
+        assert (got['BMDT.BipedFlags'], got['BMDT.GeneralFlags']) == (str((1 << 2) | (1 << 17)), '128')
+        assert (got['DATA.Value'], got['DATA.Health'], got['DATA.Weight'], got['DNAM.DR']) == ('6', '100', '1.5', '100')
+
+    def test_armor_rating_keeps_the_share_off_a_hit(self):
+        """DR 34 (stored 3400) takes 34% off a hit; at Skyrim's 0.12% a point that is 283.33 points (x100)."""
+        from tes5_import.record_types import equipment_falloutnv
+        assert equipment_falloutnv.armor_rating({'DNAM.DR': '3400'}) == 28333
+
+
+class TestFalloutInfoPrompt:
+    """FO3/FNV INFO RNAM, the player's line. See docs/commentary/tes5_import_dialogue.md#fallout-prompts."""
+
+    def test_prompt_exported(self):
+        """The Prompt string comes across as RNAM."""
+        from tes4_export.record_types.falloutnv import export_deltas
+        from tes4_export.tes4_reader import Record, Subrecord
+        rec = Record(type='INFO', data_size=0, flags=0, form_id=0x1D7AA,
+                     subrecords=[Subrecord('RNAM', b'Sure, I can help.\x00')])
+        assert 'RNAM=Sure, I can help.' in export_deltas(rec)
 
 
 class TestFalloutQuestDeltas:

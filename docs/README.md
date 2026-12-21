@@ -60,29 +60,36 @@ Why the SHIPPED code is the way it is. Named after the code it explains; opens w
 
 | Doc | Covers |
 |---|---|
+| [assets_redguard_visual_overhaul.md](commentary/assets_redguard_visual_overhaul.md) | assets/redguard/visual_overhaul/ — the optional Redguard Visual Overhaul: remodels over the converted meshes, original collision, paths found by model name |
 | [asset_convert_animation.md](commentary/asset_convert_animation.md) | asset_convert/havok/hkx_anim.py — animation and behaviour graphs |
 | [asset_convert_armor.md](commentary/asset_convert_armor.md) | asset_convert/character/body_wrap.py — worn armor, skin and fitting |
 | [asset_convert_audio.md](commentary/asset_convert_audio.md) | asset_convert/audio/audio_converter.py - sound and music |
-| [asset_convert_bsa.md](commentary/asset_convert_bsa.md) | asset_convert/sources/bsa_pack.py — BSA packing and staging |
+| [asset_convert_bsa.md](commentary/asset_convert_bsa.md) | asset_convert/sources/bsa_pack.py — BSA packing, and archive-only output: dropping loose copies and reading packed output |
 | [asset_convert_collision.md](commentary/asset_convert_collision.md) | asset_convert/collision/collision.py — Havok collision |
 | [asset_convert_creature.md](commentary/asset_convert_creature.md) | asset_convert/havok/creature_pipeline.py - creature conversion |
 | [asset_convert_facegen.md](commentary/asset_convert_facegen.md) | asset_convert/character/facegen_tri.py - faces, skin tone and tints |
 | [asset_convert_falloutnv.md](commentary/asset_convert_falloutnv.md) | asset_convert/collision/collision_material_falloutnv.py — FO3/FNV meshes |
 | [asset_convert_magic_art.md](commentary/asset_convert_magic_art.md) | asset_convert/nif/magic_art.py - spell effect meshes per phase and hand loops |
+| [asset_convert_loose_files.md](commentary/asset_convert_loose_files.md) | asset_convert/sources/loose_assets.py, asset_refs.py — which loose files in a shared Data folder a plugin owns: overrides, named paths, naming rules, texture closure |
 | [asset_convert_mod_ingest.md](commentary/asset_convert_mod_ingest.md) | asset_convert/sources/mod_ingest.py - mod archive ingest |
 | [asset_convert_nif.md](commentary/asset_convert_nif.md) | asset_convert/nif/nif_converter.py — NIF conversion |
+| [asset_convert_nif_core.md](commentary/asset_convert_nif_core.md) | asset_convert/nif/nifcore.py — native NIF object model (C++ core behind a PyFFI-compatible NifFormat) |
 | [asset_convert_shader.md](commentary/asset_convert_shader.md) | asset_convert/nif/nif_converter.py - shader values |
 | [asset_convert_speedtree.md](commentary/asset_convert_speedtree.md) | asset_convert/speedtree/spt_generator.py - SpeedTree conversion |
+| [asset_convert_stage_stamps.md](commentary/asset_convert_stage_stamps.md) | asset_convert/sources/stage_stamp.py - a mod's shared asset work runs once |
 | [asset_convert_terrain.md](commentary/asset_convert_terrain.md) | asset_convert/lod/terrain_lod.py — terrain, LOD and grass |
 | [asset_convert_texture.md](commentary/asset_convert_texture.md) | asset_convert/texture/parallax.py — textures, shaders and parallax |
 | [asset_convert_ui.md](commentary/asset_convert_ui.md) | asset_convert/ui/ui_menus.py - Oblivion UI in Skyrim |
+| [asset_convert_ui_item_icons.md](commentary/asset_convert_ui_item_icons.md) | SkyUI icons and type names (greaves, pauldrons, sided gauntlets, guns) for converted items |
 | [ck_exe_disassembly.md](commentary/ck_exe_disassembly.md) | tools/disasm/ - CreationKit.exe as a source |
 | [ck_navmesh_generation.md](commentary/ck_navmesh_generation.md) | tools/navmesh/ - how the CK generates navmesh |
 | [ck_reference_init_hang.md](commentary/ck_reference_init_hang.md) | tes5_import/base/writer.py - the CK reference-init hang |
 | [ck_vs_game_missing_objects.md](commentary/ck_vs_game_missing_objects.md) | tes5_import/ - objects in the CK, missing in game |
 | [ck_warnings.md](commentary/ck_warnings.md) | tes5_import/ - what the CK complains about |
+| [core_gui.md](commentary/core_gui.md) | gui.py, core/gui/, tools/release/build_exe.py - the TESRACT window and TESRACT.exe |
 | [core_run_log.md](commentary/core_run_log.md) | core/run_log.py - per-run logs and their profiling timestamps |
 | [core_setup_check.md](commentary/core_setup_check.md) | TES Auto-Convert.cmd, core/setup_check.py - the launcher and its install checks |
+| [headless_fallout.md](commentary/headless_fallout.md) | tools/live/fallout_instance.py, game_bridge/fallout_driver/ - the original Fallout 3 and New Vegas, headless, for comparison |
 | [headless_testing.md](commentary/headless_testing.md) | tools/live/test_instance.py, game_bridge/sandbox/ - isolated, hidden, muted Skyrim for automated tests |
 | [ingame_testing.md](commentary/ingame_testing.md) | tools/dialog/ - in-game test methodology |
 | [morrowind_runtime.md](commentary/morrowind_runtime.md) | tes_runtime/morrowind/, external/openmw/ - Morrowind dialogue and MWScript in-engine |
@@ -91,6 +98,7 @@ Why the SHIPPED code is the way it is. Named after the code it explains; opens w
 | [script_convert_morrowind.md](commentary/script_convert_morrowind.md) | script_convert/ - what TES3 scripts do differently |
 | [tes4_export_falloutnv.md](commentary/tes4_export_falloutnv.md) | tes4_export/record_types/falloutnv.py - FO3/FNV export deltas |
 | [tes4_export_morrowind.md](commentary/tes4_export_morrowind.md) | tes4_export/tes3_reader.py, export_morrowind.py - TES3 export and Morroblivion compatibility |
+| [tes4_export_redguard.md](commentary/tes4_export_redguard.md) | tes4_export/redguard_*.py - Redguard's readers: CD image and cabinet, models, archives, land, scenes |
 | [tes4_export_text_encoding.md](commentary/tes4_export_text_encoding.md) | tes4_export/text_encoding.py, core/skyrim_language.py - source code page per plugin, Skyrim output code page |
 | [tes5_import_conditions.md](commentary/tes5_import_conditions.md) | tes5_import/base/conditions.py - CTDA translation |
 | [tes5_import_dialogue.md](commentary/tes5_import_dialogue.md) | tes5_import/dialogue/converter.py - dialogue and voice |
@@ -102,6 +110,8 @@ Why the SHIPPED code is the way it is. Named after the code it explains; opens w
 | [tes5_import_navmesh.md](commentary/tes5_import_navmesh.md) | tes5_import/navmesh/ - PGRD to NAVM, LAND and worldspace |
 | [tes5_import_override.md](commentary/tes5_import_override.md) | tes5_import/overrides/nested.py - plugins with masters |
 | [tes5_import_pipeline.md](commentary/tes5_import_pipeline.md) | tes5_import/pipeline*.py - phase ordering and the finalize pass |
+| [tes5_import_notes_falloutnv.md](commentary/tes5_import_notes_falloutnv.md) | tes5_import/record_types/note_falloutnv.py - FO3/FNV notes as books, their has-note flags, holotape playback |
+| [tes5_import_recipes_falloutnv.md](commentary/tes5_import_recipes_falloutnv.md) | tes5_import/record_types/recipe_falloutnv.py - FNV crafting recipes and benches |
 | [tes5_import_package.md](commentary/tes5_import_package.md) | tes5_import/packages/converter.py - AI packages |
 | [tes5_import_quest.md](commentary/tes5_import_quest.md) | tes5_import/base/object_scripts.py - quests and quest scripts |
 | [tes5_import_sound.md](commentary/tes5_import_sound.md) | tes5_import/record_types/sound.py - SOUN, SNDR and SOPM |
@@ -109,10 +119,18 @@ Why the SHIPPED code is the way it is. Named after the code it explains; opens w
 | [tes5_import_weather.md](commentary/tes5_import_weather.md) | tes5_import/record_types/world.py - weather and climate |
 | [tesgameselect.md](commentary/tesgameselect.md) | tools/release/make_game_select_esp.py, TESGameSelect/ - the new-game menu, held openings, starting gear and the Elder Scroll travel item |
 | [tes_runtime_alchemy.md](commentary/tes_runtime_alchemy.md) | tes_runtime/tes/alchemy*.cpp, tes_runtime/tes/crafting.cpp, tes5_import/record_types/apparatus.py - alchemy apparatus open Skyrim's menu and scale the potion; the shared crafting bench |
-| [tes_runtime_anim.md](commentary/tes_runtime_anim.md) | tes_runtime/tes/anim_playing.cpp - TES4 IsAnimPlaying answered from an object's own NIF sequences |
+| [tes_runtime_anim.md](commentary/tes_runtime_anim.md) | tes_runtime/legacy/anim_playing.cpp - TES4 IsAnimPlaying answered from an object's own NIF sequences |
+| [tes_runtime_archives.md](commentary/tes_runtime_archives.md) | tes_runtime/archive_loader/ (ArchiveLoader.dll) - mounts each active plugin's "<stem> - Part N.bsa" archives in the engine's own per-plugin mount |
+| [tes_runtime_behavior_patches.md](commentary/tes_runtime_behavior_patches.md) | tes_runtime/creature/behavior_patch.cpp, asset_convert/havok/behavior_patch.py - every plugin's humanoid graph changes merged at load onto whatever copy the game opens |
 | [tes_runtime_crime.md](commentary/tes_runtime_crime.md) | tes_runtime/tes/crime.cpp, tes5_import/record_types/crime.py - bounty realms, jails and the arrest |
 | [tes_runtime_dialogue.md](commentary/tes_runtime_dialogue.md) | tes_runtime/tes/exit_hold.cpp - a converted conversation cannot be left while a line's choices are offered |
-| [tes_runtime_guns.md](commentary/tes_runtime_guns.md) | tes_runtime/fallout/fire.cpp - the gun shot, reload key and ammo restriction in FalloutRuntime |
+| [tes_runtime_radiation.md](commentary/tes_runtime_radiation.md) | tes_runtime/legacy/radiation.cpp, tes5_import/actors/radiation_falloutnv.py - Fallout radiation: rads and resistance globals, sickness-stage abilities, rad effects, placed radiation, rad meter, health-bar penalty beside Survival |
+| [tes_runtime_karma.md](commentary/tes_runtime_karma.md) | tes_runtime/morrowind/plugin/karma.cpp, tes5_import/actors/karma_falloutnv.py - Fallout karma: the player's global, actors' faction ranks, conditions, RewardKarma, notices, sheet row |
+| [tes_runtime_custom_skills.md](commentary/tes_runtime_custom_skills.md) | tes_runtime/legacy/custom_skills.cpp, game_calls_skills.cpp - Science, Explosives, Guns and Unarmored as real skills: sheet rows, use experience, Skyrim's notice, level progress, conditions, gun damage |
+| [tes_runtime_guns.md](commentary/tes_runtime_guns.md) | tes_runtime/legacy/fire.cpp - the gun shot, reload key and ammo restriction in FalloutRuntime |
+| [tes_runtime_movement_queue.md](commentary/tes_runtime_movement_queue.md) | tes_runtime/legacy/movement_queue.cpp - the freeze when more far-away actors move at once than the engine's 1024-node movement pool holds, and the deferred drain that fixes it |
+| [tes_runtime_settings.md](commentary/tes_runtime_settings.md) | tes_runtime/legacy/settings.cpp, tes_runtime/mcm/, tools/release/make_runtime_mcm.py - LegacyRuntime.ini's settings, applied live, and their SkyUI MCM page talking to the DLL by mod events |
+| [tes_runtime_terminals.md](commentary/tes_runtime_terminals.md) | tes_runtime/legacy/terminal.cpp, tes_runtime/common/custom_menu.cpp - FO3/FNV terminals on Fallout's terminal screen, per the decompiled ComputersMenu |
 | [tes_runtime_journal.md](commentary/tes_runtime_journal.md) | tes_runtime/tes/journal_objectives.cpp, asset_convert/ui/journal_patch.py - a clicked quest objective shows its stage's text |
 | [version_upgrade_planning.md](commentary/version_upgrade_planning.md) | version.py - which steps a new release owes |
 
@@ -123,14 +141,20 @@ Designed, NOT yet built. Opens with `Status: PLAN`. Becomes commentary when buil
 | Doc | Covers |
 |---|---|
 | [character_sheet.md](plans/character_sheet.md) | Character sheet in TESRuntime: attributes, legacy skills, Nehrim leveling takeover; converter bugs found on the way |
+| [fallout_skill_experience.md](plans/fallout_skill_experience.md) | Guns/Explosives/Science experience from Fallout's own experience awards instead of borrowed Skyrim rates (on hold) |
+| [fnv_gun_parity.md](plans/fnv_gun_parity.md) | FO3/FNV guns vs the FNV decomp's `TESObjectWEAP::Fire`: point-blank misses, iron sights, dropped WEAP data, pellets/spread, per-weapon magazine |
 | [horse_rideability.md](plans/horse_rideability.md) | Rideable Horse Conversion: Oblivion CREA → Skyrim Mountable Actor |
 | [navmesh_native_rewrite.md](plans/navmesh_native_rewrite.md) | Navmesh generator as one C++ process on a thread pool, bit-identical to the Python reference |
 | [navmesh_lattice.md](plans/navmesh_lattice.md) | Lattice navmesh generator: collision columns grown from the pathgrid (experimental, opt-in via `--navmesh-generator lattice`) |
+| [redguard_support.md](plans/redguard_support.md) | Redguard as a source game: TamrielMerge's readers ported, TES4 export, Oblivion dialogue path, SOUP scripts on its Papyrus engine |
+| [redguard_remodel_priorities.md](plans/redguard_remodel_priorities.md) | Ranked Redguard models to remodel (usage x benefit, complete families), vanilla swaps instead, coverage |
+| [source_view.md](plans/source_view.md) | Convert loose files by ownership and read assets from the source (loose or archive) instead of extracted `export/` trees |
 | [oblivion_native_scripts.md](plans/oblivion_native_scripts.md) | Run TES4 scripts on MorrowindRuntime's tick and the vendored interpreter, one ported command at a time |
 | [morrowind_object_scripts.md](plans/morrowind_object_scripts.md) | Move TES3 object scripts off the lossy Papyrus path onto the vendored interpreter |
 | [in_app_update.md](plans/in_app_update.md) | In-app update: download only what changed — design plan |
 | [vanilla_creature_swap.md](plans/vanilla_creature_swap.md) | Plan — "Vanilla Creature Swap" ESP generator + GUI |
 | [vanilla_item_swap.md](plans/vanilla_item_swap.md) | Plan — "Vanilla Item Swap" (ingredients, food, clutter) + preview renderer |
+| [vanilla_swaps.md](plans/vanilla_swaps.md) | Plan — curated vanilla swaps (creatures, ingredients, harvestables, items), user decisions and the review page |
 
 ## `audits/`
 
@@ -140,9 +164,15 @@ A dated sweep over a corpus, with counts. Frozen once written; a re-audit is a N
 |---|---|
 | [aggression_faction.md](audits/aggression_faction.md) | Aggression / Ally / Enemy Conversion Audit |
 | [ck_warnings.md](audits/ck_warnings.md) | CK Warnings Audit — Oblivion.esm |
+| [cold_build_profile_2026-12-13.md](audits/cold_build_profile_2026-12-13.md) | Cold Oblivion.esm build profiled: wall/CPU per stage, serial waste, navmesh and voice costs, the 2.3x scheduling ceiling |
+| [cold_build_profile_2026-12-14.md](audits/cold_build_profile_2026-12-14.md) | The same cold build after the native NIF core: 1,493 s (1.62x), navmesh and voice now 78% of CPU, PyFFI 2%, memory low points |
 | [edit_gate_refusals.md](audits/edit_gate_refusals.md) | What agents hit at the code-rules and shell gates, the four shell holes closed, and a replay of the fix |
+| [repeated_failures_2026-11-29.md](audits/repeated_failures_2026-11-29.md) | Oblivion / SI quest-run bugs with repeated failed fixes: what is measured, every wrong attempt, what is open |
 | [diagnosis_sources.md](audits/diagnosis_sources.md) | Which sources actually solved bugs, from 46 fixes across 35 sessions — the evidence for CLAUDE.md's source order |
 | [headless_quest_runs.md](audits/headless_quest_runs.md) | Every fix from the headless Morrowind and Arktwend quest runs, by quest, and the findings left open |
+| [journal_page_readers.md](audits/journal_page_readers.md) | How many TES3 journal pages have an authored reader (dialogue or script gate), for objective completion and quest markers |
+| [quest_test_coverage.md](audits/quest_test_coverage.md) | How many of each game's journal quests the headless quest cases check, and which questlines pass |
+| [fnv_decomp_vendoring.md](audits/fnv_decomp_vendoring.md) | Size of vendoring the FNV decomp's creature animation into the runtime: dependency boundary, x64 porting work, engine graph contract |
 | [fallout_nv_mesh_conversion.md](audits/fallout_nv_mesh_conversion.md) | Fallout NV / FO3 mesh conversion — what already works, and the particle-NIF defect |
 | [morroblivion_mesh_axis_rotation.md](audits/morroblivion_mesh_axis_rotation.md) | Morroblivion's hand-authored pitch and Z re-seat fixes, and which a dependent plugin must re-apply |
 | [morrowind_opcode_testplan.md](audits/morrowind_opcode_testplan.md) | The fewest TR_Mainland quests that exercise every MWScript opcode, with quest giver and `coc` target |
@@ -152,6 +182,10 @@ A dated sweep over a corpus, with counts. Frozen once written; a re-audit is a N
 | [mwscript_full_runs_archive_1.md](audits/mwscript_full_runs_archive_1.md) | Superseded detail from the mwscript worklog, 10-31 .. 11-04 |
 | [mwscript_full_runs_archive_2.md](audits/mwscript_full_runs_archive_2.md) | The mwscript worklog before its 11-11 compaction: pin coordinates, probe names, disasm chains, batch results |
 | [oblivion_quest_runs.md](audits/oblivion_quest_runs.md) | The Oblivion (.tes4test) quest-run worklog: TES4-specific lessons, launch, run ledger, every quest's status |
+| [oblivion_quest_runs_archive_1.md](audits/oblivion_quest_runs_archive_1.md) | Superseded detail moved out of the Oblivion quest-run worklog when it was compacted |
+| [fallout_quest_runs.md](audits/fallout_quest_runs.md) | The Fallout 3 / New Vegas (.tes4test) quest-run worklog: launch, run ledger, the opening quests' status, fixes ported from the ThyMrMan fork |
+| [fallout_quest_runs_archive_1.md](audits/fallout_quest_runs_archive_1.md) | Superseded detail moved out of the Fallout quest-run worklog when it was compacted |
+| [redguard_quest_runs.md](audits/redguard_quest_runs.md) | The Redguard (.tes4test) quest-run worklog: lessons, launch, run ledger, status per quest |
 | [navmesh_since_0.686.md](audits/navmesh_since_0.686.md) | Navmesh release chart: area, cracks, islands, time and memory, 0.686 against the current build on six plugins |
 | [mwscript_opcodes.md](audits/mwscript_opcodes.md) | Which of MWScript's 298 commands MorrowindRuntime implements, by call-site cost |
 | [wiring.md](audits/wiring.md) | Script-to-record wiring in converted plugins: unbound/dangling/mistyped properties, hosts, conditions, coverage, verified findings |

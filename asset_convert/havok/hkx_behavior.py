@@ -37,18 +37,23 @@ from asset_convert.game_paths import current_namespace, find_nocase
 from asset_convert.havok.behavior_clips import (
     CAST_PHASES,
     backward_blend_plan,
+    bow_anim_stems,
     build_attack_events,
     cast_anim_stems,
     cast_phase_defs,
     classify_clips,
     clip_state_name,
     direction_plans,
+    gun_state_name,
     run_blend_plan,
     speed_blend_plan,
     state_defs,
     swim_blend_plan,
 )
 
+from asset_convert.havok.gun_vocabulary_falloutnv import SHOT_EVENT
+from asset_convert.havok.behavior_gun_falloutnv import build_gun
+from asset_convert.havok.weapon_node_falloutnv import aim_weapon, bound_top
 
 from asset_convert.havok.behavior_attacks import (
     RootStates,
@@ -69,10 +74,11 @@ from asset_convert.havok.behavior_vocabulary import (
 from asset_convert.havok.behavior_actions import (
     begin_cast_modifier,
     build_block,
+    build_bow,
     build_cast,
     build_swim,
     combat_idle_generator,
-    swim_state_modifier,
+    istate_modifier,
 )
 from asset_convert.havok.behavior_ragdoll import (
     RAGDOLL_RELEASE_T,
@@ -89,7 +95,9 @@ from asset_convert.havok.hkx_anim import (
     event_annotations,
     parse_kf_events,
     speed_bake_factor,
+    bow_markers,
     speed_bake_targets,
+    split_bow_clip,
     split_cast_clip,
     timescale_clip,
     write_clip_hkx,
@@ -104,6 +112,7 @@ from asset_convert.havok.hkx_xml import HkxPackfile, compile_hkx
 
 # hkxcmd emits these signatures for hk_2010; needed by our emitter
 from asset_convert.havok import hkx_xml
+from asset_convert.sources import source_files
 hkx_xml.SIGNATURES.update({
     'hkbBehaviorGraph': '0xb1218f86',
     'hkbBehaviorGraphData': '0x95aca5d',
@@ -118,6 +127,7 @@ hkx_xml.SIGNATURES.update({
     'hkbVariableBindingSet': '0x338ad4ff',
     'hkbModifierGenerator': '0x1f81fae6',
     'hkbModifierList': '0xa4180ca1',
+    'hkbTwistModifier': '0xb6b76b32',
     'BSSpeedSamplerModifier': '0xd297fda9',
     'hkbCharacterData': '0x300d6808',
     'hkbCharacterStringData': '0x655b42bc',
@@ -278,11 +288,12 @@ def _action_layer(gb, behavior_name, clips, hit_times, speeds, movement_types,
     equip_dispatch = add_equips(gb, root, clips, hit_times)
     root.extend(*build_cast(gb, cast_defs, clips, hit_times, root.next_id))
     root.extend(*build_block(gb, clips, root.next_id))
+    root.extend(*build_bow(gb, clips, hit_times, attack_ml, root.next_id))
+    root.extend(*build_gun(gb, clips, hit_times, attack_ml, root.next_id))
     add_vocal_idles(gb, root, clips, hit_times, vocal_states)
     eems = [equip_dispatch_modifier(gb, equip_dispatch),
             begin_cast_modifier(gb, cast_defs),
-            swim_state_modifier(gb, movement_types,
-                                any(mt.endswith('Swim') for mt in movement_types))]
+            istate_modifier(gb, movement_types)]
     default_gen_ref = combat_idle_generator(gb, cast_defs, default_sm)
     root.states.insert(0, gb.state(0, 'DefaultState', default_gen_ref,
                                    transitions=root.default_trans or None,
@@ -586,6 +597,7 @@ class _ClipSet:
         self.clip_meta, self.motions, self.failures = [], {}, []
         self.cast_stem_map = cast_anim_stems(clips)
         self.cast_release_offset = None
+        self.bow_times = None
 
     def _convert_list(self) -> list:
         """Every state's (name, kf, looping, enter, end) row plus the run gait clips."""
@@ -619,6 +631,25 @@ class _ClipSet:
             ph_stem = self.cast_stem_map.get(f'Mag_FF_{ph}')
             if ph_stem:
                 self.decoded[ph_stem] = (part, None)
+
+    def _claim_bow(self) -> None:
+        """Move the first attack clip carrying the bow's Hold and Release keys into clips['bow']."""
+        for kf in list(self.clips['attacks']):
+            src_stem = clip_state_name(kf)
+            self._decode_source(src_stem, kf)
+            clip = self.decoded.get(src_stem, (None, None))[0]
+            keys = bow_markers(clip.text_keys) if clip else {}
+            if 'hold' in keys and 'release' in keys:
+                self.clips['attacks'].remove(kf)
+                self.clips['bow'] = kf
+                return
+
+    def _split_bow(self, clip) -> None:
+        """Decode the bow Draw/Drawn/Release slices under their own stems, without root motion."""
+        *parts, attach_t, release_t = split_bow_clip(clip)
+        self.bow_times = (attach_t, release_t)
+        for stem, part in zip(bow_anim_stems(self.clips).values(), parts):
+            self.decoded[stem] = (part, None)
 
     def _meta(self, st_name: str, stem: str, clip, looping: bool, end_evt,
               is_attack: bool) -> dict:
@@ -661,10 +692,12 @@ class _ClipSet:
         own per-phase stem.  The cast Out's release trigger is mirrored into
         animationdata the way vanilla atronachflame.txt ships it.
         """
-        attack_kfs = set(self.clips['attacks'])
+        self._claim_bow()
+        attack_kfs = set(self.clips['attacks']) | set(self.clips.get('gun', {}).values())
+        bow_stems = bow_anim_stems(self.clips)
         for st_name, kf, looping, _enter, end_evt in self._convert_list():
             src_stem = clip_state_name(kf)
-            stem = self.cast_stem_map.get(st_name, src_stem)
+            stem = {**self.cast_stem_map, **bow_stems}.get(st_name, src_stem)
             self._decode_source(src_stem, kf)
             if src_stem in self.decode_failed:
                 self.failures.append((kf, self.decode_failed[src_stem]))
@@ -674,11 +707,27 @@ class _ClipSet:
             clip, motion = self.decoded[src_stem]
             if st_name in self.cast_stem_map and stem not in self.decoded:
                 self._split_cast(clip)
+            if st_name in bow_stems and stem not in self.decoded:
+                self._split_bow(clip)
             if stem in self.decoded:
                 clip, motion = self.decoded[stem]
             self.clip_meta.append(self._meta(st_name, stem, clip, looping,
                                              end_evt, kf in attack_kfs))
             self._keep_motion(stem, clip, motion)
+        self._mirror_release_events()
+
+    def _mirror_release_events(self) -> None:
+        """The cast's spell-fire, the bow's arrow and the gun clips' shot events, mirrored into animationdata."""
+        bow = {}
+        if self.bow_times is not None:
+            bow = {'Bow_Draw': [(self.bow_times[0], 'arrowAttach')],
+                   'Bow_Release': [(self.bow_times[1], 'arrowRelease')]}
+        shots = {gun_state_name(cls) for cls in self.clips.get('gun', {})}
+        for c in self.clip_meta:
+            if c['name'] in bow:
+                c['events'] = bow[c['name']]
+            if c['name'] in shots:
+                c['events'], c['shots'], c['hits'] = [(t, SHOT_EVENT) for t in c['hits']], c['hits'], []
         if self.cast_release_offset is not None:
             for c in self.clip_meta:
                 if c['name'] == 'Mag_FF_Out':
@@ -861,14 +910,18 @@ def _write_project_files(layout: dict, proj_dir: str, cs: _ClipSet,
     move_types = movement_type_names(
         layout['stem'],
         has_swim=bool(clips.get('swim', {}).get('forward')
-                      and speeds.get('swim')))
+                      and speeds.get('swim')),
+        unstrafed_caster=bool(cast_phase_defs(clips))
+        and not (speeds.get('left') and speeds.get('right')))
     sound_events = sorted({f'SoundPlay.TES4_{edid}_SNDR'
                            for c in cs.clip_meta
                            for _t, edid in c.get('sounds', []) if edid})
     surviving = {c['name'] for c in cs.clip_meta}
-    hit_times = {c['name']: c['hits'] for c in cs.clip_meta if c['hits']}
+    hit_times = {c['name']: c['hits'] or c.get('shots') for c in cs.clip_meta if c['hits'] or c.get('shots')}
     if cs.cast_release_offset is not None:
         hit_times['Mag_FF_Out'] = [cs.cast_release_offset]
+    if cs.bow_times is not None:
+        hit_times['Bow_Draw'], hit_times['Bow_Release'] = ([t] for t in cs.bow_times)
     _write_and_compile(
         build_behavior_xml(behavior_name, clips, hit_times=hit_times,
                            movement_types=move_types, speeds=speeds,
@@ -920,6 +973,8 @@ def _manifest(name: str, namespace: str, layout: dict, cs: _ClipSet,
         'anim_dir': layout['anim_dir'], 'clips': cs.clip_meta,
         'attacks': [[e, s] for e, s in attack_states if s in converted],
         'has_cast': 'Mag_FF_Out' in converted,
+        'has_bow': 'Bow_Release' in converted,
+        'has_gun': any(n.startswith('Gun_') for n in converted),
         'has_block': 'Block' in converted,
         'movement_types': move_types, 'speeds': speeds,
         'has_ragdoll': bool(ragdoll),
@@ -959,48 +1014,48 @@ def _add_paired_clips(cs: '_ClipSet', mount: dict, bones: list,
     return True
 
 
-def _saddle_entry(bones: list, mount) -> dict:
-    """The manifest's saddle node for the skeleton.nif, None without a mount."""
-    if not mount:
+def _node_entry(bones: list, bone) -> dict:
+    """The manifest node an added bone writes into the skeleton.nif, None without one."""
+    if bone is None:
         return None
-    saddle = mount['saddle']
-    return {'parent': bones[saddle.parent].name,
-            'translation': list(saddle.translation),
-            'quat_xyzw': list(saddle.quat_xyzw)}
+    return {'parent': bones[bone.parent].name,
+            'translation': list(bone.translation),
+            'quat_xyzw': list(bone.quat_xyzw)}
 
 
 def _skeleton_nif(creature_dir: str) -> str:
     """The folder's `skeleton.nif`, in whatever case it is spelled there."""
     exact = os.path.join(creature_dir, 'skeleton.nif')
-    return exact if os.path.isfile(exact) else str(
-        find_nocase(creature_dir, 'skeleton.nif') or exact)
+    return exact if source_files.exists(exact) else str(
+        find_nocase(creature_dir, 'skeleton.nif', kind=source_files.exists) or exact)
 
 
 def generate_creature_project(creature_dir: str, name: str, out_root: str,
                               fps: float = 30.0, sound_slots: dict = None,
                               sound_chances: dict = None,
                               attr_speed: int = 0,
-                              namespace: str = '') -> dict:
+                              namespace: str = '', gun_node: str = None) -> dict:
     """Full project generation for one creature; returns and writes its manifest.
 
     The manifest is the contract animation_data and tes5_import read.
     `namespace`: the owning plugin's tag.  `sound_slots` {CSDT: SOUN EDID}
     become clip triggers or the Aware vocal state; `sound_chances` are the
     CSDC chances; `attr_speed` (max TES4 Speed) is baked into the gaits.  A
-    creature that authors mounting gets the mount layer (mount module).
+    mount gets the mount layer; an embedded gun (`gun_node`) an aim-height WEAPON.
     See: docs/commentary/asset_convert_creature.md#8-ground-speed-baked-not
     """
     layout = project_layout(name, namespace)
     proj_dir = os.path.join(out_root, layout['fs_dir'])
     clips = classify_clips(creature_dir)
     if not clips.get('idle'):
-        available = ', '.join(sorted(f for f in os.listdir(creature_dir)
+        available = ', '.join(sorted(f for f in source_files.listdir(creature_dir)
                                      if f.lower().endswith('.kf')))
         raise ValueError(f'creature has no idle clip: {creature_dir}; '
                          f'available clips: {available or "none"}')
     skeleton_nif = _skeleton_nif(creature_dir)
     bones = load_skeleton_bones(skeleton_nif)
     mount = _plan_mount(creature_dir, bones, fps)
+    bones, weapon = aim_weapon(bones, gun_node, bound_top(skeleton_nif)) if gun_node else (bones, None)
     bones = generate_skeleton_hkx(
         skeleton_nif, os.path.join(proj_dir, 'character assets',
                                    'skeleton.hkx'),
@@ -1023,7 +1078,8 @@ def generate_creature_project(creature_dir: str, name: str, out_root: str,
                          vocal_events, move_types, bones)
     manifest['mountable'] = rideable
     manifest['shared_anims'] = mount_clips.shared_preload() if rideable else []
-    manifest['saddle_bone'] = _saddle_entry(bones, mount)
+    manifest['saddle_bone'] = _node_entry(bones, (mount or {}).get('saddle'))
+    manifest['weapon_bone'] = weapon
     with open(os.path.join(proj_dir, 'project_manifest.json'), 'w',
               encoding='utf-8') as f:
         json.dump(manifest, f)

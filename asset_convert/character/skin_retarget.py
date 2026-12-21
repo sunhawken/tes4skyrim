@@ -37,12 +37,9 @@ from pathlib import Path
 from typing import Callable
 
 
-# Apply all PyFFI patches (time.clock fix, nif.xml condition fixes) before import
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
 from asset_convert import paths
 
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 from asset_convert.character.skyrim_overrides import (
     ARMOR_DEFAULT_BODY_PART,
@@ -62,6 +59,7 @@ from asset_convert.character.skyrim_overrides import (
 from asset_convert.character.skyrim_overrides_falloutnv import (
     FALLOUT_SKELETON_MARKERS, bone_map_for, is_fallout_skeleton)
 from asset_convert.character.wearable_plan import mesh_is_female
+from asset_convert.character.dismember_falloutnv import authored_cap_partitions
 
 _GENERATED_DIR = paths.GENERATED
 
@@ -455,57 +453,45 @@ def regen_skin_partition(block, skin, geom_name: str, bone_name: str | None = No
     to SBP_32_BODY -- tagging helmets as torso armour.  The bone the piece is
     rigid-skinned to states the slot unambiguously, so it wins when present.
     """
+    caps = authored_cap_partitions(skin)
     skin.skin_partition = None
     try:
         block.update_skin_partition(
             maxbonesperpartition=18,
             maxbonespervertex=4,
-            stripify=False,
-            stitchstrips=False,
             padbones=False,
+            triangles=caps[0] if caps else None,
+            trianglepartmap=caps[1] if caps else None,
         )
     except Exception:
         pass
 
-    if isinstance(skin, NifFormat.BSDismemberSkinInstance):
-        new_n = (skin.skin_partition.num_skin_partition_blocks
-                 if skin.skin_partition is not None else 0)
-        n_part = max(new_n, 1)
-        # Slot precedence, all authored data first:
-        #  1. the record claims exactly ONE body slot -> that is the answer for
-        #     every shape, with nothing left to disambiguate.
-        #  2. the record claims SEVERAL (Oblivion's Knight of Order armour is
-        #     one NIF holding helmet + torso + legs + feet, flags 0x003D) ->
-        #     the record cannot say which shape is which, but the SKIN WEIGHTS
-        #     can: its Helmet shape binds to Bip01 Head alone, LowerBody to
-        #     thigh/calf/pelvis.  Restricted to the slots the record claims.
-        #  3. a rigid PRN piece hangs off one bone, which states the slot.
-        #  4. nothing authored is available (no record names this mesh) ->
-        #     fall back to the geometry-name guess.
-        body_parts = None
-        if authored_body_part is not None:
-            if authored_allowed and len(authored_allowed) > 1:
-                bp = _body_part_from_skin_bones(skin, allowed=authored_allowed)
-                if bp is not None:
-                    body_parts = [bp] * n_part
-            else:
-                body_parts = [authored_body_part] * n_part
-        # The record still outranks the PRN bone: a ring hangs off a FINGER
-        # bone, which the bone rules read as hands (33), but vanilla Skyrim
-        # partitions rings as 36 and amulets as 40.  Only consult the bone when
-        # nothing was authored.
-        if body_parts is None and authored_body_part is not None:
-            body_parts = [authored_body_part] * n_part
-        if body_parts is None and bone_name:
-            body_parts = get_body_parts_for_bone(bone_name, n_part)
-        if body_parts is None:
-            body_parts = get_body_parts_for_geometry(geom_name, n_part)
-        skin.num_partitions = new_n
-        skin.partitions.update_size()
-        for pi in range(new_n):
-            skin.partitions[pi].body_part = body_parts[pi]
-            skin.partitions[pi].part_flag.pf_editor_visible = 1
-            skin.partitions[pi].part_flag.pf_start_net_boneset = 1
+    if not isinstance(skin, NifFormat.BSDismemberSkinInstance):
+        return
+    new_n = skin.skin_partition.num_skin_partition_blocks if skin.skin_partition is not None else 0
+    body_parts = ([int(p.body_part) for p in skin.partitions] if caps else
+                  _slot_body_parts(skin, max(new_n, 1), geom_name, bone_name, authored_body_part, authored_allowed))
+    skin.num_partitions = new_n
+    skin.partitions.update_size()
+    for pi in range(new_n):
+        skin.partitions[pi].body_part = body_parts[pi]
+        skin.partitions[pi].part_flag.pf_editor_visible = 1
+        skin.partitions[pi].part_flag.pf_start_net_boneset = 1
+
+
+def _slot_body_parts(skin, n_part: int, geom_name: str, bone_name, authored_body_part, authored_allowed) -> list:
+    """Each partition's Skyrim slot, authored data first: the record's one slot; of several, the one the skin
+    weights sit in; then (nothing authored) the rigid PRN bone's slot; last the geometry-name guess. The record
+    outranks the bone: a ring hangs off a finger (hands, 33) but vanilla partitions rings 36, amulets 40.
+    """
+    if authored_body_part is not None and authored_allowed and len(authored_allowed) > 1:
+        bp = _body_part_from_skin_bones(skin, allowed=authored_allowed)
+        if bp is not None:
+            return [bp] * n_part
+    if authored_body_part is not None:
+        return [authored_body_part] * n_part
+    by_bone = get_body_parts_for_bone(bone_name, n_part) if bone_name else None
+    return by_bone or get_body_parts_for_geometry(geom_name, n_part)
 
 
 # ---------------------------------------------------------------------------
@@ -592,8 +578,9 @@ class Destination:
     """The rig and body a retarget lands on: rest `skeletons` {female: JSON}, `bone_map(source
     skeleton)`, `poses(source skeleton)` pose cache, wrap `fields(female, morrowind)` npz, target
     `surfaces(gender, group, weight)` -> (verts, tris), its wrap `groups`, `pose_body(data,
-    src_path, morrowind)` posing a reference body part unwrapped, and whether it `hides_body`
-    under worn gear.
+    src_path, morrowind)` posing a reference body part unwrapped, whether it `hides_body`
+    under worn gear, and whether its head fit also takes Skyrim's own head data (`skyrim_heads`:
+    the UV-correspondence seed, race-group head morphs and beast race heads, all Skyrim meshes).
     See: docs/commentary/asset_convert_armor.md#retarget-destinations
     """
 
@@ -605,6 +592,7 @@ class Destination:
     groups: tuple
     pose_body: Callable
     hides_body: bool
+    skyrim_heads: bool = True
 
 
 def load_animation_deltas(src_skel: dict = None, destination: Destination = None):
@@ -650,30 +638,28 @@ def bake_geoms_to_bind_pose(skinned_geoms, skel_root) -> int:
 
 
 def _bake_to_bind_pose(block, skel_root) -> bool:
-    """Move one skinned shape's vertices and normals onto its bind pose; False when it has none or is already there."""
+    """Move one skinned shape's vertices and normals onto its bind pose; False when it has none or is already there.
+
+    The engine skins a vertex by its bone transforms alone, so the shape's node and overall skin
+    transform are dropped from the bind and both are left identity.
+    See: docs/commentary/asset_convert_armor.md#skinned-shape-node-ignored
+    """
     skin = getattr(block, 'skin_instance', None)
     geom_data = getattr(block, 'data', None)
     if skin is None or skin.data is None or geom_data is None or not geom_data.num_vertices:
         return False
-    try:
-        node = m44_to_np(block.get_transform(skel_root))
-    except (ValueError, RuntimeError):
-        node = np.eye(4)
-    moved_node = not np.allclose(node, np.eye(4), atol=1e-6)
-    node = node if moved_node else np.eye(4)
+    framed = not (_is_identity(_node_matrix(block, skel_root)) and _is_identity(_skin_matrix(skin.data.skin_transform)))
     verts = np.array([[v.x, v.y, v.z] for v in geom_data.vertices], dtype=np.float64)
-    verts = verts @ node[:3, :3] + node[3, :3]
     blend, ok, bone_worlds = _bind_blend(skin, skel_root, geom_data.num_vertices)
     bind = verts.copy()
     bind[ok] = np.einsum('vi,vij->vj', verts[ok], blend[:, :3, :3]) + blend[:, 3, :3]
-    if not ok.any() or np.allclose(bind[ok], verts[ok], atol=1e-3):
+    if not ok.any() or (not framed and np.allclose(bind[ok], verts[ok], atol=1e-3)):
         return False
     for vert, row in zip(geom_data.vertices, bind.tolist()):
         vert.x, vert.y, vert.z = row
     if getattr(geom_data, 'has_normals', False) and geom_data.normals:
-        _bake_normals(geom_data, node, blend, ok)
-    if moved_node:
-        write_node_transform(block, np.eye(4))
+        _bake_normals(geom_data, blend, ok)
+    write_node_transform(block, np.eye(4))
     write_skin_transform(skin.data.skin_transform, np.eye(4))
     for bi, world in bone_worlds.items():
         write_skin_transform(skin.data.bone_list[bi].skin_transform, np.linalg.inv(world))
@@ -683,7 +669,6 @@ def _bake_to_bind_pose(block, skel_root) -> bool:
 def _bind_blend(skin, skel_root, num_verts) -> tuple:
     """(blended bind matrix per weighted vertex, which vertices are weighted, {bone index: bone world})."""
     skin_data = skin.data
-    overall = _skin_matrix(skin_data.skin_transform)
     acc = np.zeros((num_verts, 4, 4), dtype=np.float64)
     wsum = np.zeros(num_verts, dtype=np.float64)
     bone_worlds = {}
@@ -701,7 +686,7 @@ def _bind_blend(skin, skel_root, num_verts) -> tuple:
         wts = np.fromiter((vw.weight for vw in bone_data.vertex_weights), dtype=np.float64,
                           count=bone_data.num_vertices)
         keep = (idx >= 0) & (idx < num_verts) & (wts > 0.0)
-        matrix = overall @ _skin_matrix(bone_data.skin_transform) @ world
+        matrix = _skin_matrix(bone_data.skin_transform) @ world
         np.add.at(acc, idx[keep], wts[keep, None, None] * matrix[None, :, :])
         np.add.at(wsum, idx[keep], wts[keep])
     ok = wsum > 1e-6
@@ -709,17 +694,34 @@ def _bind_blend(skin, skel_root, num_verts) -> tuple:
 
 
 def _skin_matrix(st) -> np.ndarray:
-    """A NiSkinData transform as a row-vector 4x4."""
+    """A NiSkinData transform as a row-vector 4x4, its scale included.
+
+    See: docs/commentary/asset_convert_armor.md#skin-bind-scale
+    """
     r = st.rotation
     out = np.eye(4, dtype=np.float64)
-    out[:3, :3] = [[r.m_11, r.m_12, r.m_13], [r.m_21, r.m_22, r.m_23], [r.m_31, r.m_32, r.m_33]]
+    out[:3, :3] = np.array([[r.m_11, r.m_12, r.m_13], [r.m_21, r.m_22, r.m_23],
+                            [r.m_31, r.m_32, r.m_33]]) * st.scale
     out[3, :3] = [st.translation.x, st.translation.y, st.translation.z]
     return out
 
 
-def _bake_normals(geom_data, node, blend, ok) -> None:
-    """Carry the shape's normals through its node transform and the bind blend, renormalized."""
-    normals = np.array([[n.x, n.y, n.z] for n in geom_data.normals], dtype=np.float64) @ node[:3, :3]
+def _node_matrix(block, skel_root) -> np.ndarray:
+    """A shape's transform relative to the skeleton root, identity when it is not under it."""
+    try:
+        return m44_to_np(block.get_transform(skel_root))
+    except (ValueError, RuntimeError):
+        return np.eye(4)
+
+
+def _is_identity(matrix) -> bool:
+    """Whether a 4x4 transform is identity to within 1e-6."""
+    return np.allclose(matrix, np.eye(4), atol=1e-6)
+
+
+def _bake_normals(geom_data, blend, ok) -> None:
+    """Carry the shape's normals through the bind blend, renormalized."""
+    normals = np.array([[n.x, n.y, n.z] for n in geom_data.normals], dtype=np.float64)
     normals[ok] = np.einsum('vi,vij->vj', normals[ok], blend[:, :3, :3])
     length = np.linalg.norm(normals, axis=1, keepdims=True)
     normals /= np.where(length < 1e-6, 1.0, length)
@@ -973,6 +975,41 @@ def _collect_skin_targets(data):
     return skel_root, bone_nodes, skinned_geoms
 
 
+def _transform_geometry(geom_data, m) -> None:
+    """Apply a row-vector 4x4 to a shape's vertices and its rotation to the normals."""
+    verts = np.array([[v.x, v.y, v.z] for v in geom_data.vertices], dtype=np.float64) @ m[:3, :3] + m[3, :3]
+    for v, row in zip(geom_data.vertices, verts.tolist()):
+        v.x, v.y, v.z = row
+    if getattr(geom_data, 'has_normals', False) and geom_data.normals:
+        normals = np.array([[n.x, n.y, n.z] for n in geom_data.normals], dtype=np.float64) @ m[:3, :3]
+        for n, row in zip(geom_data.normals, normals.tolist()):
+            n.x, n.y, n.z = row
+
+
+def bake_bone_local_shape(block, W_sk, skel_root, frame) -> None:
+    """Turn a Prn shape authored in its bone's own frame into upright offsets from the Skyrim bone.
+
+    `frame` is where that source bone sits on Skyrim's rig. The shape's chain up to the piece root
+    and `frame` go into the verts, less the bone position, which its node then holds alone, as
+    `_bake_shape_into_bone_frame` leaves a shape. A shape under a child node moves up to the root:
+    the engine attaches only the root's own skinned children.
+    See: docs/commentary/asset_convert_armor.md#prn-bone-local-frame
+    """
+    if block.data is None:
+        return
+    placed = m44_to_np(block.get_transform(skel_root)) @ frame
+    placed[3, :3] -= W_sk[3, :3]
+    _transform_geometry(block.data, placed)
+    parent = next((n for n in skel_root.tree() if any(c is block for c in getattr(n, 'children', None) or [])),
+                  skel_root)
+    if parent is not skel_root:
+        parent.remove_child(block)
+        skel_root.add_child(block)
+    pivot = np.eye(4)
+    pivot[3, :3] = W_sk[3, :3]
+    write_node_transform(block, pivot)
+
+
 def _bake_shape_into_bone_frame(block, W_sk):
     """Move one shape of a PRN piece onto the Skyrim bone frame.
 
@@ -1068,26 +1105,53 @@ def _place_bones(skinned_geoms, bone_nodes, skel_root, sk_skel, src_map) -> None
         _place_bone(bone, parent_map, skel_root, sk_skel, src_map)
 
 
-def _bind(block, prn_bone_name, skel_root, targets) -> None:
+def _bind(block, prn_bone_name, skel_root, targets, frames=None) -> None:
     """Phase C for one shape: a Prn shape into its placed bone's frame, then binds from the moved
-    bones. `targets` is (destination skeleton, source bone map)."""
+    bones. `targets` is (destination skeleton, source bone map); `frames` ({Skyrim bone: where its
+    source bone sits on Skyrim's rig}) marks Prn pieces authored in their bone's own frame."""
     if prn_bone_name:
         sk_name, W_sk = _resolve_sk_target(prn_bone_name, *targets)
-        if sk_name is not None:
+        if sk_name is not None and frames is not None:
+            bake_bone_local_shape(block, W_sk, skel_root, frames.get(sk_name, W_sk))
+        elif sk_name is not None:
             _bake_shape_into_bone_frame(block, W_sk)
     manual_update_bind_position(block, block.skin_instance, skel_root)
+    if prn_bone_name and frames is not None:
+        _fit_bone_spheres(block)
+
+
+def _fit_bone_spheres(block) -> None:
+    """Refit each bone's bounding sphere around its weighted verts in bone space: the engine culls a skinned
+    shape by these."""
+    skin_data = block.skin_instance.data
+    verts = np.array([[v.x, v.y, v.z, 1.0] for v in block.data.vertices], dtype=np.float64)
+    for entry in skin_data.bone_list:
+        idx = [w.index for w in entry.vertex_weights if w.weight > 1e-4]
+        if not idx:
+            continue
+        vb = (verts[idx] @ _skin_matrix(entry.skin_transform))[:, :3]
+        c = (vb.min(0) + vb.max(0)) * 0.5
+        entry.bounding_sphere_offset.x, entry.bounding_sphere_offset.y, entry.bounding_sphere_offset.z = c.tolist()
+        entry.bounding_sphere_radius = float(np.linalg.norm(vb - c, axis=1).max())
+
+
+def _posed_source_frames(src_skel, src_map) -> dict:
+    """{Skyrim bone: its source bone's rest frame posed onto Skyrim's rig}, for each posed source bone."""
+    deltas = load_animation_deltas(src_skel) or {}
+    return {src_map[name]: src_skel[name] @ delta for name, delta in deltas.items()
+            if name in src_skel and src_map.get(name)}
 
 
 def _rebind(skinned_geoms, skel_root, targets, prn_out, authored) -> int:
     """Phase C+D: bind matrices from the moved bones, then fresh partitions; how many shapes.
 
     `targets` is (Skyrim skeleton, source bone map); `authored` is
-    (authored body part, allowed body parts).
+    (authored body part, allowed body parts, `_bind`'s Prn frames or None).
     """
     for block, is_prn, prn_bone_name in skinned_geoms:
         if is_prn and prn_out is not None:
             prn_out.add(id(block))
-        _bind(block, prn_bone_name if is_prn else None, skel_root, targets)
+        _bind(block, prn_bone_name if is_prn else None, skel_root, targets, authored[2])
         regen_skin_partition(block, block.skin_instance, get_block_name(block), bone_name=prn_bone_name,
                              authored_body_part=authored[0], authored_allowed=authored[1])
     return len(skinned_geoms)
@@ -1099,12 +1163,19 @@ def _morrowind_arm_fit():
     return morrowind_arm_fit
 
 
-def _reweight_morrowind_arms(skinned_geoms, skel_root, sk_skel, rig, body_part) -> None:
-    """Phase B2, morrowind_weights and morrowind_pauldron; `rig` is (female, weight). Imported late:
-    both import this module."""
-    from asset_convert.character.morrowind_weights import reweight_arms
+def _reweight_arms(skinned_geoms, skel_root, sk_skel, rig, source) -> None:
+    """Phase B2: the Skyrim skin's arm weights (arm_weights), then morrowind_pauldron for a Morrowind
+    piece. `rig` is (female, weight); `source` is (Morrowind?, source bone map, authored body part).
+    Imported late: both import this module.
+    See: docs/commentary/asset_convert_armor.md#forearm-skin-weights
+    """
+    from asset_convert.character.arm_weights import is_forearm, reweight_arms
     from asset_convert.character.morrowind_pauldron import fit_pauldron
-    reweight_arms(skinned_geoms, skel_root, sk_skel, *rig)
+    morrowind, src_map, body_part = source
+    if not morrowind:
+        reweight_arms(skinned_geoms, skel_root, sk_skel, rig, (is_forearm, src_map))
+        return
+    reweight_arms(skinned_geoms, skel_root, sk_skel, rig)
     fit_pauldron(skinned_geoms, skel_root, sk_skel, rig, body_part)
 
 
@@ -1148,10 +1219,10 @@ def retarget_skin_to_skyrim(data, src_path: str = '', prn_out: set | None = None
         _morrowind_arm_fit().seat_arms(skinned_geoms, skel_root, bind, (ob_skel, sk_skel),
                                        load_animation_deltas(ob_skel))
     _place_bones(skinned_geoms, bone_nodes, skel_root, sk_skel, src_map)
-    if morrowind:
-        _reweight_morrowind_arms(skinned_geoms, skel_root, sk_skel, (female, weight), authored_body_part)
+    _reweight_arms(skinned_geoms, skel_root, sk_skel, (female, weight), (morrowind, src_map, authored_body_part))
+    frames = None if morrowind else _posed_source_frames(ob_skel, src_map)
     return _rebind(skinned_geoms, skel_root, (sk_skel, src_map), prn_out,
-                   (authored_body_part, authored_allowed))
+                   (authored_body_part, authored_allowed, frames))
 
 
 def retarget_skin(data, destination: Destination, female: bool = False, wrap: bool = True) -> int:

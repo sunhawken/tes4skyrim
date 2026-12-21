@@ -17,7 +17,6 @@ per skeleton bone, identity binding) → write_skyrim_animation(ptr_size=4).
 """
 
 import os
-import sys
 
 import numpy as np
 
@@ -33,6 +32,10 @@ from asset_convert.havok.hkx_skeleton import BONE_RENAMES, ROOT_BONE_NAME
 from asset_convert.havok.hkx_xml import HkxPackfile, esc
 from asset_convert.havok.kf_decode import (BoneTrack, DecodedClip, decode_kf,
                                            split_root_motion)
+
+
+#: Havok spline rotation quantizations: THREECOMP40 (vanilla's) and THREECOMP48, about 8x finer.
+ROT_QUANT_40, ROT_QUANT_48 = 1, 2
 
 
 def _drop_unanimated_root(reference_pose, track_map):
@@ -66,11 +69,12 @@ def _bone_track(tr, n_frames, ref) -> TrackData:
     return td
 
 
-def _merged_tracks(clip: DecodedClip, bone_names: list) -> dict:
+def _merged_tracks(clip: DecodedClip, bone_names: list, sources: dict = None) -> dict:
     """{skeleton bone: merged BoneTrack copy} for the clip's tracks.
 
     A track already named for a skeleton bone keeps its name; any other is
-    an Oblivion name and goes through BONE_RENAMES. Tracks targeting one
+    an authored name: the bone whose `source` it is (`sources`), else
+    BONE_RENAMES. Tracks targeting one
     bone merge channel-wise (a NiVisController scale beside a transform),
     into copies, so the caller's clip is untouched.
     See: docs/commentary/asset_convert_falloutnv.md#weapon-track-rename
@@ -78,7 +82,7 @@ def _merged_tracks(clip: DecodedClip, bone_names: list) -> dict:
     known = set(bone_names)
     track_map = {}
     for t in clip.tracks:
-        name = t.bone if t.bone in known else BONE_RENAMES.get(t.bone, t.bone)
+        name = t.bone if t.bone in known else (sources or {}).get(t.bone) or BONE_RENAMES.get(t.bone, t.bone)
         prev = track_map.get(name)
         if prev is None:
             track_map[name] = BoneTrack(
@@ -93,7 +97,7 @@ def _merged_tracks(clip: DecodedClip, bone_names: list) -> dict:
 
 def clip_to_animation_data(clip: DecodedClip, bone_names: list,
                            reference_pose=None,
-                           annotations=None) -> AnimationData:
+                           annotations=None, sources: dict = None) -> AnimationData:
     """Build a pynifly AnimationData with one track per skeleton bone.
 
     bone_names: skeleton bone order (hkx_skeleton.load_skeleton_bones).
@@ -101,10 +105,11 @@ def clip_to_animation_data(clip: DecodedClip, bone_names: list,
     clip omits, else identity. An omitted accum root is ALWAYS identity:
     NonAccum already carries the bind pose the NIF stores on `Bip01`.
     annotations: [(time, text)] engine events (parse_kf_events first).
+    sources: {authored node: bone} for bones renamed from their source.
     See: docs/commentary/asset_convert_falloutnv.md#accum-root-identity
     """
     n_frames = len(clip.times)
-    track_map = _merged_tracks(clip, bone_names)
+    track_map = _merged_tracks(clip, bone_names, sources)
     anim = AnimationData()
     anim.duration = float(clip.duration)
     anim.num_frames = n_frames
@@ -242,8 +247,8 @@ def _annotation_tracks(anim: 'AnimationData', track_names=None) -> str:
 
 
 def build_animation_xml(anim: 'AnimationData', skeleton_root: str,
-                        track_names=None) -> str:
-    """Render the clip as hk_2010 packfile XML (vanilla walkforward layout).
+                        track_names=None, rot_quant: int = ROT_QUANT_40) -> str:
+    """Render the clip as hk_2010 packfile XML (vanilla walkforward layout), rotations at `rot_quant`.
 
     `track_names` names every track (paired clips; see _annotation_tracks)
     and adds the per-block track offsets a by-name sampler indexes into.
@@ -258,7 +263,7 @@ def build_animation_xml(anim: 'AnimationData', skeleton_root: str,
         max_fpb = anim.max_frames_per_block or 256
         anim.num_blocks = max(1, (anim.num_frames + max_fpb - 1) // max_fpb)
     track_offsets = [] if track_names else None
-    blob, block_offsets = _compress_all_blocks(anim, rot_quant=1,
+    blob, block_offsets = _compress_all_blocks(anim, rot_quant=rot_quant,
                                                track_offsets=track_offsets)
 
     frame_dur = anim.frame_duration
@@ -414,19 +419,12 @@ CAST_PRE_RELEASE = 0.25
 def split_cast_clip(clip, hit_time: float = None):
     """One Oblivion cast .kf -> (In, Loop, Out, release_offset).
 
-    Oblivion authors a cast as ONE clip; Skyrim expresses it as three states
-    (charge / hold / release): the engine enters the chain by sending
-    Spell_FireForget_LH/RH, the In charges into the hold, the Loop parks on
-    the charged pose until the engine commits (Spell_Release), and the Out
-    plays the release gesture — its MLh_SpellFire_Event trigger at
-    `release_offset` is what actually fires the spell (the exact analogue of
-    HitFrame for a melee swing; vanilla layout verbatim).
-
-    The release moment is the clip's authored 'Hit' text key — the same key
-    melee clips use for HitFrame, present in all 69 Oblivion cast clips
-    (measured) — so nothing here is a guessed fraction. The cut point sits
-    CAST_PRE_RELEASE before it (vanilla's Out opens with ~0.23s of wind-up),
-    so the Loop holds the charged pose and the Out carries the throw.
+    The In charges, the Loop holds the charged pose until the engine sends
+    Spell_Release, and the Out's spell fires `release_offset` into it. The
+    release is the clip's authored 'Hit' key (all 69 Oblivion cast clips
+    carry one); the cut sits CAST_PRE_RELEASE before it, as vanilla's Out
+    opens with a short wind-up.
+    See: docs/commentary/asset_convert_creature.md#7-spellcasting-the-magic-handshake-implemented-2026-08-21
     """
     dur = float(clip.duration)
     if hit_time is None:
@@ -438,14 +436,48 @@ def split_cast_clip(clip, hit_time: float = None):
     release_offset = hit_time - cut
 
     in_clip = slice_clip(clip, 0.0, cut, f'{clip.name}_In')
-    # hold the CHARGED pose — the last frame before the release gesture
-    loop_clip = slice_clip(clip, cut, cut + CAST_LOOP_SECONDS,
-                           f'{clip.name}_Loop', hold=True)
-    loop_clip.duration = CAST_LOOP_SECONDS
-    loop_clip.times = loop_clip.times * 0 + np.array(
-        [0.0, CAST_LOOP_SECONDS], dtype=loop_clip.times.dtype)
+    loop_clip = held_pose(clip, cut, CAST_LOOP_SECONDS, f'{clip.name}_Loop')
     out_clip = slice_clip(clip, cut, dur, f'{clip.name}_Out')
     return in_clip, loop_clip, out_clip, release_offset
+
+
+def held_pose(clip, t: float, seconds: float, name: str):
+    """A `seconds`-long clip holding `clip`'s pose at `t`."""
+    held = slice_clip(clip, t, t + seconds, name, hold=True)
+    held.duration = seconds
+    held.times = np.array([0.0, seconds], dtype=held.times.dtype)
+    return held
+
+
+#: Oblivion bow-clip text keys: the arrow nocked, the full draw, the shot.
+BOW_KEYS = ('attach', 'hold', 'release')
+
+
+def bow_markers(text_keys) -> dict:
+    """{'attach'|'hold'|'release': time} from a clip's text keys; a bow clip has hold and release."""
+    out = {}
+    for t, value in text_keys or ():
+        for key in str(value).splitlines():
+            name = key.strip().lower()
+            if name in BOW_KEYS and name not in out:
+                out[name] = float(t)
+    return out
+
+
+def split_bow_clip(clip):
+    """One bow clip -> (Draw, Drawn, Release, attach_time, release_offset).
+
+    The Draw runs to the authored Hold key, the Drawn holds that pose until
+    the engine sends attackRelease, and the Release plays on from Hold, its
+    arrow leaving `release_offset` in, at the authored Release key.
+    """
+    keys = bow_markers(clip.text_keys)
+    hold, dur = keys['hold'], float(clip.duration)
+    draw = slice_clip(clip, 0.0, hold, f'{clip.name}_draw')
+    drawn = held_pose(clip, hold, CAST_LOOP_SECONDS, f'{clip.name}_drawn')
+    release = slice_clip(clip, hold, dur, f'{clip.name}_release')
+    return (draw, drawn, release, min(keys.get('attach', 0.0), hold),
+            max(keys['release'] - hold, 0.0))
 
 
 def _resample_track(times, new_times, arr, is_quat: bool):
@@ -567,7 +599,7 @@ def retime_clip(clip, motion, duration: float, fps: float = 30.0):
 
 def write_clip_hkx(clip: DecodedClip, bones, out_hkx: str,
                    annotations=(), is_attack: bool = False,
-                   keep_xml: bool = False):
+                   keep_xml: bool = False, rot_quant: int = ROT_QUANT_40):
     """Compile a decoded clip to Skyrim LE .hkx (XML → hkxcmd serializer).
 
     bones: hkx_skeleton.Bone list of the creature's generated skeleton.
@@ -575,16 +607,18 @@ def write_clip_hkx(clip: DecodedClip, bones, out_hkx: str,
     clip_to_animation_data).
     is_attack: attack clips get the weaponSwing annotation Skyrim expects
     (see ensure_weapon_swing) unless the annotation list already has one.
+    rot_quant: ROT_QUANT_48 for clips seen next to the camera.
+    See: docs/commentary/asset_convert_falloutnv.md#rotation-precision
     """
     from asset_convert.havok.hkx_xml import compile_hkx
 
     bone_names = [b.name for b in bones]
     anim = clip_to_animation_data(clip, bone_names,
                                   reference_pose_from_bones(bones),
-                                  annotations)
+                                  annotations, {b.source: b.name for b in bones if b.source})
     if is_attack:
         ensure_weapon_swing(anim, clip)
-    xml = build_animation_xml(anim, skeleton_root=bone_names[0])
+    xml = build_animation_xml(anim, skeleton_root=bone_names[0], rot_quant=rot_quant)
     xml_path = os.path.splitext(out_hkx)[0] + '.hkx.xml'
     os.makedirs(os.path.dirname(os.path.abspath(out_hkx)), exist_ok=True)
     with open(xml_path, 'w', encoding='ascii', errors='replace',

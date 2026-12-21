@@ -23,14 +23,13 @@ from pathlib import Path
 
 import numpy as np
 
-from core.plugin_masters import master_dirs
+from core.plugin_masters import master_dirs, masters_from_export_header
+from core.worldspace_names import converted_worldspace_edid, renames_for
 from core.worker_budget import worker_count
 
-# Apply all PyFFI patches (time.clock fix, nif.xml condition fixes) before import
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
 from asset_convert.lod.terrain_lod_falloutnv import edid_keyed_lod_tiles, resolve_edid_keyed
-from asset_convert.lod.terrain_nif import (CELL_SIZE, PYFFI_AVAILABLE,
+from asset_convert.sources import source_files
+from asset_convert.lod.terrain_nif import (CELL_SIZE,
                                            build_terrain_nif, tile_solid_mask)
 from output_layout import assets_for
 from asset_convert.texture.dds_codec import (
@@ -333,10 +332,10 @@ def lod_capable_worldspaces(export_dir: Path, out_root: Path = None,
     _assets = assets_for(export_dir)
     lod_dirs = [_assets / 'meshes' / 'landscape' / 'lod',
                 _assets / 'textures' / 'landscapelod' / 'generated']
-    if not any(d.is_dir() for d in lod_dirs):
+    if not any(source_files.is_dir(d) for d in lod_dirs):
         return [], (f"{name}: the export has no landscape-LOD folders. If you "
-                    f"deleted them, re-run the Extract stage "
-                    f"(convert.py -f {name} --extract-only); otherwise this "
+                    f"deleted them, re-run the Export step "
+                    f"(convert.py -f {name} --export-only); otherwise this "
                     f"plugin simply ships no distant LOD of its own.")
     return [], (f"{name}: ships no distant LOD of its own — its worldspaces "
                 f"are covered by whichever plugin does (a city world renders "
@@ -375,6 +374,14 @@ def worldspace_edids(export_dir):
     return edid_by_fid
 
 
+def world_renames(export_dir) -> dict:
+    """The importer's worldspace renames for this record dir's plugin and its masters (LOD names converted EDIDs).
+
+    See: docs/commentary/asset_convert_terrain.md#converted-worldspace-names
+    """
+    return renames_for([Path(export_dir).name, *masters_from_export_header(str(export_dir))])
+
+
 def shipped_lod_worldspaces(export_dir: Path):
     """Return the worldspace EditorIDs the SOURCE game shipped distant-LOD for.
 
@@ -401,11 +408,8 @@ def shipped_lod_worldspaces(export_dir: Path):
     from collections import Counter
     counts = Counter()
     for sub in ('meshes/landscape/lod', 'textures/landscapelod/generated'):
-        d = export_dir / sub
-        if not d.is_dir():
-            continue
-        for f in d.iterdir():
-            head = f.name.split('.', 1)[0]
+        for name in source_files.listdir(export_dir / sub):
+            head = name.split('.', 1)[0]
             if head.isdigit():
                 counts[int(head)] += 1
     by_edid = edid_keyed_lod_tiles(export_dir)
@@ -413,13 +417,10 @@ def shipped_lod_worldspaces(export_dir: Path):
         return []
 
     edid_by_fid = worldspace_edids(export_dir)
+    renames = world_renames(export_dir)
 
-    # The importer renames Oblivion's 'Tamriel' worldspace to 'TES4Tamriel'
-    # (tes5_import/record_types/world.py) so it doesn't override Skyrim's
-    # Tamriel. LOD generation looks worldspaces up by EDID in the CONVERTED
-    # ESM, so return the post-rename name to match.
     def _converted_edid(name):
-        return 'TES4Tamriel' if name == 'Tamriel' else name
+        return converted_worldspace_edid(name, renames)
 
     result = [(_converted_edid(edid_by_fid.get(fid, f'{fid:08X}')), fid)
               for fid in counts]
@@ -1245,10 +1246,6 @@ def generate_terrain_lod(esm_path: Path, output_dir: Path,
         __import__('PIL')
     except ImportError:
         print("  ERROR: Pillow not installed — pip install Pillow")
-        return False
-
-    if not PYFFI_AVAILABLE:
-        print("  ERROR: pyffi not available")
         return False
 
     srcs = ', '.join([esm_path.name] + [Path(p).name

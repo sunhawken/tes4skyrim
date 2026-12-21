@@ -53,6 +53,8 @@ player.moveto SEHaskillREF
 wait 120
 approach SEHaskillREF
 talk SEHaskillREF
+# "Reactivated" is added by his "Xedilian" answer (INFO 0008E94A).
+ask "Xedilian"
 ask "Reactivated"
 until 300 GetStage SE03 >= 10
 bye if open
@@ -79,7 +81,8 @@ player.moveto 0003B9CA
 wait 30
 activate 0003B9CA
 wait 300
-walk 0007F456
+run
+player.moveto 0007F456
 wait 60
 run
 player.moveto 0003B9FB
@@ -110,9 +113,8 @@ end
 
 # Crystal two: the Shaman 000696E0, nexus two 00011EE3 (SE03CrystalChamber02REF): 30, 35.
 case se03_crystal2
-run
-player.moveto 000696E0
-wait 120
+# A plain moveto here was lost too (full25: the player 8,776 from the shaman), as in se03_crystal3: `approach` checks it lands.
+approach 000696E0
 defend
 until 3600 000696E0.GetDead == 1
 run
@@ -129,9 +131,12 @@ end
 # Crystal three: the Shaman 0006972F in XPXedilian02 beside nexus three 00013CA2: 40, 45 ("the path to the Resonator
 # is now clear").
 case se03_crystal3
+# The shaman is not persistent: load its cell before moving to it.
 run
-player.moveto 0006972F
+coc XPXedilian02
 wait 120
+# A plain moveto here was lost about 1 run in 3 (the player found 2,600-5,700 from it, full15): `approach` checks it lands.
+approach 0006972F
 defend
 until 3600 0006972F.GetDead == 1
 run
@@ -157,7 +162,9 @@ approach 000774F9
 expect player.GetItemCount SE03TuningFork >= 1
 activate 000774F9
 until 900 GetStage SE03 >= 200
-until 300 GetStage SE03A >= 5
+# SE03 200's result starts SE03A and sets 5 at once; the converted start copies SE03A's ~45 variables across scripts
+# first, which at test pace took 11 s (full11: 04:07:41 -> 04:07:52), past a 300-tick wait.
+until 900 GetStage SE03A >= 5
 end
 
 # The Resonator opens SE03DoneGateRef (000774F5); the teleporter pad SE03TeleportToRoom01REF (000774FD, 1100 north) takes
@@ -192,31 +199,37 @@ walk -4050 4930 352
 until 3600 GetStage SE03A >= 12
 activate 00014347
 until 600 SE03A.SwitchOne >= 1
-until 9000 GetStage SE03A >= 15
+until 18000 GetStage SE03A >= 15
+# The quest waits for the player once Grommok stands at chamber 2's start (his OnPackageDone moves him there).
+until 9000 SEGrommokRef.GetDistance Chamber2GrommokStarts <= 200
 end
 
 # Chamber two. SE03AScript opens control room one's exit gate (SE03ControlRoom01ExitGateREF) when Grommok stands within
 # 200 of Chamber2GrommokStarts; the pad ControlRoom01Door02REF (00011EF3, beyond it) leads to control room two. The
-# player crosses SE03XedilianTriggerC2 (00073254, y 6044 between the buttons at x 2464 and 2800) from the north.
+# player crosses SE03XedilianTriggerC2 (00073254, y 6044 between the buttons at x 2464 and 2800) from the north. A walk
+# arrives within 128 of its point and the floor ends near y 6006, so it aims at y 5900 (6020 stopped at 6143, short).
 # Stage 18 = adventurers in position; SE03ManiaButton02ActiveREF (000142C5) drops the keys; Syndelius and Grommok
 # search them (SE03GrommokScript RoomTwoTalkC chain) and OrcRoom2 sets 20.
 case se03a_chamber2
 run
 player.moveto 0007E965
 wait 60
-until 3600 SEGrommokRef.GetDistance Chamber2GrommokStarts <= 200
 run
 player.moveto 00011EF3
 wait 30
 activate 00011EF3
 wait 120
+# Crossing the chamber-2 trigger (SE03XedilianC2TriggerScript) sends Grommok and Syndelius in.
 walk 2651 6500 -672
 wait 30
-walk 2651 5800 -672
+walk 2651 5900 -672
+# Stage 18 = both adventurers stood at their chamber-2 marks; at test pace they walk on to the treasure at once.
 until 3600 GetStage SE03A >= 18
 activate 000142C5
 until 600 SE03A.SwitchTwo >= 1
 until 9000 GetStage SE03A >= 20
+# The quest waits for the player once Grommok stands at chamber 3's start.
+until 9000 SEGrommokRef.GetDistance Chamber3GrommokStarts <= 200
 end
 
 # Chamber three. The exit gate of control room two opens when Grommok is within 200 of Chamber3GrommokStarts; the pad
@@ -228,7 +241,6 @@ case se03a_chamber3
 run
 player.moveto 0007E967
 wait 60
-until 3600 SEGrommokRef.GetDistance Chamber3GrommokStarts <= 200
 run
 player.moveto 00011F0F
 wait 30
@@ -236,16 +248,16 @@ activate 00011F0F
 wait 120
 walk -1250 4250 -16
 wait 30
-walk -450 4250 -16
+# Across SE03XedilianTriggerC3 (-754 4245) to the balcony's end at the bars; the chamber below is at z -272.
+walk -680 4250 -16
 until 3600 GetStage SE03A >= 47
 activate 00014360
 until 600 SE03A.SwitchThree >= 1
 until 9000 GetStage SE03A >= 50
-end
-
-# Kiliban force-greets (KiliMeetOne, SE03A >= 50, within 300): "You've made short work of the intruders. ..." (INFO
-# 00019858, no topics, result SetStage SE03A 55).
-case se03a_kiliban_done
+# Kiliban waits by the room's entry door (SE03KilibanChamberThreeWaitMarker) and force-greets once the player
+# comes within 300 on the way out (KiliMeetOne, SE03A >= 50): "You've made short work of the intruders. ..."
+# (INFO 00019858, no topics, result SetStage SE03A 55) -- in this case, not across a checkpoint save.
+walk SEKilibanRef
 hear 1800 SEKilibanRef made short work of the intruders
 until 300 GetStage SE03A >= 55
 bye if open
@@ -279,9 +291,17 @@ end
 case se03a_knights
 walk -4312 10112 864
 wait 120
-walk -4252 9500 864
+# SE03KnightsTrigger (-4251 9711) sits at the waiting-room gate: walk into it from the hallway side, aiming past it
+# (a walk counts as arrived 128 short; the closed gate at y 9648 stops the player).
+walk -4252 9600 864
+until 300 SE03Knight02ListRef.GetDisabled == 0
+# The knights (wander packages only) fight on sight but never come looking; they spawn by the exit door
+# (XedilianExitREF -2720 10928), where the player meets them on the way out.
+approach SE03Knight02ListRef
 defend
 until 9000 GetStage SE03A >= 70
+# The journal at 70 sends the player to ask Kiliban; he force-greets within 1000 (KiliMeetTwo).
+walk SEKilibanRef
 hear 1800 SEKilibanRef That was quite a battle
 ask "What were those beings?"
 until 300 GetStage SE03A >= 200

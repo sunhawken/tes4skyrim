@@ -228,6 +228,23 @@ the cached file. The old build repeated itself run to run; the rebuilt one
 does not. The 143 dumps with a non-zero seed are byte-identical across both
 builds.
 
+<a id="seed-0-uses-the-spt-seed"></a>**A record seed of 0 converts with the
+`.spt`'s own seed** (`load_tree_manifest` gives None; the harness gets the
+sentinel 1). Oblivion rolls a new seed each session for such a tree, so any one
+seed is faithful, and the authored one is the only reproducible choice. Fresh
+seed-0 dumps measured 2026-12-13 for `shrubvinemaplesu`: 259,360, 264,348 and
+259,868 bytes; seed 1 repeats byte for byte and equals the `.spt`'s seed
+183276. Two Oblivion records have no seed, `TestToddTree02`
+(`TreeSugarMapleForestSU`, 2,972 refs) and `TestToddTree03`
+(`ShrubVineMapleSU`, 1,220 refs). Speedtree collision enters the navmesh keys,
+so random seed-0 geometry gave every downloader cache misses around them.
+
+<a id="dump-cache-keyed-by-bytes"></a>**A dump is named
+`<stem>_<seed>_<sha1 of the .spt bytes>.bin`.** Named by stem and seed only, a
+dump made from a loose override (a Vortex mod deploys
+`Trees\ShrubVineMapleSU.SPT`, same size, different bytes) was reused for the
+archived `.spt`, so an archives-only conversion still built the mod's tree.
+
 ### 3.4 Scale — `WORLD_SCALE = 10.0` CONFIRMED
 
 ck-cmd (`references/ck-cmd-master/src/spt/sptconvert.cpp:2446`):
@@ -2680,3 +2697,17 @@ converters, capstone linear disassembler, jump-table decoder, rel32 xref
 scanner, function-start finder (int3-padding scan), float-constant scanner.
 Linear disassembly desyncs badly across the band — always start from a known
 prologue.
+
+## <a id="master-shipped-spt"></a>Master-shipped .spt files
+
+**Code:** `_borrow_master_spts` in `asset_convert/speedtree/spt_converter.py`
+
+A dependent plugin's TREE records can name `.spt` files that its MASTER ships: the record is authored in
+the plugin, the art is not. Searching only the plugin's own `trees/` folder left those records pointing at
+a NIF nobody wrote. Measured on TWMP_Valenwood_Elsweyr: 4 TREE records name shrubelderberry, shrubboxwood,
+shrubvinemaplesu and shrubgenericbuckthornsu, all of which live in Oblivion.esm's `trees/`. They account
+for 21,877 placements concentrated in cells X -53..-12, Y -57..-4, so a whole region of forest had no mesh
+to draw. The converter now searches the masters' `trees/` folders (first master first) for every stem the
+records name and the plugin does not ship, and indexes those masters' tree textures for the leaf lookup.
+For an imported mod, the records and masters of every member are searched together
+([one set per mod](asset_convert_stage_stamps.md#speedtrees-one-set-per-mod)).

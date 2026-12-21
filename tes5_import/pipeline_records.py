@@ -36,27 +36,34 @@ import struct
 import sys
 import time
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from core.spawn_guard import init_once_pool
 
 from .registry import IMPORT_DISPATCH, TYPE_MAP
 from .overrides.nested import (build_nested_overrides)
 from .dialogue.quest import compute_quest_priorities, convert_QUST, package_host
-from .packages.converter import forces_greet, latches_when_done
+from .packages.converter import convert_PACK_records, forces_greet, latches_when_done
 from .record_types.items import is_engine_form
-from .packages.done_latch import create_latch, latch_condition, latch_vmad
+from .packages.done_latch import create_latch, latch_condition, latch_vmad, rest_vmad, rests_after_greeting
 from .packages.hosts import armed_gate, create_armed_faction, write_forced_lists
-from .dialogue.morrowind_sidecar import is_tes3_export, write_morrowind_sidecar
+from core.plugin_masters import is_tes3_export
+from .actors.disposition import disposition_faction
+from .dialogue.morrowind_sidecar import write_morrowind_sidecar
 from .actors.attribute_tables import (write_attribute_tables, write_chargen_table,
-                                      write_stats_table)
+                                      write_skill_table, write_stats_table)
 from .record_types.bodypart_falloutnv import write_falloutnv_sidecars
+from .record_types.destruction import with_destruction
+from .record_types.equipment_falloutnv import register_biped_addons
+from .record_types.navm_falloutnv import join_authored_navmeshes
 from .record_types.world_falloutnv import is_fallout_source
-from .record_types.sound import convert_SOUN
+from .record_types.sound import convert_SOUN, note_attack_loops
 from .record_types.npc_markers_morrowind import flush_npc_markers
+from .record_types.vendor_chests import flush_vendor_chests
+from .record_types.thrown_morrowind import write_thrown_sidecar
 from .base.owned_records import (
     WELL_KNOWN_PROPERTIES,
 )
 from .navmesh.navi import NAVI_SINGLETON_FID, build_navi_record
-from .navmesh import pool as navm_pool
+from .navmesh import geom_cache, pool as navm_pool
 from .navmesh.phase import build_navmeshes
 from .actors.lava_placement import LavaPlanner
 from .record_types.region import record_default_water
@@ -87,7 +94,12 @@ from .base.text_reader import (
 from .base.writer import PluginWriter, pack_group
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from output_layout import asset_cache_chain
+from output_layout import asset_cache_chain, assets_for, root_ledger_file
+from asset_convert.game_paths import borrowed_roots
+from core.plugin_masters import master_dirs
+from .record_types import weather_effect
+from .packages.own_copies import own_copy_records
+from .packages.continue_in_combat_falloutnv import combat_copy_records
 
 
 
@@ -117,7 +129,7 @@ _SEPARATE_TYPES = frozenset({'CELL', 'WRLD', 'DIAL', 'INFO', 'REFR', 'ACHR', 'AC
 #: Record types whose converter takes the plugin writer.
 _WRITER_TYPES = frozenset({'ARMO', 'CLOT', 'WEAP', 'AMMO', 'NPC_', 'CREA', 'BOOK',
                            'ENCH', 'SPEL', 'SGST', 'ALCH', 'INGR', 'HAIR', 'PROJ', 'IPCT',
-                           'IPDS', 'EXPL', 'ADDN', 'MUSC'})
+                           'IPDS', 'EXPL', 'ADDN', 'MUSC', 'NOTE', 'LVSP'})
 
 
 def _record_climates(st) -> None:
@@ -131,15 +143,22 @@ def _record_climates(st) -> None:
 
 
 def _stage_runtime_sidecars(st, export_dir: str) -> None:
-    """The runtime DLLs' sidecars: FO3/FNV limbs and guns, Morrowind's tables,
+    """The runtime DLLs' sidecars: FO3/FNV limbs and guns, Morrowind's tables and thrown weapons,
     a TES4 source's character-sheet tables, and the chargen menus' table."""
-    write_falloutnv_sidecars(st.by_type, st.writer, st.output_path)
-    staged = write_morrowind_sidecar(
+    write_falloutnv_sidecars(st.by_type, st.writer, st.output_path, export_dir)
+    staged = int(bool(write_thrown_sidecar(st.by_type.get('WEAP', []), os.path.dirname(st.output_path),
+                                           os.path.basename(st.output_path), st.writer)))
+    staged += write_morrowind_sidecar(
         export_dir, st.output_path, os.path.basename(st.output_path),
         writer=st.writer,
         master_index=getattr(st.ctx, 'master_index', None) if st.ctx else None)
-    if not is_tes3_export(export_dir) and not is_fallout_source():
-        staged += write_attribute_tables(st.by_type, st.writer, st.output_path)
+    tes3 = is_tes3_export(export_dir)
+    if not tes3 and not is_fallout_source():
+        staged += write_attribute_tables(st.by_type, st.writer, st.output_path,
+                                         persuasion=bool(disposition_faction()))
+    if tes3 or is_fallout_source():
+        staged += write_skill_table(st.by_type, st.writer, st.output_path, is_fallout_source(),
+                                    getattr(st.ctx, 'master_export', None))
     if not is_fallout_source():
         staged += write_chargen_table(st.chargen_plan, st.writer, st.output_path, export_dir)
         staged += write_stats_table(st.by_type, st.writer, st.output_path, export_dir)
@@ -163,6 +182,7 @@ def _phase1_simple_records(st, export_dir: str, phase_done, skip_types) -> None:
                   for sig in sorted(simple_types)
                   for rec in st.by_type[sig]]
     _record_climates(st)
+    register_biped_addons(st.by_type, getattr(st.ctx, 'master_export', None))
     record_default_water(st.by_type, getattr(st.ctx, 'master_export', None), st.writer,
                          find_skyrim_data())
 
@@ -183,6 +203,7 @@ def _phase1_simple_records(st, export_dir: str, phase_done, skip_types) -> None:
                     record_bytes = converter(rec)
             if not record_bytes:
                 continue
+            record_bytes = with_destruction(rec, record_bytes)
             st.writer.add_record(record_bytes[:4].decode('ascii', 'replace'),
                               record_bytes)
             st.converted += 1
@@ -215,27 +236,32 @@ def _convert_ltex(st, export_dir: str, phase_done, skip_types) -> None:
                 print(f"  ERROR converting LTEX '{get_str(rec, 'EditorID', '?')}': {e}")
                 st.errors += 1
 
+
+def _convert_wthr(st, export_dir: str) -> None:
+    """WTHR, creating its IMGS and its precipitation's visual effect."""
     from .record_types.weather import convert_WTHR
     wthr_records = st.by_type.get('WTHR', [])
-    if wthr_records:
-        print(f"  Converting {len(wthr_records)} WTHR records (with IMGS creation)...")
-        for rec in wthr_records:
-            try:
-                ov = st.ctx.build(rec, 'WTHR') if st.ctx else None
-                if ov is not None:
-                    if ov.record_bytes:
-                        st.writer.add_record('WTHR', ov.record_bytes)
-                        st.converted += 1
-                    continue
-                wthr_bytes, imgs_list = convert_WTHR(rec, st.writer)
-                for imgs_bytes in imgs_list:
-                    st.writer.add_record('IMGS', imgs_bytes)
-                st.writer.add_record('WTHR', wthr_bytes)
-                st.converted += 1
-            except Exception as e:
-                print(f"  ERROR converting WTHR '{get_str(rec, 'EditorID', '?')}': {e}")
-                st.errors += 1
-
+    if not wthr_records:
+        return
+    weather_effect.begin([assets_for(d) / 'meshes' for d in [export_dir] + master_dirs(export_dir)]
+                         + borrowed_roots('meshes'))
+    print(f"  Converting {len(wthr_records)} WTHR records (with IMGS creation)...")
+    for rec in wthr_records:
+        try:
+            ov = st.ctx.build(rec, 'WTHR') if st.ctx else None
+            if ov is not None:
+                if ov.record_bytes:
+                    st.writer.add_record('WTHR', ov.record_bytes)
+                    st.converted += 1
+                continue
+            wthr_bytes, imgs_list = convert_WTHR(rec, st.writer)
+            for imgs_bytes in imgs_list:
+                st.writer.add_record('IMGS', imgs_bytes)
+            st.writer.add_record('WTHR', wthr_bytes)
+            st.converted += 1
+        except Exception as e:
+            print(f"  ERROR converting WTHR '{get_str(rec, 'EditorID', '?')}': {e}")
+            st.errors += 1
 
 
 def _record_master_sndr(st, rec):
@@ -254,6 +280,7 @@ def _record_master_sndr(st, rec):
 def _convert_soun(st, export_dir: str, phase_done, skip_types) -> None:
     """Phase 3: SOUN, creating an SNDR descriptor for each."""
     soun_records = st.by_type.get('SOUN', [])
+    note_attack_loops(st.by_type.get('WEAP', []))
     if soun_records:
         print(f"  Converting {len(soun_records)} SOUN records (with SNDR creation)...")
         for rec in soun_records:
@@ -322,7 +349,7 @@ def _write_forced_lists(st) -> None:
         write_forced_lists(st.writer, fids, st.pack_plan.armed_factions)
 
 
-def _without_marker_doors(by_type: dict) -> dict:
+def without_marker_doors(by_type: dict) -> dict:
     """`by_type` for the navmesh build: engine-form DOOR bases out, their references without a teleport.
 
     A reference counts as a door there by its base or by its XTEL alone.
@@ -336,34 +363,49 @@ def _without_marker_doors(by_type: dict) -> dict:
 
 
 def _latch_pack(st, rec: dict) -> None:
-    """Gives a package its (VMAD, CTDA) completion gate: armed faction, or Once Per Day latch global."""
+    """Gives a package its (VMAD, CTDA) completion gate: armed faction, Once Per Day latch, or greeting rest."""
     fid = get_formid(rec, 'FormID')
     if fid in st.pack_plan.armed:
         faction = st.pack_plan.armed_factions[fid] = create_armed_faction(st.writer, fid)
         st.pack_ctx.done_latches[fid] = armed_gate(faction, hold=forces_greet(rec))
+        st.pack_ctx.gate_props[fid] = {'TES4Armed': faction}
     elif latches_when_done(rec, st.pack_ctx):
         latch = create_latch(st.writer, fid)
-        st.pack_ctx.done_latches[fid] = (latch_vmad(latch), latch_condition(latch))
+        st.pack_ctx.done_latches[fid] = (latch_vmad(latch, hold=forces_greet(rec)), latch_condition(latch))
+        st.pack_ctx.gate_props[fid] = {'TES4Latch': latch}
+    elif rests_after_greeting(rec):
+        latch = create_latch(st.writer, fid, 'f', 'TES4GreetRest_')
+        st.pack_ctx.done_latches[fid] = (rest_vmad(latch), latch_condition(latch))
+        st.pack_ctx.gate_props[fid] = {'TES4Latch': latch}
+
+
+def pack_records(st, rec) -> list:
+    """Every PACK record `rec` yields: its override or conversion, its own-list copy, their combat copies.
+
+    A master's package this plugin overrides still gets the copy its actors' PKID lists name.
+    See: docs/commentary/tes5_import_package.md#own-list-copies
+    """
+    ov = st.ctx.build(rec, 'PACK') if st.ctx else None
+    if ov is not None:
+        kept, new = [ov.record_bytes] if ov.record_bytes else [], []
+    else:
+        _latch_pack(st, rec)
+        kept, new = [], convert_PACK_records(rec, st.pack_ctx)
+    new += own_copy_records(rec, st.pack_ctx)
+    return kept + new + combat_copy_records(new)
 
 
 def _convert_pack(st, export_dir: str, phase_done, skip_types) -> None:
     """Phase 3b2: PACK, then the phase-3c LCTN pass."""
-    pack_records = st.by_type.get('PACK', [])
-    if pack_records and 'PACK' not in st.all_skip:
-        from .packages.converter import convert_PACK_records
-        print(f"  Converting {len(pack_records)} PACK records...")
-        for rec in pack_records:
+    packs = st.by_type.get('PACK', [])
+    if packs and 'PACK' not in st.all_skip:
+        print(f"  Converting {len(packs)} PACK records...")
+        for rec in packs:
             try:
-                ov = st.ctx.build(rec, 'PACK') if st.ctx else None
-                if ov is not None:
-                    if ov.record_bytes:
-                        st.writer.add_record('PACK', ov.record_bytes)
-                        st.converted += 1
-                    continue
-                _latch_pack(st, rec)
-                for _pack_bytes in convert_PACK_records(rec, st.pack_ctx):
-                    st.writer.add_record('PACK', _pack_bytes)
-                st.converted += 1
+                records = pack_records(st, rec)
+                for record in records:
+                    st.writer.add_record('PACK', record)
+                st.converted += bool(records)
             except Exception as e:
                 print(f"  ERROR converting PACK "
                       f"'{get_str(rec, 'EditorID', '?')}': {e}")
@@ -376,6 +418,7 @@ def _phases23_records(st, export_dir: str, phase_done,
                       skip_types) -> None:
     """Phases 2-3: LTEX, SOUN, QUST and PACK, then the runtime sidecars (they list converted packages)."""
     _convert_ltex(st, export_dir, phase_done, skip_types)
+    _convert_wthr(st, export_dir)
     _convert_soun(st, export_dir, phase_done, skip_types)
     _convert_qust(st, export_dir, phase_done, skip_types)
     _write_package_hosts(st)
@@ -404,10 +447,15 @@ def _phase4a_navmesh(st, export_dir: str, phase_done, skip_types) -> None:
     set_teleport_grid(*navm_pool.build_teleport_grid(
         st.by_type, st.ctx.master_export if st.ctx else None))
     st.navm_metas = []
+    navmesh_input = without_marker_doors(st.by_type)
     st.navm_cache, st.base_model_by_fid, st.door_fids, relinked = build_navmeshes(
-        _without_marker_doors(st.by_type), st.writer, st.ctx, export_dir, os.path.basename(st.output_path))
+        navmesh_input, st.writer, st.ctx, export_dir, os.path.basename(st.output_path))
+    if 'PGRD' in navmesh_input:
+        st.by_type['PGRD'] = navmesh_input['PGRD']
+    print(f"    Navmesh cache: dropped {geom_cache.prune()} builds this run did not use")
     if st.ctx is not None:
         st.ctx.relinked_master_navms = relinked
+    join_authored_navmeshes(st.by_type)
 
     door_xndp = {}
     for _key, (_bytes, _meta) in st.navm_cache.items():
@@ -426,6 +474,7 @@ def run_record_phases(st, export_dir: str, phase_done,
     _phases23_records(st, export_dir, phase_done, skip_types)
     _phase4a_navmesh(st, export_dir, phase_done, skip_types)
     flush_npc_markers(st.by_type)
+    flush_vendor_chests(st.by_type)
 
     land_cache = _precompute_land(st.by_type, export_dir)
     if st.ctx:
@@ -995,7 +1044,7 @@ def _merge_world_extents(output_root: str, measured: dict) -> dict:
 
         See: docs/commentary/tes5_import_navmesh.md#world-map-camera-clamp-mnams
         """
-    path = os.path.join(output_root, WORLD_EXTENT_CACHE)
+    path = root_ledger_file(output_root, WORLD_EXTENT_CACHE)
     stored = {}
     try:
         with open(path, encoding='utf-8') as fh:
@@ -1060,9 +1109,7 @@ def _precompute_land(by_type: dict, export_dir: str) -> dict:
     t0 = time.time()
 
     cache: dict = {}
-    with ProcessPoolExecutor(max_workers=workers,
-                             initializer=convert_worker.init_worker,
-                             initargs=initargs) as ex:
+    with init_once_pool(workers, convert_worker.init_worker, initargs) as ex:
         for results in ex.map(convert_worker.convert_chunk, chunks):
             for (kind, fid), ok, payload in results:
                 cache[fid] = (ok, payload)

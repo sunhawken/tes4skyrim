@@ -20,7 +20,8 @@ of bandwidth per MONTH, about three clones.
 
 WHAT IS AND IS NOT SHIPPED
 --------------------------
-Shipped: `navmesh_geom_cache/*.pkl` only.  Each holds a hash string, a float32
+Shipped: `_vanilla/navmesh_geom_cache/*.pkl` only, the cache a vanilla install
+builds (`vanilla_cache.py`).  Each holds a hash string, a float32
 vertex array, an int32 triangle array and a ledge list -- the GENERATED walking
 surface, our own algorithm's output.  It is the same category of data as the
 navmesh already inside the built ESM, cannot be rendered or reversed into an
@@ -33,8 +34,7 @@ during the mesh phase from the copy of the game they own.  The manifest carries
 only a one-way SHA-1 of its contents, which proves a local cache matches the
 publisher's without carrying any of it.
 
-Also never shipped: anything else under `export/`.  `navmesh_index.pkl` and
-`audit_index3.pkl` are ~2.1 GB each, so archiving globs
+Also never shipped: anything else under `export/`, so archiving globs
 `navmesh_geom_cache/*.pkl` specifically rather than `export/**/*.pkl`.
 
 STALENESS
@@ -46,7 +46,7 @@ old algorithm with no visible symptom.  Three independent guards:
      REFRs, the LAND heights, the collision of the meshes THAT CELL places, and
      the navmesh source tag.  A mismatch makes that entry miss -- the loader
      falls back to generating.  This is enforced by the importer itself
-     (from_pgrd.geom_cache_load), not by this tool.
+     (geom_cache.cached_build), not by this tool.
   2. `verify` checks the cache against the CURRENT navmesh sources before any
      publish, so an out-of-date cache cannot be released.
   3. The manifest records the source tag, the collision content hash and the
@@ -77,7 +77,9 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from core.python_cmd import python_cmd
 from core.subprocess_flags import POPEN_FLAGS
+from output_layout import DATA_ROOT, VANILLA_DIR
 
 MANIFEST_NAME = 'navmesh_cache_manifest.json'
 CACHE_DIRNAME = 'navmesh_geom_cache'
@@ -93,15 +95,36 @@ DOWNLOAD_CONFIG_KEY = 'navmeshCacheDownload'
 # ---------------------------------------------------------------------------
 
 def repo_root() -> str:
+    """The code checkout, where git runs."""
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+def data_root() -> str:
+    """Where export/, temp/ and the drop-in folder live: the checkout from source, beside app/ in TESRACT.exe."""
+    return str(DATA_ROOT)
+
+
 def export_dir(plugin: str) -> str:
-    return os.path.join(repo_root(), 'export', plugin)
+    """`export/<plugin>/`, where its collision and navmesh caches sit."""
+    return os.path.join(data_root(), 'export', plugin)
 
 
 def cache_dir(plugin: str) -> str:
     return os.path.join(export_dir(plugin), CACHE_DIRNAME)
+
+
+def publish_dir(plugin: str) -> str:
+    """The cache a vanilla install builds (`tools/navmesh/vanilla_cache.py`): the one we publish.
+
+    See: docs/commentary/tes5_import_navmesh.md#published-cache-is-vanilla
+    """
+    return os.path.join(export_dir(plugin), VANILLA_DIR, CACHE_DIRNAME)
+
+
+def build_vanilla(plugin: str) -> bool:
+    """Run `tools/navmesh/vanilla_cache.py` for `plugin` in its own process; whether it succeeded."""
+    script = os.path.join(repo_root(), 'tools', 'navmesh', 'vanilla_cache.py')
+    return subprocess.run(python_cmd(script, '--plugin', plugin), **POPEN_FLAGS).returncode == 0
 
 
 def collision_path(plugin: str) -> str:
@@ -121,10 +144,10 @@ def source_tag(plugin: str) -> str | None:
     return got[1] if got else None
 
 
-def collision_hash(plugin: str) -> str | None:
-    """Content hash of the plugin's collision cache, or None if absent."""
+def collision_hash(plugin: str, path: str = None) -> str | None:
+    """Content hash of the plugin's collision cache (or the one at `path`), or None if absent."""
     import asset_convert.collision.collision_extract as ce
-    path = collision_path(plugin)
+    path = path or collision_path(plugin)
     if not os.path.exists(path):
         return None
     if ce.load_collision(path, quiet=True) == 0:
@@ -148,7 +171,7 @@ def discover_plugins(all_plugins: bool = False) -> list[str]:
     Pass all_plugins=True for local inspection (`verify` with no --plugin),
     where seeing every cache is the point and nothing gets uploaded.
     """
-    root = os.path.join(repo_root(), 'export')
+    root = os.path.join(data_root(), 'export')
     if not os.path.isdir(root):
         return []
     found = sorted(d for d in os.listdir(root)
@@ -162,19 +185,15 @@ def discover_plugins(all_plugins: bool = False) -> list[str]:
 # verify
 # ---------------------------------------------------------------------------
 
-def verify(plugin: str, sample: int = 0, quiet: bool = False) -> dict:
-    """Check the on-disk cache against the CURRENT navmesh sources.
+def verify(plugin: str, sample: int = 0, quiet: bool = False, cdir: str = None) -> dict:
+    """Check the cache in `cdir` (the local one by default) is structurally sound and tagged.
 
-    Each entry stores a hash of its own inputs, and the *tag* component of that
-    hash covers the navmesh sources.  We cannot recompute a full per-cell hash
-    here without re-reading every cell's REFRs (that is the import's job), so
-    the check is structural: every entry must load, and the cache must be
-    non-empty.  The authoritative freshness signal is the tag, which we record
-    in the manifest and compare on install.
-
-    Returns a dict with 'ok', 'entries', 'unreadable', 'tag', 'collision'.
+    Every entry must load and the cache must be non-empty; per-cell hashes are
+    the import's check, the tag (recorded in the manifest) the freshness signal.
+    The collision cache beside `cdir` is hashed.  Returns a dict with 'ok',
+    'entries', 'unreadable', 'tag', 'collision'.
     """
-    cdir = cache_dir(plugin)
+    cdir = cdir or cache_dir(plugin)
     result = {'plugin': plugin, 'ok': False, 'entries': 0, 'unreadable': [],
               'tag': None, 'collision': None}
     if not os.path.isdir(cdir):
@@ -202,7 +221,7 @@ def verify(plugin: str, sample: int = 0, quiet: bool = False) -> dict:
             result['unreadable'].append(name)
 
     result['tag'] = source_tag(plugin)
-    result['collision'] = collision_hash(plugin)
+    result['collision'] = collision_hash(plugin, os.path.join(os.path.dirname(cdir), 'collision_cache.bin'))
     result['ok'] = (result['entries'] > 0 and not result['unreadable']
                     and result['tag'] is not None)
 
@@ -223,15 +242,21 @@ def verify(plugin: str, sample: int = 0, quiet: bool = False) -> dict:
 # ---------------------------------------------------------------------------
 
 def archive(plugin: str, out_dir: str, tag: str, quiet: bool = False) -> str | None:
-    """Zip a plugin's cache + manifest.  Returns the zip path, or None."""
-    info = verify(plugin, quiet=quiet)
+    """Build the plugin's vanilla cache, then zip it + manifest.  Returns the zip path, or None.
+
+    See: docs/commentary/tes5_import_navmesh.md#published-cache-is-vanilla
+    """
+    cdir = publish_dir(plugin)
+    if not build_vanilla(plugin):
+        print('  %s: REFUSING to archive -- the vanilla cache build failed.' % plugin)
+        return None
+    info = verify(plugin, quiet=quiet, cdir=cdir)
     if not info['ok']:
         print('  %s: REFUSING to archive -- cache did not verify.' % plugin)
         return None
 
     os.makedirs(out_dir, exist_ok=True)
     zip_path = os.path.join(out_dir, asset_name(plugin))
-    cdir = cache_dir(plugin)
     manifest = {
         'plugin': plugin,
         'starting_tag': tag,
@@ -876,8 +901,8 @@ def install(plugin: str, tag: str | None, zip_path: str | None,
                 print('Run `gh auth login` once, or download %s from the '
                       'release page and pass --zip.' % asset_name(plugin))
             return INSTALL_FAILED
-        os.makedirs(os.path.join(repo_root(), 'temp'), exist_ok=True)
-        tmp_zip = os.path.join(repo_root(), 'temp', asset_name(plugin))
+        os.makedirs(os.path.join(data_root(), 'temp'), exist_ok=True)
+        tmp_zip = os.path.join(data_root(), 'temp', asset_name(plugin))
         # Always resolve an explicit cache release.  Two traps otherwise:
         # `--tag 0.56` would look for a release literally named '0.56' (there
         # is none — the code ships as a tag), and a bare `gh release download`
@@ -1004,7 +1029,7 @@ DROPIN_DIRNAME = 'navmesh_cache'
 
 
 def dropin_dir() -> str:
-    return os.path.join(repo_root(), DROPIN_DIRNAME)
+    return os.path.join(data_root(), DROPIN_DIRNAME)
 
 
 def find_dropins(plugin: str) -> list[str]:
@@ -1114,6 +1139,23 @@ def _local_version_key() -> tuple | None:
     return None if key is None or key == (0, 0) else key
 
 
+def cache_matches_tag(plugin: str, tag: str | None) -> bool:
+    """Was the cache built by the CURRENT navmesh code? Its CACHE_TAG stamp equals `tag`; never by mtime.
+
+    An unstamped cache counts as stale. Lives here, not in the git hook, so a conversion never
+    imports the hook (which reads `pool.py`'s source, absent from TESRACT.exe).
+    See: docs/commentary/tes5_import_navmesh.md#the-shared-navmesh-cache--design-rationale
+    """
+    if tag is None:
+        return False
+    stamp = os.path.join(cache_dir(plugin), 'CACHE_TAG')
+    try:
+        with open(stamp) as fh:
+            return fh.read().strip() == tag
+    except OSError:
+        return False
+
+
 def download_allowed(config: dict) -> bool:
     """False when the saved setting or NO_DOWNLOAD_ENV_VAR turns the download off."""
     opted_out = os.environ.get(NO_DOWNLOAD_ENV_VAR, '').strip().lower() in ('1', 'true')
@@ -1143,8 +1185,7 @@ def auto_install(plugin: str, quiet: bool = False,
     exactly what would have happened without any of this.
     """
     try:
-        from tools.navmesh import navmesh_cache_hook as _hook
-        if _hook.cache_matches_tag(plugin, source_tag(plugin)):
+        if cache_matches_tag(plugin, source_tag(plugin)):
             # Say so.  Silence here is indistinguishable from the feature being
             # broken -- users reported "it does not download" for a cache that
             # was simply already in place and working perfectly.
@@ -1285,8 +1326,8 @@ def auto_install(plugin: str, quiet: bool = False,
                       % (_local_version_str(), plugin))
             return False
 
-        os.makedirs(os.path.join(repo_root(), 'temp'), exist_ok=True)
-        tmp = os.path.join(repo_root(), 'temp', asset_name(plugin))
+        os.makedirs(os.path.join(data_root(), 'temp'), exist_ok=True)
+        tmp = os.path.join(data_root(), 'temp', asset_name(plugin))
         if not quiet:
             # Announce loudly and BEFORE the transfer starts.  This is a
             # ~115 MB download in the middle of a conversion; a user watching

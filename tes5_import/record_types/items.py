@@ -1,7 +1,8 @@
 """Item/object converters: STAT, ACTI, MISC, KEYM, DOOR, FLOR, FURN, GRAS, TREE, LIGH, SLGM, ANIO, CONT."""
 
-from asset_convert.game_paths import current_namespace
-from asset_convert.nif.furniture_markers import ENTRY_BEHIND
+from asset_convert.game_paths import borrowed_dirs, current_namespace
+from asset_convert.nif.furniture_markers import ANIM_SIT, ENTRY_BEHIND
+from asset_convert.sources import source_files
 import os
 import struct
 
@@ -9,9 +10,11 @@ from output_layout import assets_for
 
 from ..base.constants import LOD_SIZE_THRESHOLD
 from ..base.mesh_bounds import get_mesh_physics_flags
+from .script_moved import is_script_moved
+from .item_ui_keywords import item_keywords
 from .common import (
     VENDOR_KYWD,
-    _common_header_subs,
+    common_header_subs,
     prefix_path,
     _resolve_obnd,
     _simple_object,
@@ -35,9 +38,10 @@ def convert_STAT(rec: dict) -> bytes:
     """Convert STAT record, deriving LOD/world-map flags from mesh bounding box size.
 
     A STAT whose converted mesh has a simulated body (a free dynamic piece or
-    a constrained island) is written as MSTT with the same FormID: Skyrim
-    never simulates a body on a STAT reference.  Never widen this to "the
-    mesh has an animation graph" -- that set crashed on save load.
+    a constrained island), or whose every placement a script moves, is
+    written as MSTT with the same FormID: Skyrim never simulates a body on a
+    STAT reference, nor moves its collision.  Never widen this to "the mesh
+    has an animation graph" -- that set crashed on save load.
     See: docs/commentary/asset_convert_collision.md#stat-simulated-mstt
     """
     flags = get_int(rec, 'RecordFlags')
@@ -47,12 +51,12 @@ def convert_STAT(rec: dict) -> bytes:
     max_dim = max(x2 - x1, y2 - y1, z2 - z1)
     if max_dim >= LOD_SIZE_THRESHOLD:
         flags |= 0x8000       # Has Distant LOD — SSELodGen will build LOD for this object
-    subs = _common_header_subs(rec, need_full=False, obnd_override=bounds)
+    subs = common_header_subs(rec, need_full=False, obnd_override=bounds)
     path = get_str(rec, 'Model.MODL')
     if path:
         subs += pack_string_subrecord('MODL', prefix_path(path))
         key = prefix_path(path).lower().replace('\\', '/')
-        if get_mesh_physics_flags(key) & 1:
+        if get_mesh_physics_flags(key) & 1 or is_script_moved(rec.get('FormID', '')):
             # MSTT layout (xEdit + Skyrim.esm): EDID OBND [FULL] MODL DATA
             # [SNAM]; DATA is a REQUIRED u8 — 0 on the swinging signs.
             subs += pack_uint8_subrecord('DATA', 0)
@@ -60,21 +64,32 @@ def convert_STAT(rec: dict) -> bytes:
     return pack_record('STAT', get_formid(rec, 'FormID'), flags, subs)
 
 
+#: Marker color on 58 of Skyrim.esm's 62 water activators.
+WATER_MARKER_COLOR = 0x00334CCC
+
+
 def convert_ACTI(rec: dict) -> bytes:
-    # SNAM is the activator's looping sound (the Dwemer steam machines).  TES5
-    # wants the descriptor, not the SOUN — the id here is a placeholder that
-    # patch_sound_descriptor_slots resolves in Phase 3 (see _SNDR_SLOTS).
-    extra = b''
+    """Convert an activator: PNAM SNAM WNAM FNAM in TES5 order, the water fields only on placeable water.
+
+    SNAM is a SOUN placeholder that patch_sound_descriptor_slots resolves to
+    its descriptor in Phase 3 (see _SNDR_SLOTS).
+    See: docs/commentary/tes4_export_falloutnv.md#placeable-water
+    """
+    water_fid = get_formid(rec, 'DNAM.Water')
+    extra = pack_uint32_subrecord('PNAM', WATER_MARKER_COLOR) if water_fid else b''
     snam_fid = get_formid(rec, 'SNAM')
     if snam_fid:
         extra += pack_formid_subrecord('SNAM', snam_fid)
+    if water_fid:
+        extra += pack_formid_subrecord('WNAM', water_fid)
+        extra += pack_subrecord('FNAM', struct.pack('<H', 0))
     return _simple_object(rec, 'ACTI', extra_subs=extra)
 
 
 def convert_MISC(rec: dict) -> bytes:
+    """Convert MISC: the Clutter vendor keyword and SkyUI keywords, before DATA as TES5 orders them."""
     extra = b''
-    # KSIZ/KWDA before DATA per TES5 MISC order (vendor sell-list filter)
-    extra += pack_keywords([VENDOR_KYWD['Clutter']])
+    extra += pack_keywords([VENDOR_KYWD['Clutter']] + item_keywords(rec))
     value = get_int(rec, 'DATA.Value')
     weight = get_float(rec, 'DATA.Weight')
     extra += pack_subrecord('DATA', struct.pack('<If', value, weight))
@@ -82,8 +97,9 @@ def convert_MISC(rec: dict) -> bytes:
 
 
 def convert_KEYM(rec: dict) -> bytes:
+    """Convert KEYM: the Key vendor keyword and SkyUI keywords, then DATA."""
     extra = b''
-    extra += pack_keywords([VENDOR_KYWD['Key']])
+    extra += pack_keywords([VENDOR_KYWD['Key']] + item_keywords(rec))
     value = get_int(rec, 'DATA.Value')
     weight = get_float(rec, 'DATA.Weight')
     extra += pack_subrecord('DATA', struct.pack('<If', value, weight))
@@ -112,7 +128,6 @@ def load_door_model_sounds(meshes_dir, by_type) -> int:
     unknown name simply yields no sound rather than a dangling reference.
     Returns the number of models that contributed a sound.
     """
-    import os
     _DOOR_MODEL_SOUNDS.clear()
     doors = by_type.get('DOOR', [])
     if not doors:
@@ -122,7 +137,7 @@ def load_door_model_sounds(meshes_dir, by_type) -> int:
     except ImportError as exc:
         print(f"  Door sounds: asset_convert unavailable ({exc}), skipping")
         return 0
-    if not os.path.isdir(meshes_dir):
+    if not source_files.is_dir(meshes_dir):
         print(f"  Door sounds: meshes dir not found ({meshes_dir}), skipping")
         return 0
 
@@ -388,10 +403,11 @@ def get_base_origin_shift(base_fid: str) -> float:
 
 
 def _mesh_trees(meshes_dir, record_dir, ctx) -> list:
-    """(meshes, record dir), masters after; lazy import: pipeline imports us."""
+    """(meshes, record dir), masters after, then the trees a hybrid chain borrows from; lazy import: pipeline imports us."""
     from ..pipeline import master_export_dirs
     return [(meshes_dir, record_dir)] + [(str(assets_for(d) / 'meshes'), d)
-                                         for d in master_export_dirs(ctx)]
+                                         for d in master_export_dirs(ctx)] + [
+        (str(assets_for(d) / 'meshes'), d) for d in borrowed_dirs()]
 
 
 def _index_origin_shifts(pairs, model_shift: dict) -> int:
@@ -427,7 +443,7 @@ def _scan_marker_models(mesh_dirs, scan_marker_nifs) -> list:
     """
     jobs, seen = [], set()
     for mdir, travels in mesh_dirs:
-        if not os.path.isdir(mdir):
+        if not source_files.is_dir(mdir):
             continue
         for key in sorted(scan_marker_nifs(mdir)):
             if key in seen:
@@ -512,6 +528,9 @@ IS_BAR_STOOL_KYWD = 0x00074EC7
 #: Skyrim.esm IsTable: behind entries of a multi-seat bench work, as on vanilla CommonTableTwoBenches.
 IS_TABLE_KYWD = 0x0009B9A9
 
+#: Vanilla CounterLeanMarker's keywords: FurnitureSpecial, FurnitureCounterLeanMarker, RaceToScale.
+COUNTER_LEAN_KEYWORDS = [0x0006E9C7, 0x00088106, 0x000FD0E1]
+
 #: FURN MNAM "Must Exit to Talk"; every vanilla bed sets it.
 MUST_EXIT_TO_TALK = 0x08000000
 
@@ -520,13 +539,14 @@ _PLAIN_WBDT = struct.pack('<Bb', 0, -1)
 
 
 def _behind_only(seat, tes4_flags: int) -> bool:
-    """A sit seat the record leaves open on the behind side alone."""
-    return not seat['sleep'] and _seat_entries(seat, tes4_flags) == ENTRY_BEHIND
+    """A chair-like sit seat the record leaves open on the behind side alone."""
+    return seat['anim'] == ANIM_SIT and not seat['counter_lean'] and _seat_entries(seat, tes4_flags) == ENTRY_BEHIND
 
 
 def furn_keywords(seats, tes4_flags: int = 0) -> list:
-    """The keyword a behind entry needs: [isBarStool] for a walk-in seat or one behind-only seat, [IsTable]
-    when a behind-only seat is one of several open seats (vanilla benches), else [].
+    """Vanilla CounterLeanMarker's keywords for a work station; else the keyword a behind entry needs:
+    [isBarStool] for a walk-in seat or one behind-only seat, [IsTable] when a behind-only seat is one of
+    several open seats (vanilla benches), else [].
 
     See: docs/commentary/asset_convert_falloutnv.md#bar-stool-keyword
     """
@@ -534,6 +554,8 @@ def furn_keywords(seats, tes4_flags: int = 0) -> list:
         return []
     bits = _open_seats(seats, tes4_flags)
     open_seats = [s for i, s in enumerate(seats) if bits >> i & 1]
+    if any(s['counter_lean'] for s in open_seats):
+        return COUNTER_LEAN_KEYWORDS
     if any(s.get('authored_entry') for s in open_seats):
         return [IS_BAR_STOOL_KYWD]
     if not any(_behind_only(s, tes4_flags) for s in open_seats):
@@ -589,7 +611,7 @@ def furn_markers(seats, tes4_flags: int) -> bytes:
     else:
         mnam = _open_seats(seats, tes4_flags) | keep
         mnam |= MUST_EXIT_TO_TALK if any(s['sleep'] for s in seats) else 0
-        fnpr = [(2 if s['sleep'] else 1, s['entry_flags']) for s in seats]
+        fnpr = [(s['anim'], s['entry_flags']) for s in seats]
         off = _disabled_entries(seats, tes4_flags)
     out = pack_uint32_subrecord('MNAM', mnam) + pack_subrecord('WBDT', _PLAIN_WBDT) + off
     return out + b''.join(pack_subrecord('FNPR', struct.pack('<HH', t, e)) for t, e in fnpr)
@@ -877,8 +899,8 @@ def leveled_entries(rec: dict) -> list:
     return entries
 
 
-def _convert_leveled_list(rec: dict, tes5_sig: str) -> bytes:
-    """Pack a TES4 leveled list as `tes5_sig`, LLCT counting surviving entries."""
+def convert_leveled_list(rec: dict, tes5_sig: str, entry=None) -> bytes:
+    """Pack a TES4 leveled list as `tes5_sig`, LLCT counting surviving entries; `entry` maps each entry's FormID."""
     subs = b''
     edid = get_str(rec, 'EditorID')
     if edid:
@@ -894,26 +916,21 @@ def _convert_leveled_list(rec: dict, tes5_sig: str) -> bytes:
     if entries:
         subs += pack_subrecord('LLCT', struct.pack('<B', min(len(entries), 255)))
     for level, fid, count in entries:
-        subs += pack_subrecord('LVLO', struct.pack('<HxxIHxx', level, fid, count))
+        subs += pack_subrecord('LVLO', struct.pack('<HxxIHxx', level, entry(fid) if entry else fid, count))
 
     return pack_record(tes5_sig, get_formid(rec, 'FormID'), get_int(rec, 'RecordFlags'), subs)
 
 
 def convert_LVLI(rec: dict) -> bytes:
     """LVLI → LVLI (Leveled Item)."""
-    return _convert_leveled_list(rec, 'LVLI')
+    return convert_leveled_list(rec, 'LVLI')
 
 
 def convert_LVLC(rec: dict) -> bytes:
     """LVLC → LVLN (Leveled NPC)."""
-    return _convert_leveled_list(rec, 'LVLN')
+    return convert_leveled_list(rec, 'LVLN')
 
 
 def convert_LVLN(rec: dict) -> bytes:
     """LVLN → LVLN; FO3/FNV has the type natively and Skyrim shares it."""
-    return _convert_leveled_list(rec, 'LVLN')
-
-
-def convert_LVSP(rec: dict) -> bytes:
-    """LVSP → LVSP (Leveled Spell)."""
-    return _convert_leveled_list(rec, 'LVSP')
+    return convert_leveled_list(rec, 'LVLN')

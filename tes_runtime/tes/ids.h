@@ -137,11 +137,16 @@ constexpr std::size_t kMovieViewCreateFunctionSlot = 0x0f;
 constexpr std::size_t kMovieViewSetVariableSlot = 0x10;
 constexpr std::size_t kMovieViewGetVariableSlot = 0x11;
 constexpr std::size_t kMovieViewInvokeSlot = 0x16;
+// GFxValue::ObjectInterface::Invoke(iface, object, result, name, args, count, isDisplayObject): a method called on
+// that object (fallout/ids.h kGfxInvoke). The view's Invoke by path does not bind `this` to the path's owner.
+constexpr std::uint64_t kGfxObjectInvoke = 82256;
 
 // GFxValue type at +8: masked, 3 is a number; bit 6 marks a value the movie
 // owns and must be released.
 constexpr std::uint32_t kGfxValueTypeMask = 0x8f;
 constexpr std::uint32_t kGfxValueNumber = 3;
+// An unmanaged C string (SKSE GFxValue::kType_String).
+constexpr std::uint32_t kGfxValueString = 4;
 constexpr std::uint32_t kGfxValueManaged = 0x40;
 // A movie clip or other display object (SKSE GFxValue::kType_DisplayObject): SetMember must be told so.
 constexpr std::uint32_t kGfxValueDisplayObject = 8;
@@ -176,6 +181,9 @@ constexpr std::size_t kAcceptSlot = 0x8;
 constexpr std::uint64_t kInventoryItemSelect = 51856;
 constexpr std::size_t kOffDelegateArgsHandler = 0x18;
 constexpr std::size_t kOffInventoryItemList = 0x48;
+// VR's InventoryMenu fields sit 0x28 higher: its ItemSelect (0x8bb9c0) tests +0xa8 where AE tests +0x80, and the
+// item handler it jumps to (0x8bd650) loads the ItemList from +0x70. SE 1.5.97 reads +0x48 as AE does.
+constexpr std::size_t kVrOffInventoryItemList = 0x70;
 
 // The `CloseTweenMenu` callback Accept registers (0x92d920), which the
 // inventory's own full exit calls: TweenMenu stays OPEN, hidden, under an
@@ -214,6 +222,12 @@ constexpr std::size_t kOffCraftingMovie = 0x10;
 constexpr std::size_t kOffCraftingDelegate = 0x28;
 constexpr std::size_t kOffCraftingSubMenu = 0x30;
 constexpr std::size_t kSubMenuShowSlot = 2;
+// VR's ProcessMessage (0x88e0c0 on 1.4.15) builds the same sub-menus with the same sizes, movie, delegate and show
+// slot, but keeps the sub-menu at +0x50 and passes help ids 0xfa (Enchanting) and 0xfd (Alchemy). SE 1.5.97's
+// (0x862c80) matches AE.
+constexpr std::size_t kVrOffCraftingSubMenu = 0x50;
+constexpr std::uint32_t kVrAlchemyHelp = 0xfd;
+constexpr std::uint32_t kVrEnchantHelp = 0xfa;
 
 // AlchemyMenu's vtable (0x18f5858) and slot 5 (0x90d010), its user-event
 // handler, handed a BSFixedString*. The name at UserEvents+0x300 -- what
@@ -223,6 +237,21 @@ constexpr std::uint64_t kAlchemyMenuVtable = 215210;
 constexpr std::uint64_t kAlchemyMenuUserEvent = 51377;
 constexpr std::size_t kUserEventSlot = 0x28;
 constexpr std::uint64_t kUserEventsSingleton = 402638;
+
+// The test runner's `press` (harness only; AE ids, as tools/live/attack_button.py): the input event source
+// POINTER, whose sinks (PlayerControls, MenuControls, SKSE's) are a BSTArray at +0 (data) with its count at
+// +0x10; each sink's ProcessEvent is vtable slot 1, (sink, InputEvent* const*, source). A ButtonEvent: device
+// +0x8, type +0xC (0 button), next +0x10, user event +0x18 (BSFixedString), id code +0x20, value +0x28, held
+// seconds +0x2c; its vtable is found by RTTI name.
+// See: docs/commentary/headless_testing.md#attack-button
+constexpr std::uint64_t kInputEventSource = 402776;
+// Forward held is Auto-Move on: the input sink zeroes the movement axes each frame and a held key sends its event
+// every frame, but the runner ticks every 33 ms (a rope climbed 6 units in 8 s, rg-62). The PlayerControls
+// singleton POINTER (400864) and PlayerControlsData.autoMove (+0x48; see morrowind/plugin/ids.h).
+constexpr std::uint64_t kPlayerControlsSingleton = 400864;
+constexpr std::size_t kOffPlayerControlsAutoMove = 0x48;
+constexpr std::size_t kOffSinkCount = 0x10;
+constexpr std::size_t kProcessEventSlot = 1;
 constexpr std::size_t kOffUserEventCraft = 0x300;
 
 // Vanilla CraftingAlchemyWorkbench (Skyrim.esm 000BAD0C), WBDT 05 10: bench
@@ -256,6 +285,10 @@ constexpr std::size_t kOffEffectBaseCost = 0x6c;
 
 // The registered menu names the apparatus closes and opens.
 constexpr const char* kInventoryMenuName = "InventoryMenu";
+// The other menus SkyUI draws item lists in (item_icons.cpp).
+constexpr const char* kContainerMenuName = "ContainerMenu";
+constexpr const char* kBarterMenuName = "BarterMenu";
+constexpr const char* kGiftMenuName = "GiftMenu";
 constexpr const char* kCraftingMenuName = "Crafting Menu";
 
 // Debug.Notification(string) (0xa07340), global, the callback stored beside
@@ -334,8 +367,8 @@ constexpr std::size_t kOffItemHasInfo = 0x10;
 constexpr std::size_t kOffItemInfo = 0x30;
 constexpr std::size_t kOffItemNoChoices = 0x48;
 constexpr std::uint64_t kInfoChoices = 25659;
-// The in-dialogue idle countdown on an actor's AIProcess (actor +0xF8): 39301 reads it, 39302 adds to it
-// (1.6.1170 0x6e0a00 / 0x6e0a20, both on process +0x10 -> +0x340). The engine fills it from
+// The in-dialogue idle countdown on an actor's AIProcess (actor +0xF8, +0xF0 before AE: ActorField): 39301 reads
+// it, 39302 adds to it (1.6.1170 0x6e0a00 / 0x6e0a20, both on process +0x10 -> +0x340). The engine fills it from
 // fAIInDialogueModewithPlayerTimer when a conversation starts (0x66085e) and on each new topic (0x67a307), and
 // the conversation ends when it runs out.
 constexpr std::size_t kOffActorProcess = 0xf8;
@@ -383,6 +416,12 @@ constexpr const char* kDialogueCancelPath = "_root.DialogueMenu_mc.onCancelPress
 constexpr const char* kMessageBoxMenuName = "MessageBoxMenu";
 constexpr const char* kLoadingMenuName = "Loading Menu";
 constexpr const char* kTutorialMenuName = "Tutorial Menu";
+// `rest` (legacy/test_game.cpp), as the Morrowind runtime's ids.h: the Sleep/Wait menu toggle (0x95e0d0;
+// `sleeping` false is the Wait key's call), then the hours slider and OK the menu's own movie reads.
+constexpr std::uint64_t kToggleSleepWaitMenu = 52490;
+constexpr const char* kSleepWaitMenuName = "Sleep/Wait Menu";
+constexpr const char* kSleepHoursPath = "_root.SleepWaitMenu_mc.HoursSlider.value";
+constexpr const char* kSleepOkPath = "_root.SleepWaitMenu_mc.onOKPress";
 
 // SubtitleManager::AddSubtitle(manager, TESObjectREFR* speaker, const char*
 // text, bool force) (0x96cb00, 0x90d8c0 on 1.6.659): where every spoken line
@@ -407,6 +446,9 @@ constexpr std::uint64_t kRefPlaceAtMe = 56203;
 constexpr std::uint64_t kRefDelete = 56154;
 // ObjectReference.MoveTo(target, xOffset, yOffset, zOffset, matchRotation): `approach`.
 constexpr std::uint64_t kRefMoveTo = 56199;
+// Actor.StartSneaking(): `sneak`. It acts only for the player (the console's SetForceSneak flag sneaks an NPC,
+// never the player). Registration callback RVA 0x9eb800 on 1.6.1170 (papyrus_native_locate.py StartSneaking).
+constexpr std::uint64_t kActorStartSneaking = 54778;
 constexpr std::uint32_t kXMarker = 0x3B;
 
 // SetNoRumors (no_rumors.cpp), as the engine's own script command does it (1.6.1170 0x3585a0): when the value
@@ -422,8 +464,29 @@ constexpr std::uint32_t kActorBaseNoRumors = 0x2000;
 constexpr std::size_t kVtAddChange = 10;
 constexpr std::uint32_t kChangeNoRumors = 0x80000000;
 
-// The runtime whose class and birthsign menus a converted chargen asks for
-// (TES4_Chargen.Ask), and which exports `TESTestPick` for the runner.
-constexpr const char* kMorrowindRuntimeDll = "MorrowindRuntime.dll";
+// ---------------------------------------------------------------------------
+// Low-process movement queue (legacy/movement_queue.cpp,
+// docs/commentary/tes_runtime_movement_queue.md#pool-overflow-deadlock)
+// ---------------------------------------------------------------------------
+
+// ProcessLists::QueueMovementUpdate(lists, Actor*) (1.6.1170 0x768db0): takes a node from the 1024-node pool
+// (PoolPop 41507 on kMovementPool), stores the actor's handle (37476) in it and pushes it on kMovementQueue
+// (QueuePush 41497); with the pool empty it runs the actor's MovementControllerNPC drain (41717 on *37792)
+// inline. Called (`call rel32`) by the low-process actor updates 37347 (+0x4dc) and 37351 (+0xfa).
+constexpr std::uint64_t kQueueMovementUpdate = 41298;
+constexpr std::uint64_t kMovementPoolPop = 41507;
+constexpr std::uint64_t kMovementQueuePush = 41497;
+constexpr std::uint64_t kMovementPool = 404452;
+constexpr std::uint64_t kMovementQueue = 404447;
+constexpr std::uint64_t kActorGetHandle = 37476;
+constexpr std::uint64_t kActorMovementController = 37792;
+constexpr std::uint64_t kMovementControllerDrain = 41717;
+// ProcessLists::UpdateNonHighActors (0x768ed0): runs the low-list helper jobs, then drains kMovementQueue on the
+// main thread with no lock held. Called (`call rel32`) by 40445 (+0x3de) and 40485 (+0x141).
+constexpr std::uint64_t kUpdateNonHighActors = 41301;
+// The per-frame job table's "Low messages" entry (0x2011bd0: the job 0x6d2c30, then its name): the job that tail-calls
+// 41297 to drain kMovementQueue on a worker thread once the "Update low list helper" jobs are done. Measured live: 41297
+// runs about 60 times a second, every frame, while 41301 is the path the table's jobs do not take.
+constexpr std::uint64_t kLowMessagesJob = 380536;
 
 }  // namespace tesruntime::ids

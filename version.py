@@ -28,7 +28,8 @@ Both are tracked:
     on the tag -- which made master's VERSION permanently wrong and, worse,
     meant the whole scheme depended on a direct push and could not work for a
     PR merge.
-  * `.conversion_state.json` (repo root, gitignored) records the version that
+  * `.conversion_state.json` (beside the export and output folders: the repo root,
+    or beside TESRACT.exe; gitignored) records the version that
     last completed each pipeline step.  It is per-step and per-plugin because
     an upgrade that only touches meshes should not invalidate an Import the
     user ran an hour ago, and converting Nehrim should not mark Oblivion's
@@ -67,23 +68,37 @@ an empty list would tell a user with stale output that they are current.
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+from asset_convert.sources import source_registry
 from core.gui.config import GLOBAL_ACTIONS, STEPS
+from output_layout import DATA_ROOT
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 VERSION_FILE = SCRIPT_DIR / "VERSION"
-STATE_FILE   = SCRIPT_DIR / ".conversion_state.json"
+STATE_FILE   = DATA_ROOT / ".conversion_state.json"
+#: Where the source registry (imported mods, Data folders, each plugin's home) lives.
+EXPORT_DIR   = DATA_ROOT / "export"
+#: See: docs/commentary/version_upgrade_planning.md#saved-table
+TABLE_FILE   = DATA_ROOT / ".release_steps.json"
+#: Bumped when `steps_from_tag_message` reads checklists differently, so a table it saved is fetched again.
+TABLE_PARSER = 2
+#: {"<from>..<to>": [step labels]}: development stamps' commit ranges, each worked out once.
+COMMIT_STEPS_FILE = DATA_ROOT / ".commit_steps.json"
 
 # What VERSION reads in a working checkout, where the tree sits between tags.
 DEV_VERSION = "0.0-dev"
+#: A compiled development build's VERSION stamp: `_git_version`'s `<tag>+g<short sha>`.
+BUILD_STAMP = re.compile(r"\d+\.\d+\+g[0-9a-f]+")
 
 # ── Remote endpoints ────────────────────────────────────────────────────────
 # Where releases are published.  A source drop has no git remote to derive this
@@ -117,32 +132,20 @@ _UA = {"User-Agent": "tes4skyrim-update-check",
 # ---------------------------------------------------------------------------
 
 def _read_version_file() -> str | None:
-    """The release stamped into VERSION by `git archive`, or None.
+    """The version stamped into VERSION, or None for the `$Format:` placeholder or a `git archive` describe
+    string (`0.581-4-gaaef46e`, an untagged commit: DEV_VERSION is truer than its nearest tag).
 
-    VERSION is an `export-subst` template (`.gitattributes`).  In a real
-    checkout it still holds the raw `$Format:...$` placeholder, and in an
-    archive built from an UNTAGGED commit `%(describe:tags)` expands to a
-    describe string like `0.581-4-gaaef46e` rather than a bare tag.
-
-    Both are rejected here as "not a release stamp":
-
-      * The placeholder is not a version at all -- returning it would put
-        `$Format:%(describe:tags)$` in the title bar and make every comparison
-        fail.  `_git_version()` answers correctly for a checkout anyway.
-      * A describe string means the archive was cut from a commit that is not a
-        release.  `current_version` falls through to git (absent here) and then
-        to DEV_VERSION, which reads as a development build -- true, and better
-        than presenting an unreleased commit as its nearest tag.
+    Accepted: a bare release tag (`git archive` at a tag, or a release build) and BUILD_STAMP, the
+    `<tag>+g<sha>` a compiled development build stamps from `_git_version`, which has no `.git` to ask.
+    See: docs/commentary/core_gui.md#folder-build
     """
     try:
         text = VERSION_FILE.read_text(encoding="utf-8").strip()
     except OSError:
         return None
-    if not text or text.startswith("$Format:"):
+    if not text or text.startswith("$Format:") or not version_key(_base_tag(text)):
         return None
-    # Only a bare release tag counts; `_base_tag` strips describe suffixes, so
-    # a value that survives it unchanged is exactly a tag.
-    return text if text == _base_tag(text) and version_key(text) else None
+    return text if text == _base_tag(text) or BUILD_STAMP.fullmatch(text) else None
 
 
 def _head_commit(git_dir: Path) -> str | None:
@@ -371,6 +374,22 @@ def _load_state() -> dict:
     return _lift_global_steps(state)
 
 
+#: (file stamp, parsed state) of the last read-only state read.
+_READ: list = [None, None]
+
+
+def _read_state() -> dict:
+    """The state for READING only (never mutate it): one parse is shared while the file's stamp is unchanged."""
+    try:
+        st = STATE_FILE.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    if _READ[0] != stamp:
+        _READ[1], _READ[0] = _load_state(), stamp
+    return _READ[1]
+
+
 def _lift_global_steps(state: dict) -> dict:
     """Move a legacy per-plugin record of a GLOBAL step to the shared key.
 
@@ -425,6 +444,43 @@ def _save_state(state: dict) -> None:
             pass
 
 
+def _raw_state() -> dict:
+    """The state file as written (not `_load_state`, which lifts global steps in memory); {} when unreadable."""
+    try:
+        with open(STATE_FILE, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def forget_step(step_key: str, plugins) -> int:
+    """Drop `step_key`'s record for each of `plugins`, so the step reads as owed; how many records it dropped."""
+    state = _raw_state()
+    steps = state.get("steps")
+    if not isinstance(steps, dict):
+        return 0
+    keys = {(group_key(p) if step_key in GROUP_STEPS else None) or _plugin_key(p) for p in plugins}
+    dropped = sum(1 for k in keys if isinstance(steps.get(k), dict) and steps[k].pop(step_key, None) is not None)
+    if dropped:
+        _save_state(state)
+    return dropped
+
+
+def forget_plugin(plugin: str) -> bool:
+    """Drop `plugin`'s step and source records, so it reads as never converted; True when it had any.
+
+    Only this plugin's two entries change.
+    """
+    state = _raw_state()
+    key = _plugin_key(plugin)
+    found = [section.pop(key) for section in (state.get("steps"), state.get("sources"))
+             if isinstance(section, dict) and key in section]
+    if found:
+        _save_state(state)
+    return bool(found)
+
+
 def record_step_run(step_key: str, plugin: str | None,
                     version: str | None = None,
                     data_path: str | None = None) -> None:
@@ -451,10 +507,7 @@ def record_step_run(step_key: str, plugin: str | None,
     if step_key in GLOBAL_STEPS:
         key = GLOBAL_PLUGIN_KEY
     else:
-        # A shared-asset step converts the whole mod's payload at once, so it
-        # is recorded against the MOD, falling back to the plugin when this is
-        # not an imported mod -- which is every game-Data plugin.
-        key = _group_key(plugin) if step_key in GROUP_STEPS else None
+        key = group_key(plugin) if step_key in GROUP_STEPS else None
         key = key or _plugin_key(plugin)
     entry = steps.setdefault(key, {})
     entry[step_key] = version
@@ -468,7 +521,7 @@ def record_step_run(step_key: str, plugin: str | None,
 
 def source_path_for(plugin: str | None) -> str | None:
     """The TES4 data directory *plugin* was last converted from, if recorded."""
-    sources = _load_state().get("sources", {})
+    sources = _read_state().get("sources", {})
     if not isinstance(sources, dict):
         return None
     got = sources.get(_plugin_key(plugin))
@@ -476,10 +529,12 @@ def source_path_for(plugin: str | None) -> str | None:
 
 
 def _plugin_key(plugin: str | None) -> str:
-    # Case-insensitive: the GUI's combo and the CLI's -f differ in case for the
-    # same file often enough that keying on the raw string splits one plugin's
-    # history in two.
-    return (plugin or "").strip().lower() or "*"
+    """`plugin`'s state key: its output folder's name as read now, lowercased; "*" for none.
+
+    See: docs/commentary/asset_convert_mod_ingest.md#same-named-plugins
+    """
+    name = (plugin or "").strip()
+    return (name and source_registry.variant_folder(EXPORT_DIR, name) or name).lower() or "*"
 
 
 def _merge_newer(merged: dict, entry, keys) -> None:
@@ -518,17 +573,12 @@ def steps_run_at(plugin: str | None) -> dict[str, str]:
     two wins, so history recorded under the old scheme is not thrown away and
     does not make the step look stale again.
     """
-    steps = _load_state().get("steps", {})
+    steps = _read_state().get("steps", {})
     merged: dict[str, str] = {}
     got = steps.get(_plugin_key(plugin))
     if isinstance(got, dict):
         merged.update({k: v for k, v in got.items() if isinstance(v, str)})
-
-    # Shared-asset steps recorded against this plugin's MOD count for it: one
-    # conversion of the group payload covers every plugin that reads it, so
-    # running Meshes for one plugin of a resource pack must not leave its
-    # siblings looking like they still owe the step.
-    gkey = _group_key(plugin)
+    gkey = group_key(plugin)
     if gkey:
         _merge_newer(merged, steps.get(gkey), GROUP_STEPS)
         # History written before shared-asset steps were group-scoped sits
@@ -585,21 +635,26 @@ _STEP_LINE = re.compile(r"^\s*\[[xX ]\]\s*(.+?)\s*$")
 _CHECKLIST_HEADING = "Steps to re-run in the GUI:"
 
 
-def steps_from_tag_message(message: str) -> list[str]:
-    """The step labels checked off in an annotated tag's message.
+#: A checklist entry's step number, which a renumbering changes; the name after it does not.
+_STEP_NUMBER = re.compile(r"^\d+\.\s*")
 
-    The tag message is ALREADY the authoritative record -- release_notes.py
-    writes the same checklist into it that it prints in the release notes -- so
-    reading it back needs no published file, nothing committed, and nothing
-    kept in sync.  A tag cut by hand simply has no checklist, which reads as a
-    hole and selects everything.
+#: Names older releases' checklists used for steps renamed since (core/gui/config.py's history).
+_FORMER_NAMES = {"patch skyrim": "body slot patch", "convert ui": "convert oblivion ui"}
+
+
+def _step_name(label: str) -> str:
+    """`label` without its step number, lowercased: "8. Scripts" -> "scripts"."""
+    return _STEP_NUMBER.sub("", label).strip().lower()
+
+
+def steps_from_tag_message(message: str) -> list[str]:
+    """Today's labels, in run order, of the steps a tag's checklist ticks, matched by step name.
+
+    See: docs/commentary/version_upgrade_planning.md#checklists-match-by-name
     """
-    steps = [m.group(1) for line in message.splitlines()
-             if (m := _STEP_LINE.match(line))]
-    # Keep only labels we recognise, in run order, so a typo in a hand-written
-    # tag cannot inject a step key the GUI has no checkbox for.
-    known = [label for _key, label in STEP_KEYS]
-    return [label for label in known if label in steps]
+    names = {_step_name(m.group(1)) for line in message.splitlines() if (m := _STEP_LINE.match(line))}
+    names |= {_FORMER_NAMES[n] for n in names if n in _FORMER_NAMES}
+    return [label for _key, label in STEP_KEYS if _step_name(label) in names]
 
 
 def steps_table(timeout: int = 8, refresh: bool = False
@@ -624,6 +679,10 @@ def steps_table(timeout: int = 8, refresh: bool = False
     decides which explanation the user is given.
     """
     if _TABLE[0] is not None and not refresh:
+        return _TABLE[0]
+    saved = None if refresh else _saved_table()
+    if saved is not None:
+        _TABLE[0] = (saved, True)
         return _TABLE[0]
 
     table: dict[str, list[str]] = {}
@@ -653,7 +712,27 @@ def steps_table(timeout: int = 8, refresh: bool = False
         reachable = False
 
     _TABLE[0] = (table, reachable)
+    if table:
+        _save_table(table)
     return _TABLE[0]
+
+
+def _saved_table() -> dict | None:
+    """The saved table if this parser wrote it and it lists this build's release (releases never change), else None."""
+    try:
+        saved = json.loads(TABLE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    table = saved.get("table") if isinstance(saved, dict) and saved.get("parser") == TABLE_PARSER else None
+    return table if isinstance(table, dict) and _base_tag(current_version()) in table else None
+
+
+def _save_table(table: dict) -> None:
+    """Keep the table for the next start (a failed write only costs a fetch)."""
+    try:
+        TABLE_FILE.write_text(json.dumps({"parser": TABLE_PARSER, "table": table}, indent=1), encoding="utf-8")
+    except OSError:
+        pass
 
 
 
@@ -674,64 +753,35 @@ GLOBAL_STEPS: frozenset[str] = frozenset(k for k, *_rest in GLOBAL_ACTIONS)
 GLOBAL_PLUGIN_KEY = "*"
 
 
-# Steps that consume the SHARED asset tree of an imported mod. Plugins from one
-# archive read the same meshes/textures/sound/trees and write into one output
-# folder, so running "Meshes" for any one of them converts the payload for all
-# of them -- it is the same work over the same files, and re-running it for a
-# sibling would redo identical work and produce identical bytes.
-#
-# Recorded once per MOD (key "mod:<group_id>") rather than per plugin, exactly
-# as GLOBAL_STEPS is recorded once for the whole load order. Without this, a
-# three-plugin resource pack showed Meshes as still owed for two of its plugins
-# after it had already been converted.
-#
-# The record-driven steps are deliberately absent: export, import_, scripts and
-# creatures each read THAT plugin's own .txt dump and produce that plugin's own
-# ESM, so they remain per-plugin.
-#
-# "Sounds" is absent too, and it is the interesting case. Its non-voice half
-# (sound/fx/) really is shared, but VOICE is per plugin end to end: the source
-# tree is partitioned as `sound/voice/<plugin>/`, the output goes to
-# `Sound/Voice/<plugin>/`, FormIDs are shifted by THAT plugin's load-order
-# index, and the filename prefixes come from that plugin's own
-# `<esm>.voicemap.txt` / `.liptext.txt`. Marking it group-wide would tell the
-# user a sibling's voice lines were converted when they were never touched.
-GROUP_STEPS: frozenset[str] = frozenset({"extract", "meshes", "speedtrees"})
+#: Steps stamped once per added mod (docs/commentary/version_upgrade_planning.md#group-steps).
+GROUP_STEPS: frozenset[str] = frozenset({"meshes", "speedtrees"})
 
 
 def _group_siblings(plugin: str | None) -> list:
     """Other plugins sharing `plugin`'s imported-mod asset tree."""
     if not plugin:
         return []
-    try:
-        from asset_convert.sources import source_registry
-    except ImportError:
-        return []
-    try:
-        members = source_registry.group_members(SCRIPT_DIR / 'export', plugin)
-    except Exception:
-        return []
+    members = source_registry.group_members(EXPORT_DIR, plugin)
     return [n for n in members if _plugin_key(n) != _plugin_key(plugin)]
 
 
-def _group_key(plugin: str | None) -> str | None:
-    """`mod:<group_id>` when `plugin` belongs to an imported mod, else None.
+def first_of_each_mod(plugins) -> list:
+    """`plugins` less every later plugin of an added mod: a shared step (`GROUP_STEPS`) converts its one payload.
 
-    The registry lives in asset_convert, which version.py must not hard-depend
-    on -- it is imported by tools that never load the pipeline. An unavailable
-    registry simply means "no group", and the step falls back to per-plugin
-    recording, which is the pre-existing behaviour.
+    See: docs/commentary/version_upgrade_planning.md#group-steps
     """
-    if not plugin:
-        return None
-    try:
-        from asset_convert.sources import source_registry
-    except ImportError:
-        return None
-    try:
-        entry = source_registry.get(SCRIPT_DIR / 'export', plugin)
-    except Exception:
-        return None
+    seen, out = set(), []
+    for plugin in plugins:
+        mod = group_key(plugin)
+        if mod not in seen:
+            out.append(plugin)
+            seen.add(mod or plugin.lower())
+    return out
+
+
+def group_key(plugin: str | None) -> str | None:
+    """`mod:<group_id>` when `plugin` belongs to an imported mod, else None."""
+    entry = source_registry.get(EXPORT_DIR, plugin)
     if not entry:
         return None
     gid = entry.get("group_id")
@@ -742,25 +792,61 @@ def label_to_key(label: str) -> str | None:
     return _LABEL_TO_KEY.get(label)
 
 
-def steps_between(from_version: str, to_version: str) -> list[str] | None:
-    """Step labels owed by upgrading from_version -> to_version.
+@functools.cache
+def _commit_answers() -> dict:
+    """COMMIT_STEPS_FILE's saved answers, read once per run."""
+    return _read_json(COMMIT_STEPS_FILE)
 
-    Unions every table entry in (from, to] -- an upgrade that skips four
-    releases owes the union of all four, not just the newest one's steps.
 
-    Returns None when the table cannot answer honestly: an unreachable or
-    missing table, or a gap where some intervening version has no entry.  None
-    means "unknown", which the caller must render as "re-run everything" rather
-    than "nothing" -- a silent empty list would tell the user their stale output
-    is current.
+def _remember(key: str, work):
+    """The saved answer for `key`, else `work()` saved to COMMIT_STEPS_FILE (None is never saved)."""
+    saved = _commit_answers()
+    if key not in saved:
+        value = work()
+        if value is None:
+            return None
+        saved[key] = value
+        COMMIT_STEPS_FILE.write_text(json.dumps(saved, indent=1), encoding="utf-8")
+    return saved[key]
 
-    NETWORK CALL (via `steps_table` / `steps_for_tag`) -- never invoke this on
-    the UI thread.
 
-    Only the tags INSIDE the range have their message fetched.  Reading all of
-    them cost one request per tag and the anonymous API allows 60 an hour, so a
-    single refresh exhausted the quota and everything afterwards got a 429.
+def _read_json(path: Path) -> dict:
+    """`path`'s JSON object; {} when it is missing or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+@functools.cache
+def commit_steps(from_version: str, to_version: str) -> list[str] | None:
+    """Steps owed from development build `from_version`, judged as run at the first release holding its commit
+    (its uncommitted edits shipped there); nothing when no release holds it yet; None without git history.
+
+    Imports release_notes here: it imports this module (STEP_KEYS).
+    See: docs/commentary/version_upgrade_planning.md#development-builds
     """
+    from tools.release import release_notes as notes
+    sha = from_version.partition("+g")[2]
+    try:
+        first = _remember(f"first:{sha}", lambda: notes.first_release_containing(sha))
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    return steps_between(first, to_version) if first else []
+
+
+def steps_between(from_version: str, to_version: str) -> list[str] | None:
+    """Step labels owed by upgrading from_version -> to_version: a development stamp's by `commit_steps`,
+    else the union of every release table entry in (from, to].
+
+    None means unknown (no table, or a release in the range missing from it); callers re-run everything.
+    NETWORK CALL -- never on the UI thread.
+    See: docs/commentary/version_upgrade_planning.md#development-builds
+    """
+    exact = commit_steps(from_version, to_version) if BUILD_STAMP.fullmatch(from_version) else None
+    if exact is not None:
+        return exact
     lo, hi = version_key(from_version), version_key(to_version)
     if not lo or not hi or lo >= hi:
         return []
@@ -770,7 +856,6 @@ def steps_between(from_version: str, to_version: str) -> list[str] | None:
         return None
 
     covered = {v: k for v in table if (k := version_key(v))}
-    # Every release in the range must be present, or the union has a hole.
     in_range = {v: k for v, k in covered.items() if lo < k <= hi}
     if not in_range or max(in_range.values()) != hi:
         return None

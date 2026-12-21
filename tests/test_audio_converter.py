@@ -13,10 +13,10 @@ from pathlib import Path
 import pytest
 
 from asset_convert.audio.audio_converter import (
-    FONIX_MUTEX_NAME,
     VOICE_FILENAME_RE,
+    VOICE_OUTPUT_VERSION,
+    VOICE_VERSION_SUFFIX,
     _resolve_voice_type,
-    build_lipgen_pool,
     convert_file_to_xwm,
     convert_sounds,
     find_ffmpeg,
@@ -26,9 +26,12 @@ from asset_convert.audio.audio_converter import (
     organize_voice_files,
     pack_fuz,
 )
+from asset_convert.audio.lip_convert import skyrim_lip
+from asset_convert.audio.lipgen import FONIX_MUTEX_NAME, LipWorker, build_lipgen_pool
 from asset_convert.audio.voice_races import load_race_voices
+from asset_convert.sources import output_files
 from asset_convert.game_paths import namespace_for
-from output_layout import record_dir
+from output_layout import LIPTEXT_SUFFIX, ledger_file, plugin_ledger_file, record_dir
 from script_convert import say_durations
 
 # ---------------------------------------------------------------------------
@@ -249,7 +252,7 @@ def test_load_lip_text_roundtrip(tmp_path):
              (0x123456, 1): 'Plain line.'}
     out_base = str(tmp_path / 'Test.esm')
     _write_lip_text(out_base, texts)
-    loaded = load_lip_text(out_base + '.liptext.txt')
+    loaded = load_lip_text(plugin_ledger_file(out_base, LIPTEXT_SUFFIX))
     assert loaded == texts
 
 
@@ -262,7 +265,7 @@ def test_convert_to_fuz_with_lip(tmp_path):
     src = _make_wav(tmp_path / 'test.wav', duration_s=0.5)
     dst = tmp_path / 'test.fuz'
     ok = convert_file_to_xwm(src, dst, FFMPEG, xwmaencode=XWMAENCODE,
-                             lipgenerator=LIPGENERATOR,
+                             lipgen=LipWorker(LIPGENERATOR, looping=False),
                              lip_text='Hello there, traveler.')
     assert ok
     assert dst.is_file()
@@ -282,7 +285,7 @@ def test_convert_to_fuz_without_lipgen_falls_back_to_xwm(tmp_path):
     src = _make_wav(tmp_path / 'test.wav')
     dst = tmp_path / 'test.fuz'
     ok = convert_file_to_xwm(src, dst, FFMPEG, xwmaencode=XWMAENCODE,
-                             lipgenerator=None, lip_text='Some text')
+                             lipgen=None, lip_text='Some text')
     assert ok
     assert not dst.exists()
     assert (tmp_path / 'test.xwm').is_file()
@@ -318,6 +321,26 @@ def test_organize_voice_files_generates_fuz(tmp_path):
         'untranscribed line should stay .xwm'
 
 
+@needs_ffmpeg
+@needs_xwmaencode
+def test_organize_voice_files_converts_the_source_lip(tmp_path):
+    """A line shipped with its own .lip becomes a .fuz carrying that track converted, with no transcript;
+    the .lip itself is not counted as an unrecognised name."""
+    plugin = 'Test.esm'
+    voice_src = tmp_path / 'extract' / 'sound' / 'voice' / plugin / 'Nord' / 'M'
+    _make_wav(voice_src / 'hello_0000a1b2_1.wav', duration_s=0.5)
+    payload = struct.pack('<Ii', 1, -2) + struct.pack('<33f', *([0.25] * 33))
+    (voice_src / 'hello_0000a1b2_1.lip').write_bytes(struct.pack('<III', 1, len(payload) + 16, 0) + payload)
+
+    result = organize_voice_files(
+        source_dir=str(tmp_path / 'extract'), dest_dir=str(tmp_path / 'output'),
+        plugin_name=plugin, convert_audio=True, ffmpeg_path=FFMPEG, lipgenerator_path='')
+    assert (result['errors'], result['organized'], result['no_match']) == (0, 1, 0)
+    fuz = (tmp_path / 'output' / 'sound' / 'Voice' / plugin / 'TES4MaleNord' / 'hello_0000a1b2_1.fuz').read_bytes()
+    lip_size = struct.unpack_from('<I', fuz, 8)[0]
+    assert fuz[12:12 + lip_size] == skyrim_lip((voice_src / 'hello_0000a1b2_1.lip').read_bytes())
+
+
 # ---------------------------------------------------------------------------
 # build_lipgen_pool (Fonix mutex-rename parallelism)
 # ---------------------------------------------------------------------------
@@ -338,9 +361,10 @@ def test_build_lipgen_pool_patches_unique_mutex_names(tmp_path):
     exe = _make_fake_lipgen(tmp_path / 'src')
     pool = build_lipgen_pool(str(exe), tmp_path / 'pool', 4)
     assert len(pool) == 4
+    assert not any(w.looping for w in pool), 'only the known build gets the job loop'
     names = set()
-    for p in pool:
-        p = Path(p)
+    for w in pool:
+        p = Path(w.exe)
         data = p.read_bytes()
         assert FONIX_MUTEX_NAME not in data
         assert len(data) == exe.stat().st_size, 'patch must not change size'
@@ -358,13 +382,13 @@ def test_build_lipgen_pool_falls_back_when_mutex_missing(tmp_path):
     exe = d / 'LipGenerator.exe'
     exe.write_bytes(b'MZ some other tool entirely')
     (d / 'FonixData.cdf').write_bytes(b'CDFDATA')
-    assert build_lipgen_pool(str(exe), tmp_path / 'pool', 4) == [str(exe)]
+    assert [w.exe for w in build_lipgen_pool(str(exe), tmp_path / 'pool', 4)] == [str(exe)]
 
 
 def test_build_lipgen_pool_falls_back_on_multiple_occurrences(tmp_path):
     """Two occurrences of the mutex string = unknown layout, no blind patch."""
     exe = _make_fake_lipgen(tmp_path / 'src', mutex_count=2)
-    assert build_lipgen_pool(str(exe), tmp_path / 'pool', 4) == [str(exe)]
+    assert [w.exe for w in build_lipgen_pool(str(exe), tmp_path / 'pool', 4)] == [str(exe)]
 
 
 @needs_lipgenerator
@@ -373,8 +397,31 @@ def test_build_lipgen_pool_real_exe(tmp_path):
     so the pool builder must produce patched copies (not fall back)."""
     pool = build_lipgen_pool(LIPGENERATOR, tmp_path / 'pool', 2)
     assert len(pool) == 2
-    assert all(Path(p).is_file() for p in pool)
-    assert all(p != LIPGENERATOR for p in pool)
+    assert all(Path(w.exe).is_file() for w in pool)
+    assert all(w.exe != LIPGENERATOR for w in pool)
+
+
+@needs_ffmpeg
+@needs_lipgenerator
+def test_looping_lipgen_runs_jobs_in_one_process(tmp_path):
+    """The known build loops: three jobs, one of them too long for a stdin frame, each give a lip.
+
+    A frame within FRAME_MAX reuses the live process; the long one restarts it from argv.
+    """
+    worker = build_lipgen_pool(LIPGENERATOR, tmp_path / 'pool', 1)[0]
+    if not worker.looping:
+        pytest.skip('installed LipGenerator.exe is not the build LOOP_PATCH targets')
+    texts = ['Hello there, traveler.', 'Leave me be.', 'word ' * 900]
+    pids = []
+    try:
+        for i, text in enumerate(texts):
+            wav = _make_wav(tmp_path / f'job{i}' / 'voice.wav', duration_s=0.5)
+            assert worker.lip(wav, text), f'job {i} gave no lip'
+            pids.append(worker._loop.pid)
+    finally:
+        worker.close()
+    assert pids[0] == pids[1], 'a short frame must reuse the live process'
+    assert pids[2] != pids[1], 'a frame past FRAME_MAX restarts the process from argv'
 
 
 # ---------------------------------------------------------------------------
@@ -696,3 +743,81 @@ def test_organize_voice_files_missing_voice_dir(tmp_path):
         dest_dir=str(tmp_path / 'output'),
     )
     assert result['organized'] == 0
+
+
+@needs_ffmpeg
+@needs_xwmaencode
+def test_voice_lines_are_made_again_when_the_voice_version_changes(tmp_path):
+    """A line already in the output is kept while the ledger's voice version matches, and made again otherwise."""
+    plugin = 'Test.esm'
+    voice_src = tmp_path / 'extract' / 'sound' / 'voice' / plugin / 'Nord' / 'M'
+    _make_wav(voice_src / 'hello_0000a1b2_1.wav', duration_s=0.3)
+    run = dict(source_dir=str(tmp_path / 'extract'), dest_dir=str(tmp_path / 'output'), plugin_name=plugin,
+               convert_audio=True, ffmpeg_path=FFMPEG)
+    assert organize_voice_files(**run)['organized'] == 1
+    assert organize_voice_files(**run)['skipped'] == 1
+    version = ledger_file(tmp_path / 'output', plugin + VOICE_VERSION_SUFFIX)
+    version.write_text('1', encoding='utf-8')
+    again = organize_voice_files(**run)
+    assert (again['organized'], again['skipped']) == (1, 0)
+    assert version.read_text(encoding='utf-8') == str(VOICE_OUTPUT_VERSION)
+
+
+@needs_ffmpeg
+@needs_xwmaencode
+def test_voice_lines_written_straight_for_the_pack(tmp_path, monkeypatch):
+    """With the output folder packing straight, a line goes to the pending store, not loose, and reads back."""
+    plugin = 'Test.esm'
+    voice_src = tmp_path / 'extract' / 'sound' / 'voice' / plugin / 'Nord' / 'M'
+    _make_wav(voice_src / 'hello_0000a1b2_1.wav', duration_s=0.3)
+    monkeypatch.setenv(output_files.PENDING_ENV, str(tmp_path / 'output'))
+    try:
+        result = organize_voice_files(source_dir=str(tmp_path / 'extract'), dest_dir=str(tmp_path / 'output'),
+                                      plugin_name=plugin, convert_audio=True, ffmpeg_path=FFMPEG)
+        line = tmp_path / 'output' / 'sound' / 'Voice' / plugin / 'TES4MaleNord' / 'hello_0000a1b2_1.xwm'
+        assert result['organized'] == 1 and not line.is_file()
+        data = output_files.read_bytes(line)
+        assert data[:4] == b'RIFF' and data[8:12] == b'XWMA'
+    finally:
+        output_files.close_pending()
+        output_files.forget()
+
+
+def _export_line(extract: Path) -> None:
+    """Export records for one INFO 0000A1B2 of quest `Greet`, topic `Hello`."""
+    extract.mkdir(parents=True, exist_ok=True)
+    rec = '---RECORD_BEGIN---\n{}---RECORD_END---\n'
+    (extract / 'QUST.txt').write_text(rec.format('Signature=QUST\nFormID=00000001\nEditorID=Greet\n'))
+    (extract / 'DIAL.txt').write_text(rec.format('Signature=DIAL\nFormID=00000002\nEditorID=Hello\n'))
+    (extract / 'INFO.txt').write_text(rec.format(
+        'Signature=INFO\nFormID=0000A1B2\nParentDIAL=00000002\nQSTI.Quest=00000001\n'))
+
+
+def _organize_copies(extract: Path, out: Path, voice_map: dict) -> dict:
+    """organize_voice_files copying (no transcode) from `extract` to `out` with `voice_map`."""
+    return organize_voice_files(source_dir=str(extract), dest_dir=str(out), plugin_name='Test.esm',
+                                convert_audio=False, voice_map=voice_map)
+
+
+def test_the_take_named_after_the_lines_topic_wins(tmp_path):
+    """Of two takes of one line, the one named `<quest>_<topic>` as the engine names it is converted."""
+    extract = tmp_path / 'extract'
+    _export_line(extract)
+    folder = extract / 'sound' / 'voice' / 'Test.esm' / 'Nord' / 'M'
+    _make_wav(folder / 'greet_hello_0000a1b2_1.wav', duration_s=0.2)
+    _make_wav(folder / 'greet_aaoldtopic_0000a1b2_1.wav', duration_s=0.4)
+    _organize_copies(extract, tmp_path / 'output', {0xA1B2: 'new_prefix'})
+    out = tmp_path / 'output' / 'sound' / 'Voice' / 'Test.esm' / 'TES4MaleNord' / 'new_prefix_0000a1b2_1.wav'
+    assert out.read_bytes() == (folder / 'greet_hello_0000a1b2_1.wav').read_bytes()
+
+
+def test_a_voice_types_own_folder_beats_a_take_routed_from_another(tmp_path):
+    """A line routed to one voice type keeps that type's own folder's take over another race's."""
+    extract = tmp_path / 'extract'
+    _export_line(extract)
+    voice = extract / 'sound' / 'voice' / 'Test.esm'
+    _make_wav(voice / 'Nord' / 'M' / 'greet_hello_0000a1b2_1.wav', duration_s=0.2)
+    _make_wav(voice / 'Argonian' / 'M' / 'greet_hello_0000a1b2_1.wav', duration_s=0.4)
+    _organize_copies(extract, tmp_path / 'output', {0xA1B2: ('new_prefix', ['TES4MaleNord'])})
+    out = tmp_path / 'output' / 'sound' / 'Voice' / 'Test.esm' / 'TES4MaleNord' / 'new_prefix_0000a1b2_1.wav'
+    assert out.read_bytes() == (voice / 'Nord' / 'M' / 'greet_hello_0000a1b2_1.wav').read_bytes()

@@ -9,7 +9,11 @@ See: docs/commentary/tes4_export_falloutnv.md#marker-base-objects
 See: docs/commentary/tes4_export_falloutnv.md#child-worldspaces
 """
 
-from .common import get_float, get_int
+import os
+import struct
+
+from ..base.writer import pack_subrecord
+from .common import get_float, get_formid, get_int
 
 _XMARKER = 0x0000003B
 _XMARKER_HEADING = 0x00000034
@@ -30,10 +34,42 @@ FALLOUT_ONLY_SIGS = ('NAVM', 'TERM', 'MSTT', 'IDLM', 'PWAT', 'CCRD', 'REPU')
 #: True while converting an FO3/FNV source; set once per plugin at import start.
 _IS_FALLOUT_SOURCE = []
 
+#: Skyrim's lock level per TERM difficulty: Very Easy..Very Hard (GetLockLevel's bands), then 5 Requires Key.
+_TERMINAL_LOCK_LEVELS = (1, 25, 50, 75, 100, 255)
+
+#: TERM DNAM flag Unlocked.
+_TERMINAL_UNLOCKED = 0x02
+
+#: Locked menu TERM FormID (export text) -> the Skyrim lock level its placements start at; set per plugin.
+_TERMINAL_LOCKS = {}
+
+
+def register_terminal_locks(records) -> int:
+    """Index every locked TERM with a menu, masters' included, by FormID; the count.
+
+    See: docs/commentary/tes_runtime_terminals.md#lock-on-the-hud
+    """
+    _TERMINAL_LOCKS.clear()
+    for rec in records:
+        if get_int(rec, 'ItemCount') and not get_int(rec, 'DNAM.Flags') & _TERMINAL_UNLOCKED:
+            difficulty = min(max(get_int(rec, 'DNAM.Difficulty'), 0), len(_TERMINAL_LOCK_LEVELS) - 1)
+            _TERMINAL_LOCKS[rec['FormID'].upper()] = _TERMINAL_LOCK_LEVELS[difficulty]
+    return len(_TERMINAL_LOCKS)
+
+
+def terminal_lock_level(base_fid: str) -> int:
+    """The Skyrim lock level a placement of this base starts locked at; -1 when it is no locked terminal."""
+    return _TERMINAL_LOCKS.get((base_fid or '').upper(), -1)
+
 
 def is_fallout_export(by_type: dict) -> bool:
     """True when these exported records came from FO3/FNV."""
     return any(by_type.get(sig) for sig in FALLOUT_ONLY_SIGS)
+
+
+def is_fallout_export_dir(folder) -> bool:
+    """True when an export folder holds FO3/FNV records (a file of a type only Fallout has)."""
+    return any(os.path.isfile(os.path.join(folder, f'{sig}.txt')) for sig in FALLOUT_ONLY_SIGS)
 
 
 def register_fallout_source(by_type: dict):
@@ -69,6 +105,23 @@ def parent_use_flags(rec: dict):
     """
     flags = get_int(rec, 'PNAM.Flags', None)
     return None if flags is None else flags & TES5_PARENT_USE_MASK
+
+
+def activate_parent_subrecords(rec: dict) -> bytes:
+    """XAPD, then one XAPR per parent sorted by FormID; b'' for a reference with none.
+
+    FO3/FNV and Skyrim share the layout: activating a parent also activates
+    this reference after the delay (CG04's wall-panel switch opens its door).
+    See: docs/commentary/tes4_export_falloutnv.md#activate-parents
+    """
+    parents, i = [], 0
+    while rec.get(f'XAPR[{i}].Ref'):
+        parents.append((get_formid(rec, f'XAPR[{i}].Ref'), float(rec.get(f'XAPR[{i}].Delay') or 0)))
+        i += 1
+    if not parents:
+        return b''
+    out = pack_subrecord('XAPD', struct.pack('<B', int(rec.get('XAPD.ParentActivateOnly') or 0)))
+    return out + b''.join(pack_subrecord('XAPR', struct.pack('<If', fid, delay)) for fid, delay in sorted(parents))
 
 
 def world_map_offset(rec: dict) -> tuple:

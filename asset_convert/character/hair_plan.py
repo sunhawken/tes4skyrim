@@ -15,8 +15,9 @@ from collections import Counter, namedtuple
 from functools import lru_cache
 
 from core.plugin_masters import master_dirs
-from asset_convert.character.head_fit import OB_HEAD_MESH, fit_race_for_hair
+from asset_convert.character.race_packs import OB_HEAD_MESH, fit_race_for_hair
 from asset_convert.game_paths import current_namespace
+from asset_convert.sources import source_files
 from output_layout import assets_for
 from tes5_import.base.equivalents import TES4_RACE_FID_TO_EDID
 from tes5_import.base.race_lookup import stand_ins
@@ -127,7 +128,7 @@ def source_tri_exists(export_dir, model: str) -> bool:
     if not rel or not export_dir:
         return False
     src = os.path.join(str(assets_for(export_dir)), 'meshes', *rel.split('/'))
-    return os.path.isfile(os.path.splitext(src)[0] + '.tri')
+    return source_files.exists(os.path.splitext(src)[0] + '.tri')
 
 
 # ---------------------------------------------------------------------------
@@ -271,7 +272,7 @@ def source_heads(races: dict) -> dict:
         if counts:
             d, rel = counts.most_common(1)[0][0]
             path = os.path.join(str(assets_for(d)), 'meshes', *rel.split('/'))
-            if rel != FIT_HEAD and os.path.isfile(path):
+            if rel != FIT_HEAD and source_files.exists(path):
                 out[female] = path
     return out
 
@@ -333,6 +334,12 @@ def _plan(export_dir: str) -> Plan:
             entry['master_variants'] = first['variants'] if first else set()
             entry['variants'] = wanted - entry['master_variants']
     return Plan(hairs, source_heads(races))
+
+
+def plugin_source_heads(export_dir) -> dict:
+    """`source_heads` of the races the plugin exported at `export_dir` and its masters define."""
+    d = os.path.normcase(os.path.abspath(str(export_dir)))
+    return source_heads(race_table(master_dirs(d) + [d]))
 
 
 def build_plan(export_dir) -> Plan:

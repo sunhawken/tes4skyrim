@@ -32,6 +32,8 @@ class ScriptContext:
     var_renames: dict = field(default_factory=dict)
     #: Lowercased `ref` variable -> the ONE traceable command it is assigned (symbols.assignment_sources).
     ref_sources: dict = field(default_factory=dict)
+    #: Lowercased `ref` variables tested against a declared ObjectReference; never promoted to Actor.
+    object_refs: set = field(default_factory=set)
     #: OBSE `array_var` declarations; a read of one is inert.
     obse_arrays: set = field(default_factory=set)
     #: Lowercased OBSE user-function parameter names.
@@ -65,6 +67,10 @@ class ScriptContext:
     quest_delay: float = 0.0
     #: Every record the script is attached to is a BOOK, so its OnActivate means "read".
     on_book: bool = False
+    #: The script sits on an inventory item (constants.CARRIED_SIGNATURES), so its poll also runs while carried.
+    on_item: bool = False
+    #: A record the script sits on is a known non-actor, so it binds only as an ObjectReference.
+    on_object: bool = False
 
     # --- Emission bookkeeping ----------------------------------------------
     #: Quest -> latch variable, for stage timers.  Per-script: a latch

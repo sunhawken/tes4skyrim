@@ -7,14 +7,12 @@ masks, flip-book atlases and the UV-transform controllers that drive them.
 See: docs/commentary/asset_convert_shader.md
 """
 
-from asset_convert.game_paths import (current_namespace, find_nocase,
+from asset_convert.game_paths import (HYBRID_NAMESPACE, current_namespace, find_nocase,
                                       folder_names)
 import os
 import time
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 from asset_convert.nif import flipbook
 from asset_convert.nif.nif_flags import (TT_SCALE_U, TT_SCALE_V,
@@ -22,11 +20,12 @@ from asset_convert.nif.nif_flags import (TT_SCALE_U, TT_SCALE_V,
                                          TT_TRANSLATE_V)
 from asset_convert.nif.sequences import (MATERIAL_COLOR_EMISSIVE,
                                          TEX_TRANSFORM_VARS)
-from asset_convert.nif.tex_paths import (bs_pp_texture_slots, full_res_twin,
+from asset_convert.nif.tex_paths import (bs_pp_texture_slots, full_res_twin, lowres_twin,
                                          path_bytes, path_text,
                                          rewrite_tex_path, top_level_twin)
 from asset_convert.nif.uv_transform import base_map, expand_harvested
 from asset_convert.sources import base_plugins as _base_plugins
+from asset_convert.sources import source_files
 from asset_convert.texture import landscape_normals, parallax, spec_mask
 
 #: Written by convert.py, read by the census tools.
@@ -46,6 +45,27 @@ ALPHA_DST_SHIFT = 5
 
 #: Destination blend GL_ONE, i.e. additive. See: docs/commentary/asset_convert_shader.md#fx-shader-discriminator
 ALPHA_DST_ONE = 0
+
+#: NiAlphaProperty.flags bits 0-8: blend enable and its source and destination factors.
+BLEND_BITS = 0x01FF
+
+#: Blending on, source SRC_ALPHA (6), destination INV_SRC_ALPHA (7): a texel at alpha 0 adds nothing.
+SOURCE_ALPHA_BLEND = 0x00ED
+
+#: NiAlphaProperty.flags bits 10-12: the alpha test's comparison function.
+TEST_FUNC_BITS = 0x1C00
+
+#: The GREATER test function every vanilla Skyrim alpha test uses.
+TEST_GREATER = 0x1000
+
+#: Vanilla's plant cut-out test threshold, as our SpeedTree leaves and LOD billboards use.
+CUTOUT_THRESHOLD = 128
+
+#: `parallax.classify_alpha` verdicts for a cut-out mask: hard-edged or soft-edged.
+_MASK_KINDS = ('binary', 'bimodal')
+
+#: Per-mesh stats key: the source is a Morrowind NIF, whose engine never derives a `<diffuse>_g` glow map.
+MORROWIND_SOURCE = '_morrowind_source'
 
 #: Depth over which a soft FX quad fades. See: docs/commentary/asset_convert_shader.md#soft-particle-fade
 _SOFT_FALLOFF_DEPTH = 100.0
@@ -131,35 +151,27 @@ def resolve_source_texture(tex_rel, src_nif_path, fallback_roots=()):
 
     Maps textures\\tes4\\fire\\x\\y.dds back to
     export/<esm>/textures/fire/x/y.dds beside the source mesh tree, falling
-    back to the master's roots. Each tree is tried exactly, then ignoring case.
+    back to the master's roots. Each tree is tried exactly, then ignoring case. A mesh outside any
+    `meshes` tree (worn armor assembled in a temp folder) has no own tree and uses the fallback roots.
     See: docs/commentary/asset_convert_shader.md#texture-fallback-roots
     """
     if not src_nif_path:
         return None
     norm = src_nif_path.replace('/', os.sep).replace('\\', os.sep)
-    key = os.sep + 'meshes' + os.sep
-    i = norm.lower().rfind(key)
-    if i < 0:
-        return None
-    tex_root = norm[:i] + os.sep + 'textures' + os.sep
+    i = norm.lower().rfind(os.sep + 'meshes' + os.sep)
     rel = tex_rel.replace('/', '\\')
     low = rel.lower()
     for prefix in ('textures\\' + current_namespace() + '\\',
-                   'textures\\'):
+                   'textures\\' + HYBRID_NAMESPACE + '\\', 'textures\\'):
         if low.startswith(prefix):
             rel = rel[len(prefix):]
             break
-    cand = tex_root + rel.replace('\\', os.sep)
-    if os.path.isfile(cand):
-        return cand
-    cand = find_nocase(norm[:i + 1], 'textures', rel, listing=_source_listing)
-    if cand:
-        return str(cand)
-    for root in (fallback_roots or ()):
-        cand = os.path.join(root, rel.replace('\\', os.sep))
-        if os.path.isfile(cand):
+    trees = [(norm[:i + 1], 'textures')] if i >= 0 else []
+    for base, *parts in trees + [(root,) for root in fallback_roots or ()]:
+        cand = os.path.join(base, *parts, rel.replace('\\', os.sep))
+        if source_files.exists(cand):
             return cand
-        cand = find_nocase(root, rel, listing=_source_listing)
+        cand = find_nocase(base, *parts, rel, listing=_source_listing)
         if cand:
             return str(cand)
     return None
@@ -387,13 +399,23 @@ def _classify_alpha(src):
     info = _PARALLAX_ALPHA_CACHE.get(key)
     if info is None:
         try:
-            with open(src, 'rb') as f:
-                raw = f.read()
+            raw = source_files.read_bytes(src)
         except OSError:
             raw = b''
-        info = parallax.classify_alpha(raw)
+        info =parallax.classify_alpha(raw)
         _PARALLAX_ALPHA_CACHE[key] = info
     return info
+
+
+def is_cutout_mask(diffuse_rel, stats) -> bool:
+    """Whether the diffuse's source alpha is a cut-out mask; False when it cannot be found or read.
+
+    See: docs/commentary/asset_convert_shader.md#blend-only-depth
+    """
+    if not diffuse_rel or stats is None:
+        return False
+    src = resolve_source_texture(diffuse_rel, stats.get('_src_path', ''), stats.get('_tex_fallback', ()))
+    return src is not None and _classify_alpha(src).kind in _MASK_KINDS
 
 
 def _plan_parallax(diffuse_rel, stats):
@@ -435,7 +457,8 @@ def _normal_exists(normal_rel, stats):
 
 def resolve_texture(tex, stats):
     """The path the game finds for rewritten `tex`: itself when its source exists, else a 'lowres' texture's
-    full-res twin, else the same file name at the top of the namespace when that exists (the engine's fallback).
+    full-res twin, else a full-res texture's existing 'lowres' copy, else the same file name at the top of
+    the namespace when that exists (the engine's fallback).
 
     See: docs/commentary/asset_convert_shader.md#lowres-textures
     See: docs/commentary/asset_convert_shader.md#top-level-texture-fallback
@@ -445,8 +468,10 @@ def resolve_texture(tex, stats):
     twin = full_res_twin(tex)
     if twin is not None:
         return twin
-    top = top_level_twin(tex)
-    return top if _normal_exists(top, stats) else tex
+    for cand in (lowres_twin(tex), top_level_twin(tex)):
+        if cand and _normal_exists(cand, stats):
+            return cand
+    return tex
 
 
 def _resolve_map_for(diffuse, suffix, stats):
@@ -493,11 +518,10 @@ def has_spec_mask(normal_rel, stats):
     kind = _SPEC_MASK_CACHE.get(key)
     if kind is None:
         try:
-            with open(src, 'rb') as f:
-                raw = f.read()
+            raw = source_files.read_bytes(src)
         except OSError:
             raw = b''
-        kind = spec_mask.classify_bytes(raw)
+        kind =spec_mask.classify_bytes(raw)
         _SPEC_MASK_CACHE[key] = kind
     stats[f'spec_{kind}'] = stats.get(f'spec_{kind}', 0) + 1
     return kind == 'mask'
@@ -509,10 +533,11 @@ def _is_lod_tier_mesh(src_path) -> bool:
     return stem.endswith(_LOD_TIER_SUFFIXES)
 
 
-def _glow_map_for(glow_path, tex_set, stats):
-    """The glow texture for a shape: the authored path, else the derived one.
+def _glow_map_for(glow_path, tex_set, stats, derive):
+    """The glow texture for a shape: the authored path, else (when `derive`) the `<diffuse>_g` one.
 
     Counts a derivation, and counts an authored path that resolves nowhere.
+    See: docs/commentary/asset_convert_shader.md#glow-shader
     """
     if glow_path:
         named = resolve_texture(rewrite_tex_path(glow_path), stats)
@@ -520,7 +545,7 @@ def _glow_map_for(glow_path, tex_set, stats):
             return named
     diffuse = path_text(tex_set.textures[0])
     rel = None
-    if diffuse and diffuse != path_text(DEFAULT_DIFFUSE_TEXTURE):
+    if derive and diffuse and diffuse != path_text(DEFAULT_DIFFUSE_TEXTURE):
         rel = _resolve_map_for(diffuse, '_g', stats)
     if rel is not None and not glow_path:
         stats['glow_derived'] = stats.get('glow_derived', 0) + 1
@@ -529,15 +554,15 @@ def _glow_map_for(glow_path, tex_set, stats):
     return rel
 
 
-def apply_glow(shader, tex_set, glow_path, stats):
-    """Give a shape Skyrim's GLOW shader when Oblivion had a glow map for it.
+def apply_glow(shader, tex_set, glow_path, stats, derive=True):
+    """Give a shape Skyrim's GLOW shader when its source had a glow map; `derive` allows the `_g` name rule.
 
     True when the shape became a glow shape, which BLOCKS parallax.
     See: docs/commentary/asset_convert_shader.md#glow-shader
     """
     if stats is None:
         return False
-    rel = _glow_map_for(glow_path, tex_set, stats)
+    rel = _glow_map_for(glow_path, tex_set, stats, derive)
     if rel is None:
         return False
 
@@ -674,7 +699,8 @@ class _ShaderInputs:
                  'alpha_prop', 'tex_apply_mode', 'emissive_r', 'emissive_g',
                  'emissive_b', 'material_alpha', 'emissive_animated',
                  'vertex_lighting_mode', 'flip_ctrl', 'tex_transforms',
-                 'shader_declared_unlit', 'is_refraction', 'base_map')
+                 'shader_declared_unlit', 'is_refraction', 'refraction_strength', 'base_map', 'clamp_mode',
+                 'is_water')
 
     def __init__(self, tex_transforms):
         """Start from the no-properties defaults, carrying the UV transforms in."""
@@ -694,7 +720,10 @@ class _ShaderInputs:
         self.tex_transforms = tex_transforms
         self.shader_declared_unlit = False
         self.is_refraction = False
+        self.refraction_strength = None
         self.base_map = None
+        self.clamp_mode = None
+        self.is_water = False
 
 
 def _harvest_texturing(prop, out):
@@ -717,7 +746,22 @@ def _harvest_material(prop, out):
     out.material_alpha = prop.alpha
     out.emissive_animated = _has_emissive_animation(prop)
     name = bytes(prop.name).rstrip(b'\x00').decode('latin-1', 'replace')
-    out.is_refraction = name.lower() == REFRACTION_MATERIAL
+    out.is_refraction = out.is_refraction or name.lower() == REFRACTION_MATERIAL
+
+
+def _harvest_pp_lighting(prop, out):
+    """Fold one FO3/FNV BSShaderPPLightingProperty's texture slots and authored refraction in.
+
+    See: docs/commentary/asset_convert_shader.md#fallout-refraction
+    """
+    diffuse, normal, glow = bs_pp_texture_slots(prop)
+    out.diffuse_path = diffuse
+    out.authored_normal = normal
+    out.glow_path = glow or out.glow_path
+    out.clamp_mode = int(prop.texture_clamp_mode)
+    if prop.shader_flags.sf_refraction:
+        out.is_refraction = True
+        out.refraction_strength = float(prop.refraction_strength)
 
 
 def collect_shader_inputs(src, uv_transforms):
@@ -740,10 +784,7 @@ def collect_shader_inputs(src, uv_transforms):
             _harvest_material(prop, out)
             continue
         if isinstance(prop, NifFormat.BSShaderPPLightingProperty):
-            diffuse, normal, glow = bs_pp_texture_slots(prop)
-            out.diffuse_path = diffuse
-            out.authored_normal = normal
-            out.glow_path = glow or out.glow_path
+            _harvest_pp_lighting(prop, out)
             continue
         if isinstance(prop, NifFormat.TallGrassShaderProperty):
             out.diffuse_path = prop.file_name or out.diffuse_path
@@ -751,6 +792,10 @@ def collect_shader_inputs(src, uv_transforms):
         if isinstance(prop, NifFormat.BSShaderNoLightingProperty):
             out.diffuse_path = prop.file_name or out.diffuse_path
             out.shader_declared_unlit = True
+            out.clamp_mode = int(prop.texture_clamp_mode)
+            continue
+        if isinstance(prop, NifFormat.WaterShaderProperty):
+            out.is_water = True
             continue
         if isinstance(prop, NifFormat.NiVertexColorProperty):
             out.vertex_lighting_mode = int(prop.lighting_mode)

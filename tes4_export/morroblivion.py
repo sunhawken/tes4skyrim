@@ -14,7 +14,8 @@ See: docs/commentary/tes4_export_morrowind.md#morroblivion-meshes
 import os
 from pathlib import Path
 
-from asset_convert.sources.morrowind_assets import source_meshes
+from asset_convert.sources import source_files
+from asset_convert.sources.morrowind_assets import plugin_meshes
 from output_layout import record_dir
 from source_paths import resolve_plugin_path
 from tes5_import.base.text_reader import parse_export_file
@@ -53,7 +54,7 @@ MORROBLIVION_CREATURES = {
     'r\\bonelord.nif': '0BoneLord', 'r\\bonewalker.nif': '0BoneWalker',
     'r\\greatbonewalker.nif': '0BoneWalkerGreater',
     'r\\cavemudcrab.nif': '0MudCrab',
-    'r\\clannfear.nif': '0Clanfear', 'r\\clannfear_daddy.nif': '0Clanfear',
+    'r\\clannfear.nif': '0Clanfear', 'r\\clannfear_daddy.nif': '0Ogrim',
     'r\\cliffracer.nif': '0CliffRacer',
     'r\\cr_draugr.nif': 'fbmwBMCreatureDraugr',
     'r\\draugrlord.nif': 'fbmwBMCreatureDraugr',
@@ -179,10 +180,10 @@ class MorroblivionModels:
         """
         rel = archive_path(path)
         if self.own_meshes is not None \
-                and (self.own_meshes / rel.replace(chr(92), '/')).is_file():
+                and source_files.exists(self.own_meshes / rel.replace(chr(92), '/')):
             return True
         if self._own_archive is None:
-            self._own_archive = source_meshes(self._source_path)
+            self._own_archive = plugin_meshes(self._source_path)
         return rel in self._own_archive
 
 

@@ -7,15 +7,14 @@ none of it what the user installs. The things they DO install were mixed in at
 the same level, so finding the four files that actually ship meant knowing which
 of a dozen entries were products and which were scaffolding.
 
-Everything installable is collected here instead: every mod zip
-(`<plugin>.zip`, `TESGameSelect.zip`, `AutoConvertLOD.zip`, and
-`Body Slots Patch.zip`, the Skyrim load-order patch with its split skin meshes).
+Every mod zip is collected here instead (`<plugin>.zip`, `AutoConvertLOD.zip`,
+and the zips Install & play's Manual install makes of any mod folder).
 
 Deliberately its own tiny module: independent producers write here —
-convert.py's zip and body-patch phases, the tools/release packagers,
-tools/misc/convert_ui.py and the GUI's journal patch — all through
-`write_mod_zip`, and they must not import the whole pipeline to learn one
-folder name.
+convert.py's zip phase, pack_lod and the GUI's Manual install through
+`write_mod_zip`; the load-order builders (runtime DLLs, body patch, Oblivion
+UI, journal patch) write a mod folder in `output/` through `write_mod_folder`
+— and they must not import the whole pipeline to learn one folder name.
 
 The name has a SPACE in it and is user-facing, so it is spelled exactly once,
 here. Note for scanners: nothing in here is a converted plugin. `output/` is
@@ -27,14 +26,22 @@ and a loose .esp but no manifest, so it still satisfies neither test and is
 never mistaken for a converted plugin.
 """
 
+import hashlib
 import os
+import shutil
+import sys
 import zipfile
 from pathlib import Path
 
 FINISHED_DIR_NAME = "Finished Mods"
 
+#: In a mod folder: the Install list's saved summary of its files; whatever changes the folder deletes it.
+SUMMARY_NAME = ".tesract_summary.json"
+
 #: The Skyrim body-slot patch: its plugin, and the zip shipping it with the split skin meshes.
 BODY_SLOTS_PATCH = "Body Slots Patch"
+#: The new-game game selector's output folder.
+GAME_SELECT = "TESGameSelect"
 
 # Marks the export ROOT. Used to tell `export/<mod>/<plugin>/`
 # (records nested inside a mod) from a plain `export/<plugin>/`.
@@ -88,6 +95,54 @@ def write_mod_zip(zip_path, members, on_file=None) -> int:
         tmp.unlink(missing_ok=True)
         raise
     return count
+
+
+def _fill_folder(folder: Path, members, on_file) -> None:
+    """Write each (relative path, file path or bytes) of `members` under `folder`."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for count, (rel, source) in enumerate(members, 1):
+        dest = folder / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(source, bytes):
+            dest.write_bytes(source)
+        else:
+            shutil.copy2(source, dest)
+        if on_file is not None:
+            on_file(count, str(rel))
+
+
+def forget_summary(folder) -> None:
+    """Drop `folder`'s saved file summary, so the Install list reads the folder again.
+
+    See: docs/commentary/core_gui.md#install-summaries
+    """
+    ledger_file(folder, SUMMARY_NAME).unlink(missing_ok=True)
+
+
+def write_mod_folder(out_root, name: str, members, on_file=None) -> Path:
+    """Write `members` -- (relative path, file path or bytes) -- as the mod folder `out_root/name`, replacing it.
+
+    Built under `<name>.part` and swapped in, so an interrupted run never leaves half a mod. The zip an older
+    build made of it in Finished Mods is deleted (Manual install zips the folder). Returns the folder.
+    See: docs/commentary/core_gui.md#mod-managers
+    """
+    folder = plugin_out_root(out_root, name)
+    part, old = folder.with_name(f"{name}.part"), folder.with_name(f"{name}.old")
+    shutil.rmtree(part, ignore_errors=True)
+    shutil.rmtree(old, ignore_errors=True)
+    try:
+        _fill_folder(part, members, on_file)
+        if folder.exists():
+            folder.rename(old)
+        part.rename(folder)
+    except BaseException:
+        if old.exists() and not folder.exists():
+            old.rename(folder)
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+    (Path(out_root) / FINISHED_DIR_NAME / f"{name}.zip").unlink(missing_ok=True)
+    return folder
 
 
 # --- Shared-folder resolution ----------------------------------------------
@@ -160,9 +215,48 @@ def master_record_dir(export_dir, master: str) -> Path:
 #  One handle per plugin
 # ---------------------------------------------------------------------------
 
+#: Where the code and its bundled data are: this checkout, or TESRACT.exe's folder.
 REPO_ROOT = Path(__file__).resolve().parent
-DEFAULT_EXPORT = REPO_ROOT / "export"
-DEFAULT_OUTPUT = REPO_ROOT / "output"
+#: Set by the first TESRACT.exe process so every process it starts writes to the same folder.
+DATA_ROOT_ENV = "TESRACT_DATA_ROOT"
+#: Beside the compiled app's TESRACT.exe: the folder it writes to, relative to the exe's (".." in a release).
+DATA_ROOT_FILE = "data_root.txt"
+
+
+def _data_root() -> Path:
+    """Where TESRACT writes (export/, output/, logs/, the config): from source this checkout; compiled,
+    the folder DATA_ROOT_FILE beside TESRACT.exe names (else the exe's own folder).
+
+    See: docs/commentary/core_gui.md#folder-build
+    """
+    inherited = os.environ.get(DATA_ROOT_ENV)
+    if inherited:
+        return Path(inherited)
+    compiled = "__compiled__" in globals()
+    root = Path(sys.executable).resolve().parent if compiled else REPO_ROOT
+    marker = root / DATA_ROOT_FILE
+    if compiled and marker.is_file():
+        root = (root / marker.read_text(encoding="utf-8").strip()).resolve()
+    os.environ[DATA_ROOT_ENV] = str(root)
+    return root
+
+
+#: Where TESRACT writes; equal to REPO_ROOT when run from source.
+DATA_ROOT = _data_root()
+DEFAULT_EXPORT = DATA_ROOT / "export"
+DEFAULT_OUTPUT = DATA_ROOT / "output"
+#: The export root holding every output folder's bookkeeping (`ledger_dir`); tests point it elsewhere.
+LEDGER_EXPORT = DEFAULT_EXPORT
+#: Under `export/<output folder name>/`: that output folder's build bookkeeping.
+LEDGER = "_output"
+#: After a converted plugin's name: its override manifest, kept in the ledger.
+MANIFEST_SUFFIX = ".manifest.json"
+#: After a converted plugin's name: the importer's voice filename map, kept in the ledger.
+VOICEMAP_SUFFIX = ".voicemap.txt"
+#: After a converted plugin's name: the importer's lip transcripts, kept in the ledger.
+LIPTEXT_SUFFIX = ".liptext.txt"
+#: The music stage's track list for the importer and the script stage, kept in the ledger.
+MUSIC_MANIFEST = "music_tracks.json"
 
 
 def configured_output(saved) -> Path:
@@ -170,7 +264,7 @@ def configured_output(saved) -> Path:
 
     See: docs/reference/pipeline.md#the-config-file-is-per-install
     """
-    return REPO_ROOT / saved if saved else DEFAULT_OUTPUT
+    return DATA_ROOT / saved if saved else DEFAULT_OUTPUT
 
 
 def output_setting(out_root) -> str:
@@ -275,20 +369,69 @@ def _same_dir(a, b) -> bool:
     return norm(a) == norm(b)
 
 
+def ledger_dir(out_folder) -> Path:
+    """Where output folder `out_folder`'s build bookkeeping lives: `export/<its name>/<_ledger_tag>/`.
+
+    See: docs/plans/source_view.md#ledger
+    """
+    folder = Path(os.path.abspath(str(out_folder)))
+    return Path(LEDGER_EXPORT, folder.name, _ledger_tag(folder.parent))
+
+
+def _ledger_tag(out_root) -> str:
+    """`_output` for the default output root, else `_output_<id of the root>`."""
+    if _same_dir(out_root, DEFAULT_OUTPUT):
+        return LEDGER
+    return f"{LEDGER}_{hashlib.sha1(os.path.normcase(os.path.abspath(str(out_root))).encode()).hexdigest()[:8]}"
+
+
+def ledger_file(out_folder, name: str) -> Path:
+    """The bookkeeping file `name` of output folder `out_folder`; an older build's copy in the folder moves there."""
+    return _moved_in(Path(out_folder, name), ledger_dir(out_folder) / name)
+
+
+def root_ledger_file(out_root, name: str) -> Path:
+    """The bookkeeping file `name` of the output root itself (`export/_output/<name>`); an older copy moves there."""
+    return _moved_in(Path(out_root, name), Path(LEDGER_EXPORT, _ledger_tag(out_root), name))
+
+
+def _moved_in(old: Path, path: Path) -> Path:
+    """`path`, after moving an older build's copy `old` there (or deleting it when `path` exists)."""
+    if old.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file():
+            old.unlink()
+        else:
+            shutil.move(str(old), str(path))
+    return path
+
+
+def plugin_ledger_file(plugin_output_path, suffix: str) -> Path:
+    """The bookkeeping file `<plugin><suffix>` of the converted plugin at `plugin_output_path`."""
+    folder, name = os.path.split(str(plugin_output_path))
+    return ledger_file(folder, name + suffix)
+
+
+def ledger_files(out_folder, suffix: str) -> list:
+    """Every bookkeeping file of `out_folder` whose name ends in `suffix`; older builds' copies move first."""
+    for old in Path(out_folder).glob("*" + suffix):
+        ledger_file(out_folder, old.name)
+    folder = ledger_dir(out_folder)
+    return sorted(folder.glob("*" + suffix)) if folder.is_dir() else []
+
+
 def asset_cache_chain(export_subdir, filename: str) -> tuple:
     """Every copy of asset cache `filename` this plugin needs, MASTERS FIRST.
 
-    A child plugin caches only the assets it ships, so a master-owned mesh
-    resolves to nothing: its collision, bounds and door panels all go
-    missing at once.  Reading the masters' copies first and the plugin's
-    own last lets an override win a shared key.  A masterless plugin yields
-    a one-element chain.
-
-    The import is local: `core.plugin_masters` imports this module.
+    A child plugin caches only the assets it ships, so the masters' copies
+    come first and the plugin's own last, letting an override win a shared
+    key; a hybrid chain reads the shared mod's copy before all. The imports
+    are local: `core.plugin_masters` and `hybrid_assets` import this module.
     See: docs/commentary/tes5_import_navmesh.md#master-owned-cells
     """
+    from asset_convert.sources.hybrid_assets import cache_chain
     from core.plugin_masters import master_dir, masters_from_export_header
-    chain = []
+    chain = cache_chain(export_subdir, filename)
     for name in masters_from_export_header(str(export_subdir)):
         path = str(assets_for(master_dir(export_subdir, name)) / filename)
         if path not in chain:
@@ -296,7 +439,25 @@ def asset_cache_chain(export_subdir, filename: str) -> tuple:
     own = str(assets_for(export_subdir) / filename)
     if own not in chain:
         chain.append(own)
+    if os.environ.get(VANILLA_ASSETS_ENV) == '1':
+        chain = [vanilla_copy(p) for p in chain]
     return tuple(chain)
+
+
+#: Env var: 1 reads each asset cache's `VANILLA_DIR` copy where one exists (the published navmesh cache).
+VANILLA_ASSETS_ENV = 'TES_VANILLA_ASSETS'
+
+#: The folder beside an asset tree's caches holding them as a vanilla install builds them.
+VANILLA_DIR = '_vanilla'
+
+
+def vanilla_copy(path) -> str:
+    """`path`'s copy under `VANILLA_DIR` beside it when that exists, else `path`.
+
+    See: docs/commentary/tes5_import_navmesh.md#published-cache-is-vanilla
+    """
+    copy = os.path.join(os.path.dirname(str(path)), VANILLA_DIR, os.path.basename(str(path)))
+    return copy if os.path.exists(copy) else str(path)
 
 
 def assets_for(export_subdir) -> Path:

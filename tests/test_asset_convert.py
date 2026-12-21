@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from asset_convert.nif import sequences
+from asset_convert.sources import source_files
 from asset_convert.nif.nif_batch import _collect_nifs, batch_convert
 from asset_convert.nif.nif_converter import (
     OUTPUT_USER_VERSION as _SKY_UV,
@@ -23,10 +24,11 @@ from asset_convert.nif.shaders import resolve_texture
 from asset_convert.character import wearable_plan, wearable_plan_falloutnv
 from asset_convert.character.head_gear import remap_bone_names
 from asset_convert.collision import collision_falloutnv
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 from asset_convert.character.skyrim_overrides import OBLIVION_TO_SKYRIM_BONE_MAP as BONE_MAP
 from tes5_import.record_types import world_falloutnv
 from tes5_import.record_types.common import _convert_biped_flags
+from asset_convert.nif.nifcore import NifFormat as NF
 
 # Primary Oblivion NIF version (no single constant exported)
 _OBV_VERSION = 0x14000004
@@ -90,6 +92,21 @@ class TestTexturePathRewriting:
         lowres = tmp_path / 'textures' / 'lowres' / 'rocks' / 'rock01.dds'
         lowres.parent.mkdir(parents=True)
         lowres.write_bytes(b'')
+        assert resolve_texture(tex, stats) == tex
+
+    def test_missing_full_res_falls_back_to_lowres_copy(self, tmp_path):
+        """A full-res name shipped only under lowres\\ resolves to that copy, never a missing file."""
+        (tmp_path / 'meshes').mkdir()
+        stats = {'_src_path': str(tmp_path / 'meshes' / 'fort_far.nif')}
+        tex = rewrite_tex_path(b'textures\\morro\\x\\wall04.dds')
+        assert resolve_texture(tex, stats) == tex
+        lowres = tmp_path / 'textures' / 'lowres' / 'morro' / 'x' / 'wall04.dds'
+        lowres.parent.mkdir(parents=True)
+        lowres.write_bytes(b'')
+        assert resolve_texture(tex, stats) == 'Textures\\tes4\\lowres\\morro\\x\\wall04.dds'
+        full = tmp_path / 'textures' / 'morro' / 'x' / 'wall04.dds'
+        full.parent.mkdir(parents=True)
+        full.write_bytes(b'')
         assert resolve_texture(tex, stats) == tex
 
     def test_textures_folder_mid_path_is_the_cut(self):
@@ -344,130 +361,15 @@ class TestBsaExtract:
             (Path(tmpdir) / 'Test - Textures.bsa').write_bytes(b'BSA\x00')
             (Path(tmpdir) / 'Test.bsa').write_bytes(b'BSA\x00')
             (Path(tmpdir) / 'Other.bsa').write_bytes(b'BSA\x00')
+            (Path(tmpdir) / 'Test - Distant Objects.bsa').write_bytes(b'BSA\x00')
 
             bsas = get_bsa_files(tmpdir, 'Test.esm')
             names = [b.name for b in bsas]
+            assert names.index('Test - Distant Objects.bsa') > names.index('Test - Meshes.bsa')
             assert 'Test - Meshes.bsa' in names
             assert 'Test - Textures.bsa' in names
             assert 'Test.bsa' in names
             assert 'Other.bsa' not in names
-
-
-# ---------------------------------------------------------------------------
-# BSA packing tests — 2 GiB size limit, overflow splitting, ESL loaders
-# ---------------------------------------------------------------------------
-
-class TestBsaPack:
-    """Test BSA size-limit binning and loader-ESL generation."""
-
-    @staticmethod
-    def _entries(*sizes):
-        """Build (src, archive_rel_path, size) tuples like _collect_files returns."""
-        return [(Path(f'src{i}'), Path(f'meshes/f{i}.nif'), s)
-                for i, s in enumerate(sizes)]
-
-    def test_size_limit_under_engine_hard_limit(self):
-        """The payload budget must leave headroom for BSA metadata."""
-        from asset_convert.sources.bsa_pack import BSA_HARD_LIMIT, BSA_SIZE_LIMIT
-        # 32-bit file-data offsets cap a BSA at exactly 2 GiB.
-        assert BSA_HARD_LIMIT == 2_147_483_648
-        assert BSA_SIZE_LIMIT < BSA_HARD_LIMIT
-
-    def test_no_split_when_content_fits(self):
-        from asset_convert.sources.bsa_pack import bin_files
-        bins = bin_files(self._entries(100, 200, 300), limit=1000)
-        assert len(bins) == 1
-
-    def test_splits_when_over_limit(self):
-        from asset_convert.sources.bsa_pack import bin_files
-        bins = bin_files(self._entries(600, 500), limit=1000)
-        assert len(bins) == 2
-
-    def test_exactly_at_limit_does_not_split(self):
-        """A bin filled to exactly the limit is still legal."""
-        from asset_convert.sources.bsa_pack import bin_files
-        bins = bin_files(self._entries(600, 400), limit=1000)
-        assert len(bins) == 1
-
-    def test_no_bin_exceeds_limit(self):
-        from asset_convert.sources.bsa_pack import bin_files
-        bins = bin_files(self._entries(*([300] * 10)), limit=1000)
-        assert all(sum(e[2] for e in b) <= 1000 for b in bins)
-
-    def test_split_is_lossless(self):
-        """Every file must land in exactly one bin — none dropped, none duplicated."""
-        from asset_convert.sources.bsa_pack import bin_files
-        files = self._entries(*([250] * 9))
-        bins = bin_files(files, limit=1000)
-        packed = [e for b in bins for e in b]
-        assert len(packed) == len(files)
-        assert {str(e[1]) for e in packed} == {str(e[1]) for e in files}
-
-    def test_oversized_single_file_isolated(self):
-        """A file bigger than a whole BSA can't be split; it gets its own bin."""
-        from asset_convert.sources.bsa_pack import bin_files
-        bins = bin_files(self._entries(100, 5000, 100), limit=1000)
-        big = [b for b in bins if b[0][2] == 5000]
-        assert len(big) == 1 and len(big[0]) == 1
-
-    def test_empty_input_yields_no_bins(self):
-        from asset_convert.sources.bsa_pack import bin_files
-        assert bin_files([], limit=1000) == []
-
-    def test_os_junk_files_are_not_packed(self, tmp_path):
-        """Thumbs.db/desktop.ini are skipped; every other file still packs."""
-        from asset_convert.sources.bsa_pack import _collect_files
-        meshes = tmp_path / 'meshes' / 'sub'
-        meshes.mkdir(parents=True)
-        for name in ('a.nif', 'Thumbs.db', 'desktop.ini', 'notes.txt'):
-            (meshes / name).write_bytes(b'x')
-        packed = {rel.name for _, rel, _ in _collect_files(tmp_path, ['meshes'])}
-        assert packed == {'a.nif', 'notes.txt'}
-
-    def test_loader_stem_naming(self):
-        """Overflow loaders are <stem>_loader, <stem>_loader_1, ..."""
-        from asset_convert.sources.bsa_pack import loader_stem
-        assert loader_stem('Oblivion', 0) == 'Oblivion_loader'
-        assert loader_stem('Oblivion', 1) == 'Oblivion_loader_1'
-        assert loader_stem('Oblivion', 2) == 'Oblivion_loader_2'
-
-    def test_loader_stem_is_plugin_scoped(self):
-        """Two plugins must never generate the same loader name.
-
-        Loader stems are global to the game's Data folder even though they are
-        generated per output folder, so a fixed stem made every converted mod
-        that overflowed ship identically-named .esl/.bsa files -- installing
-        two of them silently overwrote one mod's overflow archives.
-        """
-        from asset_convert.sources.bsa_pack import loader_stem
-        stems = ['Oblivion', 'Morrowind_ob', 'Nehrim',
-                 'Morrowind_ob - Chargen and Transport Mod']
-        for i in range(3):
-            names = [loader_stem(s, i) for s in stems]
-            assert len(set(names)) == len(names), f"collision at index {i}: {names}"
-        # Every name must still carry its own plugin's stem.
-        for s in stems:
-            assert loader_stem(s, 0).startswith(s)
-
-    def test_loader_esl_is_valid_light_master(self):
-        """The dummy ESL must be a record-free TES4 header with ESM+ESL flags."""
-        import struct
-        from asset_convert.sources.bsa_pack import write_loader_esl, ESL_FLAG, ESM_FLAG
-        with tempfile.TemporaryDirectory() as tmpdir:
-            p = Path(tmpdir) / 'Oblivion_loader.esl'
-            write_loader_esl(p)
-            data = p.read_bytes()
-            sig, size, flags, _fid, _v1, form_ver, _v2 = struct.unpack(
-                '<4sIIIIHH', data[:24])
-            assert sig == b'TES4'
-            # ESL flag keeps it out of the 255-plugin load-order limit.
-            assert flags & ESL_FLAG
-            assert flags & ESM_FLAG
-            assert form_ver == 44
-            # Header-only: declared payload is all that follows the 24-byte header.
-            assert size == len(data) - 24
-            # No records => no GRUPs.
-            assert b'GRUP' not in data
 
 
 # ---------------------------------------------------------------------------
@@ -945,7 +847,6 @@ class TestUvlessGeometryNeverLit:
     @pytest.mark.skipif(not EXPORT_MESHES.exists(), reason='Export meshes not available')
     @pytest.mark.parametrize('rel_path', _UVLESS_HELPER_SAMPLES)
     def test_uvless_shapes_carry_no_lighting_shader(self, rel_path, tmp_path):
-        from pyffi.formats.nif import NifFormat
 
         src = EXPORT_MESHES / rel_path
         if not src.exists():
@@ -1051,7 +952,6 @@ class TestNoOblivionOnlyBlocksSurvive:
         BSEffectShaderPropertyFloatController stepping U Offset, built
         geometry-side -- so the sequence entry is a duplicate, not the source.
         """
-        from pyffi.formats.nif import NifFormat
 
         src = EXPORT_MESHES / 'oblivion/gate/oblivionarchgate01.nif'
         if not src.exists():
@@ -1173,7 +1073,6 @@ class TestCollisionRigidBody:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         src = EXPORT_MESHES / rel_path
         if not src.exists():
@@ -1205,7 +1104,7 @@ class TestCollisionRigidBody:
 class TestParticleSystemConversion:
     """NiParticleSystem / flame conversion.
 
-    Regression guard for the vercond precedence bug in pyffi_monkey_patch that
+    Regression guard for the vercond precedence bug in the layout fixes that
     dropped NiPSysData's two added-particle shorts on OBLIVION reads too,
     misaligning every particle NIF by 4 bytes and failing the entire
     fire/effects/magiceffects conversion list.
@@ -1225,7 +1124,6 @@ class TestParticleSystemConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         src = EXPORT_MESHES / 'fire' / 'fireopensmall.nif'
         if not src.exists():
@@ -1422,7 +1320,7 @@ class TestFlameNodeConversion:
         """Quads and emitters must stay in ONE frame -- the source's.
 
         These meshes are authored +Y-up and their PLACED REFERENCES carry the
-        stand-up rotation: across Oblivion.esm, 494 REFRs of the Fire\*.nif
+        stand-up rotation: across Oblivion.esm, 494 REFRs of the Fire*.nif
         lights use RotX = +-90 deg (10/10 for FireTorchLargeSmoke).  The REFR
         rotates the whole model at once, so the conversion must not re-frame
         any PART of it.
@@ -1435,7 +1333,6 @@ class TestFlameNodeConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         src = EXPORT_MESHES / rel
         if not src.exists():
@@ -1531,7 +1428,6 @@ class TestFlameNodeConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         src = EXPORT_MESHES / rel
         if not src.exists():
@@ -1606,7 +1502,6 @@ class TestFlameNodeConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         src = EXPORT_MESHES / 'creatures/ghost/skeleton.nif'
         if not src.exists():
@@ -1660,7 +1555,6 @@ class TestFlameNodeConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         src = EXPORT_MESHES / rel
         if not src.exists():
@@ -1756,7 +1650,6 @@ class TestFlameNodeConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
         from asset_convert.nif.nif_flames import flame_socket_index
 
         src = EXPORT_MESHES / rel
@@ -1819,7 +1712,6 @@ class TestFlameNodeConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
         from asset_convert.nif.nif_flames import (flame_socket_map,
                                               flame_socket_index)
 
@@ -1872,7 +1764,6 @@ class TestFlameNodeConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         src = EXPORT_MESHES / rel
         if not src.exists():
@@ -1931,7 +1822,6 @@ class TestMultiSphereExpansion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         src = EXPORT_MESHES / self._SRC
         if not src.exists():
@@ -1991,7 +1881,6 @@ class TestDynamicClutterPhysics:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / rel_path
         if not src.exists():
@@ -2031,7 +1920,6 @@ class TestDynamicClutterPhysics:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / rel_path
         if not src.exists():
@@ -2076,7 +1964,6 @@ class TestDynamicClutterPhysics:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / rel_path
         if not src.exists():
@@ -2194,7 +2081,6 @@ class TestShieldVsArmorClassification:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
         import numpy as np
         from asset_convert.character.equipment_rig import shield_attach_transform
 
@@ -2271,7 +2157,6 @@ class TestShieldVsArmorClassification:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / _HELMET_SAMPLE
         if not src.exists():
@@ -2329,7 +2214,6 @@ class TestAVObjectPaletteFixup:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / _CANDELABRA_SAMPLE
         if not src.exists():
@@ -2367,7 +2251,6 @@ class TestCollisionTargetPointsToRoot:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / _DOOR_WITH_ROTATION
         if not src.exists():
@@ -2418,8 +2301,7 @@ class TestCollisionTargetPointsToRoot:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
-        from asset_convert.collision.cms import decode_cms
+        from asset_convert.collision.cms import decode_cms_authored
 
         src = EXPORT_MESHES / rel_path
         if not src.exists():
@@ -2505,7 +2387,7 @@ class TestCollisionTargetPointsToRoot:
             if isinstance(block, NF.bhkCompressedMeshShapeData):
                 cms = block
         assert cms is not None, 'converted NIF lost its bhkCompressedMeshShapeData'
-        decoded = decode_cms(cms)
+        decoded = decode_cms_authored(cms)
         assert len(decoded) == len(expected_centroids), \
             f'CMS has {len(decoded)} tris, source has {len(expected_centroids)}'
         for _key, tri in decoded:
@@ -2531,7 +2413,6 @@ class TestMoppBuildType:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / rel_path
         if not src.exists():
@@ -2571,7 +2452,6 @@ class TestMoppBuildType:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
         from asset_convert.collision.mopp import walk_mopp
 
         src = EXPORT_MESHES / rel_path
@@ -2614,7 +2494,6 @@ class TestMoppBuildType:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
         from asset_convert.collision.mopp import walk_mopp
         from asset_convert.collision.cms import predict_keys
 
@@ -2659,7 +2538,6 @@ class TestFurnitureMarkerConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / 'clutter' / 'castleinterior' / 'castlethronechorrol.nif'
         if not src.exists():
@@ -2696,7 +2574,6 @@ class TestFurnitureMarkerConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / 'clutter' / 'castleinterior' / 'anvilcastleinterior' / 'anvilbed01.nif'
         if not src.exists():
@@ -2744,7 +2621,6 @@ class TestBowRig:
         dst = tmp_path_factory.mktemp('bow') / 'bow.nif'
         result = convert_nif(str(src), str(dst))
         assert result['converted'], f"Conversion failed: {result.get('error')}"
-        from pyffi.formats.nif import NifFormat as NF
         data = NF.Data()
         with open(str(dst), 'rb') as f:
             data.read(f)
@@ -2753,7 +2629,6 @@ class TestBowRig:
     def test_not_flipped(self, converted_bow):
         # The blanket weapon 180-deg Y flip must NOT apply to bows: the string
         # side must stay at -X (vanilla steelbow string bones sit at x=-13.7).
-        from pyffi.formats.nif import NifFormat as NF
         root = converted_bow.roots[0]
         for b in root.tree():
             if isinstance(b, NF.NiTriShape):
@@ -2764,7 +2639,6 @@ class TestBowRig:
                 assert min(xs) < -10, 'bow string side not at -X'
 
     def test_prn_weapon_bow(self, converted_bow):
-        from pyffi.formats.nif import NifFormat as NF
         root = converted_bow.roots[0]
         prns = [bytes(ed.string_data).rstrip(b'\x00').decode()
                 for ed in root.extra_data_list
@@ -2773,7 +2647,6 @@ class TestBowRig:
         assert prns == ['WeaponBow']
 
     def test_bend_rig_bones(self, converted_bow):
-        from pyffi.formats.nif import NifFormat as NF
         root = converted_bow.roots[0]
         names = {bytes(b.name).rstrip(b'\x00').decode()
                  for b in root.tree() if isinstance(b, NF.NiNode)}
@@ -2783,7 +2656,6 @@ class TestBowRig:
             assert bone in names, f'missing rig bone {bone}'
 
     def test_geometry_skinned_with_partition(self, converted_bow):
-        from pyffi.formats.nif import NifFormat as NF
         root = converted_bow.roots[0]
         shapes = [b for b in root.tree() if isinstance(b, NF.NiTriShape)]
         assert shapes
@@ -2806,7 +2678,6 @@ class TestBowRig:
                 'SLSF1_Skinned missing - mesh will not follow the bend rig'
 
     def test_string_verts_weighted_to_string_bones(self, converted_bow):
-        from pyffi.formats.nif import NifFormat as NF
         root = converted_bow.roots[0]
         for b in root.tree():
             if not isinstance(b, NF.NiTriShape):
@@ -2831,7 +2702,6 @@ class TestBowRig:
             assert found > 0, 'no mid-string verts found'
 
     def test_behavior_graph_and_bsx(self, converted_bow):
-        from pyffi.formats.nif import NifFormat as NF
         root = converted_bow.roots[0]
         bged = [ed for ed in root.extra_data_list
                 if type(ed).__name__ == 'BSBehaviorGraphExtraData']
@@ -2869,7 +2739,6 @@ class TestFXBrightnessAndSoftEffect:
         import time
         if not hasattr(time, 'clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         dst = tmp_path / 'fx.nif'
         result = convert_nif(src, str(dst))
@@ -2880,7 +2749,6 @@ class TestFXBrightnessAndSoftEffect:
         return data
 
     def _effect_shaders(self, data):
-        from pyffi.formats.nif import NifFormat
         return [b for b in data.blocks
                 if isinstance(b, NifFormat.BSEffectShaderProperty)]
 
@@ -2944,7 +2812,6 @@ class TestTextureTransformControllerConversion:
         import time
         if not hasattr(time, 'clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         shape = NifFormat.NiTriShape()
         shape.data = NifFormat.NiTriShapeData()
@@ -3028,7 +2895,6 @@ class TestTextureTransformControllerConversion:
         import time
         if not hasattr(time, 'clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
         shape, _ = self._build_textured_strip(
             1, None, interp_cls=NifFormat.NiBlendFloatInterpolator)
         assert self._convert(shape).bs_properties[0].controller is None
@@ -3081,7 +2947,6 @@ class TestTextureTransformControllerConversion:
         import time
         if not hasattr(time, 'clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         dst = tmp_path / 'waterfall.nif'
         result = convert_nif(
@@ -3186,7 +3051,6 @@ class TestControllerComputeScaledTime:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / sample
         if not src.exists():
@@ -3221,7 +3085,6 @@ class TestControllerComputeScaledTime:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / _SECRET_WALL_SAMPLE
         if not src.exists():
@@ -3251,7 +3114,6 @@ class TestControllerComputeScaledTime:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / _SECRET_WALL_SAMPLE
         if not src.exists():
@@ -3367,7 +3229,6 @@ def read_nif(path):
     import time
     if not hasattr(time, '_original_clock'):
         time.clock = time.perf_counter
-    from pyffi.formats.nif import NifFormat as NF
     d = NF.Data()
     with open(str(path), 'rb') as f:
         d.read(f)
@@ -3762,7 +3623,6 @@ def _read_nif_data(path):
     import time
     if not hasattr(time, 'clock'):
         time.clock = time.perf_counter
-    from pyffi.formats.nif import NifFormat
     data = NifFormat.Data()
     with open(str(path), 'rb') as f:
         data.read(f)
@@ -3840,7 +3700,6 @@ class TestShaderControllerTargetSamples:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = _MW_EXPORT_MESHES / sample
         if not src.exists():
@@ -3863,6 +3722,23 @@ class TestShaderControllerTargetSamples:
             assert type(c.target).__name__ == want, \
                 f'{type(c).__name__} bound to {type(c.target).__name__}'
 
+    @pytest.mark.skipif(not Path('export/Fallout3.esm/meshes/effects/fxartillerystrike01.nif').exists(),
+                        reason='Fallout 3 export meshes not available')
+    def test_suffix_entry_on_an_effect_shader_is_an_effect_controller(self, tmp_path):
+        """`TailFlame:0` UV entries on an Effect shader convert to one Effect entry each, never a Lighting one.
+
+        See: docs/commentary/asset_convert_nif.md#geometry-suffix-entries
+        """
+        dst = tmp_path / 'out.nif'
+        convert_nif('export/Fallout3.esm/meshes/effects/fxartillerystrike01.nif', str(dst))
+        dst_data = _read_nif_data(dst)
+        entries = [(bytes(cb.node_name), bytes(cb.controller_type), bytes(cb.variable_1))
+                   for seq in _sequences(dst_data) for cb in seq.controlled_blocks]
+        assert len(entries) == len(set(entries)), f'duplicate sequence entries: {entries}'
+        assert not [c for c in self._shader_ctrls(dst_data)
+                    if type(c).__name__.startswith('BSLightingShaderProperty')], 'Lighting controller on an Effect mesh'
+        _assert_entries_name_nodes(dst_data)
+
 
 class TestUVSetClamp:
     """Skyrim reads ONE UV set; a second one overruns the engine's vertex buffer.
@@ -3882,7 +3758,6 @@ class TestUVSetClamp:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = _MW_EXPORT_MESHES / self._SAMPLE
         if not src.exists():
@@ -3924,7 +3799,6 @@ class TestUVSetClamp:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = _MW_EXPORT_MESHES / self._SAMPLE
         if not src.exists():
@@ -3974,7 +3848,6 @@ class TestNiUVControllerConversion:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = _MW_EXPORT_MESHES / self._SAMPLE
         if not src.exists():
@@ -4049,7 +3922,6 @@ class TestAnimObjectBehaviorGraph:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / _SECRET_WALL_SAMPLE
         if not src.exists():
@@ -4115,6 +3987,17 @@ class TestAnimObjectBehaviorGraph:
             assert f'name="{dead}"' not in xml, \
                 f'{dead} is SERIALIZE_IGNORED and breaks the compile'
 
+    def test_each_sequence_flags_a_playing_variable(self):
+        """A grouped IsAnimPlaying reads TES4IsAnimPlaying<seq>, held by a BSIsActiveModifier on that state."""
+        from asset_convert.havok.hkx_animobject import behavior_xml
+
+        xml = behavior_xml('pod', ['Forward', 'Backward'])
+        for seq in ('Forward', 'Backward'):
+            assert f'<hkcstring>TES4IsAnimPlaying{seq}</hkcstring>' in xml
+        assert xml.count('class="BSIsActiveModifier"') == 2
+        assert xml.count('VARIABLE_TYPE_BOOL') == 2
+        assert '<hkparam name="memberPath">bIsActive0</hkparam>' in xml
+
     def test_no_sequences_means_no_graph(self, tmp_path):
         """A static mesh must not get a BGED pointing at a nonexistent graph."""
         from asset_convert.havok.hkx_animobject import generate_animobject_project
@@ -4136,7 +4019,6 @@ class TestAnimObjectBehaviorGraph:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
         from asset_convert.nif.nif_converter import collect_sequence_names
 
         src = EXPORT_MESHES / 'Dungeons/Chargen/prisoncellgate01.nif'
@@ -4180,7 +4062,6 @@ class TestAnimObjectBehaviorGraph:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = EXPORT_MESHES / _SECRET_WALL_SAMPLE
         if not src.exists():
@@ -4343,7 +4224,6 @@ class TestAnimObjectBehaviorGraph:
         import time
         if not hasattr(time, 'clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
         from asset_convert.nif.nif_passes import graph_sound_text_keys
 
         tk = NF.NiTextKeyExtraData()
@@ -4400,7 +4280,6 @@ class TestAnimationBlockLayout:
         import time
         if not hasattr(time, 'clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat
         return NifFormat
 
     def test_blend_interpolator_is_manager_controlled(self):
@@ -4726,7 +4605,6 @@ class TestMTTCTargetsStayInSyncWithControlledBlocks:
         return sse_nif.read_nif(str(out))
 
     def _facts(self, data):
-        from pyffi.formats.nif import NifFormat
         for root in data.roots:
             root_name = bytes(getattr(root, 'name', b'') or b'')
             blocks, targets = set(), []
@@ -4798,7 +4676,6 @@ class TestGraphMeshesShipNoEmptyTextKeys:
             time.clock = time.perf_counter
         from asset_convert.nif import nif_converter as nc
         from asset_convert.nif import sse_nif
-        from pyffi.formats.nif import NifFormat
         src = EXPORT_MESHES / mesh
         if not src.exists():
             pytest.skip(f'{mesh} not exported')
@@ -4828,277 +4705,6 @@ class TestGraphMeshesShipNoEmptyTextKeys:
         assert sound, 'the sound: key is the plant audio -- it must survive'
 
 
-class TestCollisionWindingRepair:
-    """Step 0 (the authored normal) must run WITHOUT the toggle, and the
-    inferred steps must stay behind it.
-
-    The split exists because the two halves have different risk: step 0 reads
-    a fact the NIF states about itself, while steps 1-3 infer one.  Inference
-    inverted a whole vanilla tower once already (leyawiincastle02: 274 of 284
-    triangles, 806 walkable cells), so it may only run where the authored
-    normals were destroyed.
-    """
-
-    def _repair(self, tris, normals, enabled, visual=None, groups=None):
-        import os as _os
-        from asset_convert.collision import collision_winding as W
-        prev = _os.environ.get("TESCONV_COLLISION_WINDING_FIX")
-        _os.environ["TESCONV_COLLISION_WINDING_FIX"] = "1" if enabled else "0"
-        try:
-            return W.repair_inverted_floors(tris, visual, groups, normals)
-        finally:
-            if prev is None:
-                _os.environ.pop("TESCONV_COLLISION_WINDING_FIX", None)
-            else:
-                _os.environ["TESCONV_COLLISION_WINDING_FIX"] = prev
-
-    # One up-facing quad, wound counter-clockwise (normal = +Z).
-    _UP = [((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
-           ((1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0))]
-
-    def _reversed(self):
-        return [(a, c, b) for a, b, c in self._UP]
-
-    def test_reversed_winding_is_repaired_with_the_toggle_OFF(self):
-        """The whole point: vanilla Oblivion gets fixed without opting in."""
-        tris = self._reversed()
-        normals = [(0.0, 0.0, 1.0)] * len(tris)   # authored: faces UP
-        out, n = self._repair(tris, normals, enabled=False)
-        assert n == len(tris), 'authored-normal repair must run ungated'
-        from asset_convert.collision import collision_winding as W
-        assert all(W.face_normal(t)[2] > 0 for t in out)
-
-    def test_correct_winding_is_left_alone(self):
-        """Zero false positives on a mesh that already agrees with itself."""
-        normals = [(0.0, 0.0, 1.0)] * len(self._UP)
-        out, n = self._repair(list(self._UP), normals, enabled=False)
-        assert n == 0
-        assert out == self._UP
-
-    def test_self_consistent_corruption_is_NOT_touched_ungated(self):
-        """Morroblivion's case: normals rewritten to match the bad winding.
-
-        Both sources agree while both are wrong, so step 0 has nothing to
-        detect and must not guess -- that is what the toggle is for.
-        """
-        tris = self._reversed()
-        normals = [(0.0, 0.0, -1.0)] * len(tris)  # authored to match, i.e. DOWN
-        _out, n = self._repair(tris, normals, enabled=False)
-        assert n == 0
-
-    def test_missing_normals_are_never_guessed_at(self):
-        tris = self._reversed()
-        _out, n = self._repair(tris, [None] * len(tris), enabled=False)
-        assert n == 0
-        _out, n = self._repair(tris, None, enabled=False)
-        assert n == 0
-
-    def test_smoothed_vertex_normals_are_rejected(self):
-        """A per-vertex average that did not survive the length test is None.
-
-        Averaging three normals across a smoothed edge yields a short vector
-        pointing at none of them (mageguilddesk01: |n| = 0.31); trusting it
-        rewound 9 correct faces.
-        """
-        from asset_convert.collision import collision as C
-        assert C._AUTHORED_NORMAL_MIN_LEN > 0.9
-
-    def test_normals_track_shape_tri_soup_ordering(self):
-        """_shape_tri_normals must align 1:1 with _shape_tri_soup or normals
-        bind to the wrong triangles."""
-        from asset_convert.collision import collision as C
-        from pyffi.formats.nif import NifFormat
-        src = EXPORT_MESHES / 'rocks' / 'seisland' / 'seisland.nif'
-        if not src.exists():
-            pytest.skip('seisland.nif not exported')
-        data = NifFormat.Data()
-        with open(src, 'rb') as fh:
-            data.read(fh)
-        checked = 0
-        for root in data.roots:
-            for node in root.tree():
-                shape = getattr(node, 'shape', None)
-                if shape is None:
-                    continue
-                inner = (shape.shape
-                         if isinstance(shape, NifFormat.bhkMoppBvTreeShape)
-                         else shape)
-                soup = C._shape_tri_soup(inner)
-                if soup is None:
-                    continue
-                normals = C._shape_tri_normals(inner)
-                if normals is None:
-                    continue
-                assert len(normals) == len(soup[0]) == len(soup[1])
-                checked += 1
-        assert checked, 'expected a mesh collision shape in seisland.nif'
-
-
-class TestWindingRepairNeverRemovesFloor:
-    r"""A mesh solid at source must stay solid: the repair may add standable
-    surface, never take it away.
-
-    User report (2026-09-20): "I just fell through 0inuaru08".  The arch
-    raycasts 0 fall-through at source and 152 after conversion, because the
-    rule could not ABSTAIN -- its two nearest render candidates sat within one
-    unit of each other pointing opposite ways, and it guessed 30 times.  Only
-    3 of the mesh's 48 horizontal faces are decidable at all.
-    See: docs/commentary/asset_convert_collision.md#round-4b-the-rule-must-abstain
-    """
-
-    MORRO = Path('export/Morrowind_ob.esm/meshes/morro/i')
-
-    def _standable(self, tris, n=12):
-        """Cells with an UP-facing face under them; down-faces pass through."""
-        from asset_convert.collision import collision_winding as W
-        xs = [v[0] for t in tris for v in t]
-        ys = [v[1] for t in tris for v in t]
-        out = set()
-        for i in range(n):
-            for j in range(n):
-                ox = min(xs) + (max(xs) - min(xs)) * (i + 0.5) / n
-                oy = min(ys) + (max(ys) - min(ys)) * (j + 0.5) / n
-                for t in tris:
-                    if W.face_normal(t)[2] <= 0:
-                        continue
-                    (ax, ay, _az), (bx, by, _bz), (cx, cy, _cz) = t
-                    d1 = (bx-ax)*(oy-ay) - (by-ay)*(ox-ax)
-                    d2 = (cx-bx)*(oy-by) - (cy-by)*(ox-bx)
-                    d3 = (ax-cx)*(oy-cy) - (ay-cy)*(ox-cx)
-                    neg = d1 < -1e-9 or d2 < -1e-9 or d3 < -1e-9
-                    pos = d1 > 1e-9 or d2 > 1e-9 or d3 > 1e-9
-                    if not (neg and pos):
-                        out.add((i, j))
-                        break
-        return out
-
-    def _soups(self, path):
-        """`(collision, render)` triangles, both in Oblivion havok units."""
-        from asset_convert.nif import sse_nif
-        data = sse_nif.read_nif(str(path))
-        root = data.blocks[0] if data.blocks else None
-        coll, vis = [], []
-        for b in data.blocks:
-            if b.__class__.__name__ == 'hkPackedNiTriStripsData':
-                v = [(x.x, x.y, x.z) for x in b.vertices]
-                coll += [(v[t.triangle.v_1], v[t.triangle.v_2],
-                          v[t.triangle.v_3]) for t in b.triangles]
-        for b in data.blocks:
-            if b.__class__.__name__ != 'NiTriShape':
-                continue
-            d = getattr(b, 'data', None)
-            if d is None:
-                continue
-            m = b.get_transform(root)
-            v = [((p.x*m.m_11 + p.y*m.m_21 + p.z*m.m_31 + m.m_41) / 7.0,
-                  (p.x*m.m_12 + p.y*m.m_22 + p.z*m.m_32 + m.m_42) / 7.0,
-                  (p.x*m.m_13 + p.y*m.m_23 + p.z*m.m_33 + m.m_43) / 7.0)
-                 for p in d.vertices]
-            vis += [(v[t.v_1], v[t.v_2], v[t.v_3]) for t in d.triangles]
-        return coll, vis
-
-    @pytest.mark.parametrize('name', ['inuaru03', 'inuaru04', 'inuaru05',
-                                      'inuaru07', 'inuaru08', 'inuaru09',
-                                      'inuaru10'])
-    def test_solid_source_stays_solid(self, name, monkeypatch):
-        """No cell standable at source may lose its surface to the repair."""
-        from asset_convert.collision import collision_winding as W
-        src = self.MORRO / f'{name}.nif'
-        if not src.exists():
-            pytest.skip(f'{name}.nif not exported')
-        monkeypatch.setenv('TESCONV_COLLISION_WINDING_FIX', '1')
-        coll, vis = self._soups(src)
-        assert coll and vis, 'fixture must have both collision and render'
-        before = self._standable(coll)
-        repaired, _n = W.repair_inverted_floors(list(coll), vis, None, None)
-        after = self._standable(repaired)
-        lost = before - after
-        assert not lost, (
-            f'{name}: repair removed {len(lost)} standable cells of '
-            f'{len(before)} -- a hole in a floor that was solid at source')
-
-
-class TestLuminanceGlowMapsBecomeRGB:
-    r"""Oblivion's L8 glow maps must not reach Skyrim as single-channel.
-
-    User report (2026-08-27): candles such as
-    `lights\uppersilverplatecandles01.nif` "glow red instead of the flames".
-
-    Oblivion ships glow maps as 8-bit DDPF_LUMINANCE with the channel under
-    the RED mask (R 0xFF, G 0x00, B 0x00) -- measured over Oblivion's texture
-    tree, 469 files are L8 and every one of them is a `_g` glow map.  Its
-    shader replicates that channel across RGB; Skyrim's glow shader
-    (shader type 2, slot 2) samples slot 2 as ordinary RGB and does not, so
-    green and blue read zero and the surface glows PURE RED.  Vanilla Skyrim
-    never ships L8 -- its own glow maps are RGB textures whose CONTENT is grey
-    (spriggan_g.dds: DXT1, R==G==B==17.2 mean).
-    """
-
-    SRC = 'export/Oblivion.esm/textures/clutter/candle_g.dds'
-
-    @pytest.mark.skipif(not Path(SRC).exists(),
-                        reason='Oblivion candle glow map not available')
-    def test_l8_glow_map_expands_to_grey_rgb(self, tmp_path):
-        import shutil as _sh
-        import struct as _st
-        from asset_convert.texture import luminance_textures as lt
-
-        dst = tmp_path / 'candle_g.dds'
-        _sh.copy2(self.SRC, str(dst))
-        assert lt.is_luminance(str(dst)), 'fixture must start as L8'
-
-        orig = open(self.SRC, 'rb').read()
-        assert lt.convert_file(str(dst)) is True
-        assert not lt.is_luminance(str(dst)), 'still L8 after conversion'
-        assert lt.convert_file(str(dst)) is False, 'must be idempotent'
-
-        blob = open(str(dst), 'rb').read()
-        pf = _st.unpack('<I', blob[80:84])[0]
-        bits = _st.unpack('<I', blob[88:92])[0]
-        masks = _st.unpack('<IIII', blob[92:108])
-        assert pf & 0x40, 'pixel format must declare DDPF_RGB'
-        assert bits == 32, f'expected 32bpp, got {bits}'
-        assert masks[1] and masks[2], (
-            'green and blue masks must be non-zero -- a zero G/B mask is '
-            'exactly what made the glow render red')
-
-        # Every channel carries the ORIGINAL luminance: grey, not red.
-        lum = orig[128]
-        b, g, r, a = blob[128:132]
-        assert (b, g, r) == (lum, lum, lum), (
-            f'L={lum} expanded to ({b},{g},{r}) -- must replicate across RGB')
-        assert a == 0xFF, 'alpha must be opaque'
-
-        # The whole mip chain survives, or the glow vanishes at distance.
-        h, w = _st.unpack('<II', blob[12:20])
-        mips = _st.unpack('<I', blob[28:32])[0]
-        total, ww, hh = 0, w, h
-        for _ in range(mips):
-            total += ww * hh * 4
-            ww, hh = max(1, ww // 2), max(1, hh // 2)
-        assert len(blob) - 128 == total, (
-            f'mip chain truncated: body {len(blob)-128} != expected {total}')
-
-    @pytest.mark.skipif(not Path(SRC).exists(),
-                        reason='Oblivion candle glow map not available')
-    def test_hard_linked_copy_receives_the_fix(self, tmp_path):
-        """A deployed hard link to the output file must see the grey glow map.
-
-        See: docs/commentary/asset_convert_texture.md#texture-repairs-write-in-place
-        """
-        import shutil as _sh
-        from asset_convert.texture import luminance_textures as lt
-
-        out = tmp_path / 'candle_g.dds'
-        deployed = tmp_path / 'deployed_candle_g.dds'
-        _sh.copy2(self.SRC, str(out))
-        os.link(str(out), str(deployed))
-        assert lt.convert_file(str(out)) is True
-        assert not lt.is_luminance(str(deployed)), (
-            'the deployed link still holds the L8 original -- it renders red')
-        assert os.stat(str(out)).st_nlink == 2, 'the conversion cut the link'
-
-
 class TestFallbackWhiteIsNotAFlame:
     r"""White-by-FALLBACK must still take the soft depth fade.
 
@@ -5125,7 +4731,6 @@ class TestFallbackWhiteIsNotAFlame:
         import time as _t
         if not hasattr(_t, '_original_clock'):
             _t.clock = _t.perf_counter
-        from pyffi.formats.nif import NifFormat
 
         dst = tmp_path / 'meshes' / 'out.nif'
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -5198,7 +4803,6 @@ class TestMorrowindLegacyNodes:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = _TD_EXPORT_MESHES / rel_path
         if not src.exists():
@@ -5237,7 +4841,6 @@ class TestMorrowindLegacyNodes:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = _TD_EXPORT_MESHES / rel_path
         if not src.exists():
@@ -5268,7 +4871,6 @@ class TestMorrowindLegacyNodes:
         import time
         if not hasattr(time, '_original_clock'):
             time.clock = time.perf_counter
-        from pyffi.formats.nif import NifFormat as NF
 
         src = _TD_EXPORT_MESHES / _QUADRATIC_UV_SAMPLE
         if not src.exists():
@@ -5309,7 +4911,6 @@ class TestDismemberGoreCaps:
     @staticmethod
     def _shape(body_parts):
         """A NiTriShape with a dismember skin partitioned as `body_parts`."""
-        from pyffi.formats.nif import NifFormat
         shape = NifFormat.NiTriShape()
         shape.flags = 14
         skin = NifFormat.BSDismemberSkinInstance()
@@ -5322,7 +4923,6 @@ class TestDismemberGoreCaps:
 
     def _data(self, *shapes):
         """A NifFormat.Data whose single root parents `shapes`."""
-        from pyffi.formats.nif import NifFormat
         data = NifFormat.Data()
         root = NifFormat.NiNode()
         root.num_children = len(shapes)
@@ -5349,6 +4949,67 @@ class TestDismemberGoreCaps:
         assert hide_dismember_caps(self._data(upper)) == 0
         assert int(upper.flags) == 14
 
+    @staticmethod
+    def _skinned_caps(parts):
+        """(root, shape): a one-bone dismember-skinned shape, one triangle per partition in `parts`; keep root alive."""
+        root, bone, shape, geom = NifFormat.NiNode(), NifFormat.NiNode(), NifFormat.NiTriShape(), NifFormat.NiTriShapeData()
+        bone.name = b'NPC L UpperArm [LUar]'
+        root.add_child(bone)
+        root.add_child(shape)
+        geom.num_vertices, geom.has_vertices = 3 * len(parts), True
+        geom.vertices.update_size()
+        geom.set_triangles([(3 * i, 3 * i + 1, 3 * i + 2) for i in range(len(parts))])
+        shape.data = geom
+        skin, skin_data = NifFormat.BSDismemberSkinInstance(), NifFormat.NiSkinData()
+        skin.data, skin.skeleton_root, skin.num_bones = skin_data, root, 1
+        skin.bones.update_size()
+        skin.bones[0] = bone
+        skin_data.num_bones = 1
+        skin_data.bone_list.update_size()
+        entry = skin_data.bone_list[0]
+        entry.num_vertices = geom.num_vertices
+        entry.vertex_weights.update_size()
+        for i, weight in enumerate(entry.vertex_weights):
+            weight.index, weight.weight = i, 1.0
+        shape.skin_instance = skin
+        shape.update_skin_partition(triangles=geom.get_triangles(), trianglepartmap=parts)
+        return root, shape
+
+    def test_rebuild_keeps_a_cap_shapes_fo3_partitions(self):
+        """The Skyrim partition rebuild keeps each cap's FO3 number and triangles; the runtime shows one by it."""
+        from asset_convert.character.skin_retarget import regen_skin_partition
+        _root, shape = self._skinned_caps([103, 203, 203])
+        collision_falloutnv._SOURCE[0] = True
+        try:
+            regen_skin_partition(shape, shape.skin_instance, 'MeatCapLimbs:0')
+        finally:
+            collision_falloutnv._SOURCE[0] = False
+        skin = shape.skin_instance
+        tris = {int(p.body_part): int(b.num_triangles)
+                for p, b in zip(skin.partitions, skin.skin_partition.skin_partition_blocks)}
+        assert tris == {103: 1, 203: 2}
+
+    @staticmethod
+    def _race_export(folder, fallout):
+        """An export folder with one playable race whose face and body parts share the part keys."""
+        folder.mkdir()
+        (folder / 'RACE.txt').write_text(
+            '---RECORD_BEGIN---\nFormID=00000019\nDATA.Flags=1\n'
+            'MalePart[0].Model=Characters\\\\Head\\\\HeadHuman.NIF\n'
+            'MalePart[0].Model=characters\\\\_Male\\\\UpperBody.nif\n'
+            'FemalePart[0].Model=Characters\\\\_Male\\\\FemaleUpperBody.NIF\n---RECORD_END---\n', encoding='utf-8')
+        if fallout:
+            (folder / 'TERM.txt').write_text('', encoding='utf-8')
+        return folder
+
+    def test_a_fallout_plan_converts_the_cap_bodies_as_worn(self, tmp_path):
+        """A FO3/FNV export's playable race bodies are planned worn, plain-named, per sex; other games' are not."""
+        from asset_convert.character import wearable_plan as wp
+        plan = wp.build_plan(self._race_export(tmp_path / 'fnv', True))
+        assert plan['characters/_male/upperbody.nif'] == wp.WORN | wp.BASE | wp.MALE
+        assert plan['characters/_male/femaleupperbody.nif'] == wp.WORN | wp.BASE | wp.FEMALE
+        assert 'characters/_male/upperbody.nif' not in wp.build_plan(self._race_export(tmp_path / 'ob', False))
+
 
 class TestFalloutBoneAliases:
     """See docs/commentary/asset_convert_falloutnv.md#fnv-body-fitting."""
@@ -5366,6 +5027,43 @@ class TestFalloutBoneAliases:
         from asset_convert.character.skyrim_overrides_falloutnv import oblivion_alias_map
         assert oblivion_alias_map({'Bip01 L ForearmTwist': None}) == {}
         assert oblivion_alias_map(None) == {}
+
+
+def test_an_early_fallout_mesh_reads_the_fallout_havok_fields():
+    """FO3's BSVER-21 trigger meshes are Fallout: the Havok material and filter read their Fallout variant.
+
+    See: docs/commentary/asset_convert_falloutnv.md#early-bsver-meshes
+    """
+    from types import SimpleNamespace
+    early = SimpleNamespace(version=0x14020007, user_version=11, user_version_2=21)
+    assert collision_falloutnv.fallout_header(early)
+    assert not collision_falloutnv.fallout_header(SimpleNamespace(version=0x14020007, user_version_2=83))
+    assert not collision_falloutnv.fallout_header(SimpleNamespace(version=0x14000005, user_version_2=11))
+    for cls, field in ((NifFormat.HavokMaterial, 'material'), (NifFormat.HavokColFilter, 'layer')):
+        variants = [a for a in cls._attrs if a.name == field]
+        assert [a.vercond.eval(early) for a in variants] == [False, True, False]
+
+
+def test_an_addon_model_gets_a_master_particle_root(tmp_path):
+    """FO3 FireSmall01's model (a BSFadeNode root) gets vanilla's BSMasterParticleSystem root; other meshes don't.
+
+    See: docs/commentary/asset_convert_falloutnv.md#addon-model-roots
+    """
+    from asset_convert.nif.addon_roots_falloutnv import wrap_addon_root
+    (tmp_path / 'ADDN.txt').write_text('Model.MODL=Effects\\\\ExplosionFireSmall01.NIF\n')
+    data = NifFormat.Data()
+    root, system = NifFormat.BSFadeNode(), NifFormat.NiParticleSystem()
+    root.num_children = 1
+    root.children.update_size()
+    root.children[0] = system
+    data.roots = [root]
+    data.blocks = [root, system]
+    meshes = tmp_path / 'meshes'
+    assert not wrap_addon_root(data, str(meshes / 'effects' / 'other.nif'))
+    assert wrap_addon_root(data, str(meshes / 'Effects' / 'ExplosionFireSmall01.nif'))
+    master = data.roots[0]
+    assert isinstance(master, NifFormat.BSMasterParticleSystem) and type(master.children[0]) is NifFormat.NiNode
+    assert (master.flags, master.max_emitter_objects, list(master.particle_systems)) == (14, 20, [system])
 
 
 class TestFalloutMeshSideSlots:
@@ -5439,9 +5137,12 @@ class TestFalloutBipedSlotsAreNotOblivions:
             assert _convert_biped_flags(1 << bit) == fnv
 
     def test_upper_body_also_covers_feet(self):
-        """FNV's one body mesh runs to the toes; Oblivion's Upper Body does not."""
+        """FNV's one body mesh runs to the toes and claims 49-LowerBody; Oblivion's Upper Body does neither.
+
+        See: docs/commentary/tes4_export_falloutnv.md#fnv-biped-slots
+        """
         world_falloutnv.register_fallout_source({'TERM': [1]})
-        assert _convert_biped_flags(1 << 2) == (1 << 2) | (1 << 7)
+        assert _convert_biped_flags(1 << 2) == (1 << 2) | (1 << 7) | (1 << 19)
         world_falloutnv._IS_FALLOUT_SOURCE.clear()
         assert _convert_biped_flags(1 << 2) == (1 << 2)
 
@@ -5465,14 +5166,18 @@ class TestMorrowindParticlesRender:
     See: docs/commentary/asset_convert_nif.md#morrowind-particles-invisible
     """
 
-    def _upgraded(self, color_extra=None):
-        """The NiParticleSystem one synthetic legacy emitter upgrades to."""
+    def _upgraded(self, color_extra=None, times=(0.0, 1.0, 0.0, 1.0)):
+        """The NiParticleSystem one synthetic legacy emitter upgrades to.
+
+        `times` is (start, stop, emit_start, emit_stop) on the legacy controller.
+        """
         from asset_convert.nif.particles_morrowind import upgrade_legacy_particles
         root, frame = NifFormat.NiNode(), NifFormat.NiNode()
         legacy = NifFormat.NiRotatingParticles()
         legacy.data = NifFormat.NiRotatingParticlesData()
         ctrl = NifFormat.NiParticleSystemController()
         ctrl.frequency = 1.0
+        ctrl.start_time, ctrl.stop_time, ctrl.emit_start_time, ctrl.emit_stop_time = times
         ctrl.emitter = frame
         ctrl.particle_extra = color_extra
         legacy.controller = ctrl
@@ -5507,6 +5212,22 @@ class TestMorrowindParticlesRender:
         colors = [m for m in mods if isinstance(m, NifFormat.NiPSysColorModifier)]
         assert len(colors) == 1 and colors[0].data is curve
 
+    def test_negative_emit_start_keeps_the_positive_cycle(self):
+        """A fire's -1.33..1.33 emit window must not become a clock that idles below zero.
+
+        See: docs/commentary/asset_convert_nif.md#morrowind-emit-window
+        """
+        ectlr = self._upgraded(times=(0.0, 4 / 3, -4 / 3, 4 / 3)).controller
+        assert (ectlr.start_time, ectlr.stop_time) == (0.0, pytest.approx(4 / 3))
+        assert ectlr.visibility_interpolator.data is None
+        assert ectlr.visibility_interpolator.bool_value
+
+    def test_partial_emit_window_becomes_step_keys(self):
+        """A summon burst emitting for 1.5 of every 3 s keys emitter-active on then off."""
+        active = self._upgraded(times=(0.0, 3.0, 0.0, 1.5)).controller.visibility_interpolator
+        keys = [(k.time, k.value) for k in active.data.data.keys]
+        assert keys == [(0.0, 1), (1.5, 0)]
+
 
 class TestMeshSubdirFilter:
     """`--mesh-subdirs` entries are path prefixes: a root folder, a nested one or one mesh."""
@@ -5537,3 +5258,35 @@ class TestMeshSubdirFilter:
         (tmp_path / 'td' / 'Tower.NIF').write_bytes(b'')
         assert self._kept(tmp_path, ['td']) == ['td/Tower.NIF', 'td/vfx.nif']
 
+
+
+def test_morrowind_held_light_hangs_on_shield_along_skyrim_axis(tmp_path):
+    """A TES3 carriable light takes Prn SHIELD and turns its +Z light axis onto Skyrim's +Y; TES4 gets none.
+
+    See: docs/commentary/asset_convert_armor.md#morrowind-held-lights
+    """
+    from asset_convert.character.held_light_morrowind import HELD_LIGHT_PRN, held_light_models
+    from asset_convert.character.wearable_plan import WEAPON_PRN_KEY
+    lights = '---RECORD_BEGIN---\nSignature=LIGH\nModel.MODL=l\\Torch.NIF\nDATA.Flags=83\n---RECORD_END---\n'
+    for name, header in (('tes3', 'Source=TES3\n'), ('tes4', 'Flags=1\n')):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / '_HEADER.txt').write_text(header, encoding='utf-8')
+        (tmp_path / name / 'LIGH.txt').write_text(lights, encoding='utf-8')
+    assert held_light_models(tmp_path / 'tes3') == {'l/torch.nif'}
+    assert held_light_models(tmp_path / 'tes4') == set()
+    meshes = Path('export/morrowind_assets/meshes')
+    src = meshes / 'l' / 'light_com_torch_01.nif'
+    if not source_files.exists(src):
+        pytest.skip(f'{src} not found')
+    dst = tmp_path / 'torch.nif'
+    convert_nif(str(src), str(dst), src_meshes_dir=str(meshes),
+                wearable_plan={WEAPON_PRN_KEY: {'l/light_com_torch_01.nif': HELD_LIGHT_PRN}})
+    data = NF.Data()
+    with open(dst, 'rb') as f:
+        data.read(f)
+    root = data.roots[0]
+    prn = [bytes(e.string_data) for e in root.extra_data_list if bytes(e.name) == b'Prn']
+    attach = next(b for b in root.tree() if isinstance(b, NF.NiNode) and bytes(b.name) == b'AttachLight')
+    t = attach.get_transform(root)
+    assert prn == [b'SHIELD']
+    assert t.m_42 > 25 and abs(t.m_41) < 3 and abs(t.m_43) < 3

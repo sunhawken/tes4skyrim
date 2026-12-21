@@ -6,6 +6,8 @@ real root motion). Tests that need source assets or hkxcmd skip cleanly when
 they are absent.
 """
 
+import math
+import re
 import os
 import subprocess
 import sys
@@ -23,6 +25,8 @@ from asset_convert.havok.kf_decode import (decode_kf, eval_bspline,
                                      split_root_motion, knots,
                                      basis_weights)
 from asset_convert.havok.hkx_xml import HKXCMD
+from asset_convert.sources import source_files
+from asset_convert.nif.nifcore import NifFormat
 
 DOG_DIR = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                        'creatures', 'dog')
@@ -31,7 +35,7 @@ DOG_FORWARD = os.path.join(DOG_DIR, 'forward.kf')
 DOG_IDLE = os.path.join(DOG_DIR, 'idle.kf')
 
 needs_assets = pytest.mark.skipif(
-    not os.path.exists(DOG_FORWARD), reason='Oblivion export assets missing')
+    not source_files.exists(DOG_FORWARD), reason='Oblivion export assets missing')
 needs_hkxcmd = pytest.mark.skipif(
     not os.path.exists(HKXCMD), reason='hkxcmd.exe missing')
 
@@ -137,14 +141,11 @@ class TestSkeletonHkx:
             assert b.parent < i
 
     def test_quat_matrix_roundtrip(self):
-        from asset_convert.nif.pyffi_monkey_patch import apply_patches
-        apply_patches()
         from asset_convert.havok.hkx_skeleton import (mat33_to_quat_xyzw,
                                                 find_skeleton_root,
                                                 quat_xyzw_to_mat33)
-        from pyffi.formats.nif import NifFormat
         data = NifFormat.Data()
-        with open(DOG_SKEL, 'rb') as f:
+        with source_files.open_binary(DOG_SKEL) as f:
             data.read(f)
         root = find_skeleton_root(data)
         stack = [root]
@@ -296,7 +297,7 @@ class TestPerPluginProjectNamespace:
                       'build_project_xml'):
             monkeypatch.setattr(hkx_behavior, build, lambda *a, **k: '')
         clip_set = types.SimpleNamespace(clips={}, clip_meta=[],
-                                         cast_release_offset=None)
+                                         cast_release_offset=None, bow_times=None)
         hkx_behavior._write_project_files(
             hkx_behavior.project_layout('rat', 'oblivion'), str(tmp_path),
             clip_set, [], {}, None, [], [])
@@ -487,6 +488,27 @@ class TestAnimCacheFragments:
         assert asd[2] == '2' and asd[3:5] == ['FullCharacter.txt', '_gun.txt']
         assert asd[-8:] == frag['animsetdata_append'][0]['block']
 
+    def test_two_plugins_appending_to_one_project_stay_aligned(self):
+        """Fallout 3 and New Vegas both add TES4Guns.txt to one project: the first stays, the
+        repeat is dropped with its clips, and a third plugin's other set file lands whole."""
+        from asset_convert.havok.animation_data import (
+            compose_animationdata, compose_animationsetdata)
+
+        def frag(set_file, clip):
+            """One plugin's clip + set-file append to the wolf project."""
+            return {'animdata_append': [{'project': 'wolfproject.txt',
+                                         'clips': [clip, '0', '1', '0', '0', '0', '']}],
+                    'animsetdata_append': [{'entry': 'WolfProjectData\\WolfProject.txt',
+                                            'set_file': set_file,
+                                            'block': ['V3', '0', '1', 'iRightHandType', '10', '10', '0', '0']}]}
+        frags = [frag('TES4Guns.txt', 'FO3Gun'), frag('TES4Guns.txt', 'NVGun'), frag('_other.txt', 'Other')]
+        ad = compose_animationdata(_base_ad(), frags)
+        assert ad[2] == str(11 + 14) and 'NVGun' not in ad
+        assert ad[3 + 11:3 + 25:7] == ['FO3Gun', 'Other']
+        asd = compose_animationsetdata(_base_asd(), frags)
+        assert asd[2] == '3' and asd[3:6] == ['FullCharacter.txt', 'TES4Guns.txt', '_other.txt']
+        assert asd[-16:] == frags[0]['animsetdata_append'][0]['block'] * 2
+
     def test_singlefile_copy_adds_only_new_projects(self, tmp_path):
         """A mod's full singlefile copies, moved into a folder of their own,
         register the projects the base lacks and skip the ones it has, so
@@ -559,7 +581,7 @@ class TestAnimCacheFragments:
 SCAMP_DIR = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                          'creatures', 'scamp')
 needs_scamp = pytest.mark.skipif(
-    not os.path.exists(os.path.join(SCAMP_DIR, 'castself.kf')),
+    not source_files.exists(os.path.join(SCAMP_DIR, 'castself.kf')),
     reason='Oblivion scamp export assets missing')
 
 
@@ -690,6 +712,65 @@ class TestCastLane:
         assert f'<hkparam name="id">{stop_id}</hkparam>' in xml
 
 
+SKELETON_DIR = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
+                            'creatures', 'skeleton')
+
+
+@pytest.mark.skipif(not source_files.exists(os.path.join(SKELETON_DIR, 'bowattack.kf')),
+                    reason='skeleton export assets missing')
+class TestBowChain:
+    """A bow clip becomes vanilla's draw -> drawn hold -> release chain.
+
+    See: docs/commentary/asset_convert_creature.md#creature-bow-chain
+    """
+
+    def _clips(self):
+        """The skeleton's clips with its bow attack claimed as the bow."""
+        from asset_convert.havok.hkx_behavior import classify_clips
+        clips = classify_clips(SKELETON_DIR)
+        kf = next(a for a in clips['attacks'] if 'bowattack' in a.lower())
+        clips['attacks'].remove(kf)
+        clips['bow'] = kf
+        return clips
+
+    def test_split_is_anchored_on_hold_and_release_keys(self):
+        """Draw ends at the authored Hold key; the arrow leaves at the Release key."""
+        from asset_convert.havok.hkx_anim import (CAST_LOOP_SECONDS, bow_markers,
+                                                  decode_clip, split_bow_clip)
+        clip, _m = decode_clip(self._clips()['bow'], 30.0)
+        keys = bow_markers(clip.text_keys)
+        draw, drawn, release, attach, offset = split_bow_clip(clip)
+        assert abs(draw.duration - keys['hold']) < 0.05
+        assert abs(drawn.duration - CAST_LOOP_SECONDS) < 1e-6
+        assert abs(release.duration - (clip.duration - keys['hold'])) < 0.05
+        assert attach == keys['attach']
+        assert abs(keys['hold'] + offset - keys['release']) < 1e-6
+
+    def test_states_chain_draw_drawn_release(self):
+        """Draw enters on bowAttackStart and ends on bowDrawn; only Drawn loops."""
+        from asset_convert.havok.hkx_behavior import state_defs
+        bow = [(n, loop, enter, end) for n, _k, loop, enter, end in state_defs(self._clips())
+               if n.startswith('Bow_')]
+        assert bow == [('Bow_Draw', False, 'bowAttackStart', 'bowDrawn'),
+                       ('Bow_Drawn', True, None, None),
+                       ('Bow_Release', False, None, 'returnToDefault')]
+
+    def test_graph_speaks_the_engine_bow_handshake(self):
+        """Without BowDraw/BowRelease notifies the engine never leaves attack state 9."""
+        from asset_convert.havok.hkx_behavior import build_behavior_xml
+        xml = build_behavior_xml('TES4SkeletonBehavior', self._clips())
+        for evt in ('bowAttackStart', 'attackRelease', 'bowDrawn', 'BowDraw',
+                    'BowRelease', 'arrowAttach', 'arrowRelease', 'bowReset'):
+            assert evt in xml, evt
+
+
+def test_morrowind_hand_bones_attach_as_skyrim_hand_nodes():
+    """Morrowind's Weapon Bone / Shield Bone carry Skyrim's WEAPON / SHIELD attach names."""
+    from asset_convert.havok.hkx_skeleton import ATTACH_RENAMES
+    assert ATTACH_RENAMES['Weapon Bone'] == 'WEAPON'
+    assert ATTACH_RENAMES['Shield Bone'] == 'SHIELD'
+
+
 # ---------------------------------------------------------------------------
 # Ghost/wraith dissolve: NiVisController -> bone scale (docs/creature_conversion
 # ---------------------------------------------------------------------------
@@ -699,7 +780,7 @@ GHOST_DIR = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
 GHOST_DEATH = os.path.join(GHOST_DIR, 'death.kf')
 
 needs_ghost = pytest.mark.skipif(
-    not os.path.exists(GHOST_DEATH), reason='ghost export assets missing')
+    not source_files.exists(GHOST_DEATH), reason='ghost export assets missing')
 
 
 @needs_ghost
@@ -857,7 +938,7 @@ class TestDissolveDetection:
     def test_wraith_death_is_a_dissolve(self):
         p = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                          'creatures', 'wraith', 'death.kf')
-        if not os.path.exists(p):
+        if not source_files.exists(p):
             pytest.skip('wraith assets missing')
         assert self._detect(p)['dissolves'] is True
 
@@ -867,7 +948,7 @@ class TestDissolveDetection:
         # mistaken for a dissolving creature.
         p = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                          'creatures', 'willothewisp', 'death.kf')
-        if not os.path.exists(p):
+        if not source_files.exists(p):
             pytest.skip('willothewisp assets missing')
         assert self._detect(p)['dissolves'] is False
 
@@ -949,13 +1030,12 @@ class TestDeathPileExtraction:
         import numpy as np
         from asset_convert.havok.creature_mesh import extract_death_pile
         from asset_convert.havok.hkx_behavior import detect_dissolve
-        from pyffi.formats.nif import NifFormat
 
         skel = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                             'creatures', folder, 'skeleton.nif')
         kf = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                           'creatures', folder, 'death.kf')
-        if not (os.path.exists(skel) and os.path.exists(kf)):
+        if not (source_files.exists(skel) and source_files.exists(kf)):
             pytest.skip(f'{folder} assets missing')
         info = detect_dissolve({'death': (decode_kf(kf)[0], None)})
         dst = str(tmp_path / f'{folder}pile.nif')
@@ -1014,7 +1094,7 @@ class TestDeathPileExtraction:
         from asset_convert.havok.creature_mesh import extract_death_pile
         skel = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                             'creatures', 'ghost', 'skeleton.nif')
-        if not os.path.exists(skel):
+        if not source_files.exists(skel):
             pytest.skip('ghost assets missing')
         dst = str(tmp_path / 'none.nif')
         assert extract_death_pile(skel, dst, reveal_holders=()) is False
@@ -1031,8 +1111,7 @@ class TestParticleColor:
 
     def _convert(self, tmp_path):
         from asset_convert.nif.nif_converter import convert_nif
-        from pyffi.formats.nif import NifFormat
-        if not os.path.exists(self.GHOST_SKEL):
+        if not source_files.exists(self.GHOST_SKEL):
             pytest.skip('ghost assets missing')
         dst = str(tmp_path / 'skeleton.nif')
         convert_nif(self.GHOST_SKEL, dst, creature=True)
@@ -1100,12 +1179,11 @@ class TestPileCollision:
         from asset_convert.havok.creature_mesh import extract_death_pile
         from asset_convert.nif.nif_converter import convert_nif
         from asset_convert.havok.hkx_behavior import detect_dissolve
-        from pyffi.formats.nif import NifFormat
         skel = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                             'creatures', folder, 'skeleton.nif')
         kf = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                           'creatures', folder, 'death.kf')
-        if not (os.path.exists(skel) and os.path.exists(kf)):
+        if not (source_files.exists(skel) and source_files.exists(kf)):
             pytest.skip(f'{folder} assets missing')
         info = detect_dissolve({'death': (decode_kf(kf)[0], None)})
         raw = str(tmp_path / 'raw.nif')
@@ -1170,7 +1248,7 @@ class TestPileCollision:
 FISH_DIR = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                         'creatures', 'slaughterfish')
 needs_fish = pytest.mark.skipif(
-    not os.path.exists(os.path.join(
+    not source_files.exists(os.path.join(
         FISH_DIR, 'swimhandtohandattackequip.kf')),
     reason='Oblivion slaughterfish export assets missing')
 
@@ -1227,8 +1305,8 @@ class TestCastPin:
     its cast clip in bAnimationDriven_IsActive, pointer-traced).
 
     An all-zero `Rooted` MOVT switched by `iState = cond((IsCasting==1),..)`
-    at the root was tried first and BROKE casting entirely in game — these
-    tests also pin its removal.
+    BROKE casting in game: zero strafe columns. Only a strafing `Magic` MOVT
+    is switched to, and only for a caster without strafe clips.
     """
 
     def _cast_bindings(self, xml):
@@ -1305,6 +1383,30 @@ class TestCastPin:
                                  movement_types=mts)
         assert 'Rooted' not in xml
         assert 'cond((IsCasting' not in xml
+
+    @needs_scamp
+    def test_unstrafed_caster_switches_to_its_magic_movt(self):
+        """A caster without strafe clips points iState at its Magic MOVT while IsCasting, after the swim switch."""
+        from asset_convert.havok.hkx_behavior import (build_behavior_xml,
+                                                classify_clips,
+                                                movement_type_names)
+        mts = movement_type_names('scamp', has_swim=True, unstrafed_caster=True)
+        assert mts[-1] == 'TES4scampMagic', mts
+        xml = build_behavior_xml('tes4oblivion_scampbehavior', classify_clips(SCAMP_DIR),
+                                 movement_types=mts)
+        swim = xml.index('iState = cond((isSwimming == 1), iState_TES4scampSwim, iState_TES4scampDefault)')
+        magic = xml.index('iState = cond((IsCasting == 1), iState_TES4scampMagic, iState)')
+        assert swim < magic
+
+    def test_magic_movt_strafes_at_its_forward_speeds(self):
+        """The Magic SPED is Default's with all four strafe columns at the forward walk/run."""
+        import struct
+        from tes5_import.actors.creature_races import movt_sped, movt_sped_magic
+        speeds = {'walk': 238.6, 'run': 606.0, 'back': 190.9}
+        magic = struct.unpack('<11f', movt_sped_magic(speeds))
+        default = struct.unpack('<11f', movt_sped(speeds))
+        assert magic[:4] == default[4:6] * 2
+        assert magic[4:] == default[4:]
 
 
 @needs_scamp
@@ -1394,7 +1496,7 @@ class TestWaterNativePromotion:
         # the mudcrab walks AND swims -- it must keep the land graph
         from asset_convert.havok.hkx_behavior import classify_clips
         crab = os.path.join(os.path.dirname(FISH_DIR), 'mudcrab')
-        if not os.path.isdir(crab):
+        if not source_files.is_dir(crab):
             pytest.skip('mudcrab export assets missing')
         c = classify_clips(crab)
         assert c['swim'].get('forward'), 'mudcrab lost its swim set'
@@ -1426,7 +1528,7 @@ ASHSLAVE_DIR = os.path.join(REPO, 'export', 'Morrowind_ob.esm', 'meshes',
 MURK_DIR = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                         'creatures', 'murkdweller')
 
-needs_mw = pytest.mark.skipif(not os.path.isdir(NIXHOUND_DIR),
+needs_mw = pytest.mark.skipif(not source_files.is_dir(NIXHOUND_DIR),
                               reason='Morrowind_ob export assets missing')
 
 
@@ -1441,7 +1543,7 @@ class TestAnimGroupFallback:
 
     def test_read_animgroup_is_the_sequence_name(self):
         from asset_convert.havok.behavior_clips import read_animgroup
-        if not os.path.isdir(NIXHOUND_DIR):
+        if not source_files.is_dir(NIXHOUND_DIR):
             pytest.skip('Morrowind_ob export assets missing')
         assert read_animgroup(
             os.path.join(NIXHOUND_DIR, 'walkforward.kf')) == 'Forward'
@@ -1469,7 +1571,7 @@ class TestAnimGroupFallback:
     def test_ash_slave_gets_a_forward_state(self):
         # same defect, different folder tree (meshes/morroblivion/**)
         from asset_convert.havok.hkx_behavior import classify_clips
-        if not os.path.isdir(ASHSLAVE_DIR):
+        if not source_files.is_dir(ASHSLAVE_DIR):
             pytest.skip('Morroblivion sixthhouse assets missing')
         c = classify_clips(ASHSLAVE_DIR)
         assert c['locomotion'].get('MoveForward'), 'ash slave will slide'
@@ -1479,7 +1581,7 @@ class TestAnimGroupFallback:
         # the murkdweller ships a full land set AND a full swim set, so the
         # land slots must not be filled from swim-prefixed clips.
         from asset_convert.havok.hkx_behavior import classify_clips
-        if not os.path.isdir(MURK_DIR):
+        if not source_files.is_dir(MURK_DIR):
             pytest.skip('murkdweller export assets missing')
         c = classify_clips(MURK_DIR)
         for slot in ('run', 'run_back'):
@@ -1511,15 +1613,15 @@ LANDDREUGH_SKEL = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                                'creatures', 'landdreugh', 'skeleton.nif')
 MUDCRAB_SKEL = os.path.join(REPO, 'export', 'Oblivion.esm', 'meshes',
                             'creatures', 'mudcrab', 'skeleton.nif')
-needs_alit = pytest.mark.skipif(not os.path.exists(ALIT_SKEL),
+needs_alit = pytest.mark.skipif(not source_files.exists(ALIT_SKEL),
                                 reason='Morrowind_ob export assets missing')
-needs_landdreugh = pytest.mark.skipif(not os.path.exists(LANDDREUGH_SKEL),
+needs_landdreugh = pytest.mark.skipif(not source_files.exists(LANDDREUGH_SKEL),
                                       reason='Oblivion export assets missing')
-needs_mudcrab = pytest.mark.skipif(not os.path.exists(MUDCRAB_SKEL),
+needs_mudcrab = pytest.mark.skipif(not source_files.exists(MUDCRAB_SKEL),
                                    reason='Oblivion export assets missing')
 TURRET_SKEL = os.path.join(REPO, 'export', 'FalloutNV.esm', 'meshes',
                            'creatures', 'sentryturret', 'skeleton.nif')
-needs_turret = pytest.mark.skipif(not os.path.exists(TURRET_SKEL),
+needs_turret = pytest.mark.skipif(not source_files.exists(TURRET_SKEL),
                                   reason='FalloutNV export assets missing')
 
 
@@ -1531,7 +1633,7 @@ class TestRagdollBijection:
         bones = load_skeleton_bones(skel)
         return bones, extract_ragdoll(skel, bones)
 
-    @pytest.mark.skipif(not os.path.exists(ALIT_SKEL),
+    @pytest.mark.skipif(not source_files.exists(ALIT_SKEL),
                         reason='Morrowind_ob export assets missing')
     def test_alit_duplicate_named_bodies_map_to_distinct_bones(self):
         # alit hangs a CollisionNode/EnableCollisions proxy pair under each
@@ -1547,7 +1649,7 @@ class TestRagdollBijection:
         for p in parts:
             assert bones[p.anim_index].name in p.name
 
-    @pytest.mark.skipif(not os.path.exists(ALIT_SKEL),
+    @pytest.mark.skipif(not source_files.exists(ALIT_SKEL),
                         reason='Morrowind_ob export assets missing')
     def test_alit_every_child_part_has_a_constraint(self):
         # a parented part with no constraint would ship null constraint data
@@ -1601,9 +1703,8 @@ class TestRagdollBijection:
     def _dfs_bodies(self, skel):
         from asset_convert.havok.hkx_ragdoll import plan_ragdoll_tree, decode_name
         from asset_convert.havok.hkx_skeleton import BONE_RENAMES
-        from pyffi.formats.nif import NifFormat
         d = NifFormat.Data()
-        with open(skel, 'rb') as f:
+        with source_files.open_binary(skel) as f:
             d.read(f)
         plan = plan_ragdoll_tree(d)
         names = [decode_name(n) for n in plan['body_nodes']]
@@ -1676,9 +1777,8 @@ class TestRagdollBijection:
         from asset_convert.collision.collision_constraints import (
             enforce_ragdoll_tree)
         from asset_convert.havok.hkx_ragdoll import plan_ragdoll_tree, decode_name
-        from pyffi.formats.nif import NifFormat
         d = NifFormat.Data()
-        with open(ALIT_SKEL, 'rb') as f:
+        with source_files.open_binary(ALIT_SKEL) as f:
             d.read(f)
         root = d.roots[0]
         assert enforce_ragdoll_tree(d, root) > 0
@@ -1709,9 +1809,8 @@ class TestRagdollBijection:
         from asset_convert.collision.collision_constraints import (
             enforce_ragdoll_tree)
         from asset_convert.havok.hkx_ragdoll import plan_ragdoll_tree
-        from pyffi.formats.nif import NifFormat
         d = NifFormat.Data()
-        with open(MUDCRAB_SKEL, 'rb') as f:
+        with source_files.open_binary(MUDCRAB_SKEL) as f:
             d.read(f)
         plan = plan_ragdoll_tree(d)
         doubled = [n for n in plan['body_nodes']
@@ -1734,9 +1833,8 @@ class TestRagdollBijection:
         from asset_convert.collision.collision_constraints import (
             enforce_ragdoll_tree)
         from asset_convert.havok.hkx_ragdoll import plan_ragdoll_tree
-        from pyffi.formats.nif import NifFormat
         d = NifFormat.Data()
-        with open(TURRET_SKEL, 'rb') as f:
+        with source_files.open_binary(TURRET_SKEL) as f:
             d.read(f)
         plan = plan_ragdoll_tree(d)
         authored = [n for n in plan['body_nodes']
@@ -1764,9 +1862,8 @@ class TestRagdollBijection:
         from asset_convert.collision.collision_constraints import (
             enforce_ragdoll_tree, joint_descriptor, reverse_constraint_ends)
         from asset_convert.havok.hkx_ragdoll import plan_ragdoll_tree, decode_name
-        from pyffi.formats.nif import NifFormat
         d = NifFormat.Data()
-        with open(LANDDREUGH_SKEL, 'rb') as f:
+        with source_files.open_binary(LANDDREUGH_SKEL) as f:
             d.read(f)
         plan = plan_ragdoll_tree(d)
         pelvis, spine = plan['body_nodes'][0], next(
@@ -1827,7 +1924,7 @@ class TestAccumBindPoseLeak:
         """NonAccum starts at the source's authored `yaw` after the split."""
         from asset_convert.havok.kf_decode import split_root_motion
         path = os.path.join(ASHVAMP_DIR, kf)
-        if not os.path.exists(path):
+        if not source_files.exists(path):
             pytest.skip('ash vampire not exported')
         clip = decode_kf(path)[0]
         pre = {t.bone: np.array(t.rotations[0], copy=True)
@@ -1845,7 +1942,7 @@ class TestAccumBindPoseLeak:
         """The split must not disturb the NonAccum height (the turn's sway is pose)."""
         from asset_convert.havok.kf_decode import split_root_motion
         path = os.path.join(ASHVAMP_DIR, 'turnleft.kf')
-        if not os.path.exists(path):
+        if not source_files.exists(path):
             pytest.skip('ash vampire not exported')
         clip = decode_kf(path)[0]
         pre = {t.bone: np.array(t.translations[0], copy=True)
@@ -1868,7 +1965,7 @@ class TestSpeedBakeFrameFloor:
         from asset_convert.havok.hkx_anim import (MIN_BAKED_FRAMES, decode_clip,
                                             speed_bake_factor)
         path = os.path.join(ASHVAMP_DIR, 'walkforward.kf')
-        if not os.path.exists(path):
+        if not source_files.exists(path):
             pytest.skip('ash vampire not exported')
         clip, motion = decode_clip(path, 30.0)
         end = motion['translations'][-1]
@@ -1953,3 +2050,112 @@ def test_mount_preloads_vanilla_paired_clips():
     assert ('1343509563', '2690022896', '7891816') in mount
     assert ('1343509563', '957333247', '7891816') in mount
     assert len(mount) == 3 and len(_preload_triples(base)) == 1
+
+
+def _path_interp(points, tangents, flags, axis=1, duration=4.0):
+    """A stand-in NiPathInterpolator: a closed path through `points` (Hermite tangents), swept 0 -> 1."""
+    from types import SimpleNamespace as NS
+    vec = lambda v: NS(x=v[0], y=v[1], z=v[2])
+    keys = [NS(time=i / (len(points) - 1), value=vec(p), forward=vec(t), backward=vec(t))
+            for i, (p, t) in enumerate(zip(points, tangents))]
+    pct = [NS(time=0.0, value=0.0), NS(time=duration, value=1.0)]
+    return NS(unknown_short=flags, unknown_short_2=axis, pos_data=NS(data=NS(keys=keys)),
+              float_data=NS(data=NS(keys=pct)))
+
+
+def test_path_interpolator_circles_and_follows():
+    """A 4-segment Hermite circle (the circling seagull's) is walked at constant speed, the node's Y axis
+    along the path (Follow), as Gamebryo plays NiPathInterpolator."""
+    from asset_convert.havok.kf_decode import _sample_path
+    r, k = 175.0, 175.0 * math.pi / 2 * 1.0434  # quarter-circle Hermite tangent
+    points = [(0, 0, 0), (r, -r, 0), (2 * r, 0, 0), (r, r, 0), (0, 0, 0)]
+    tangents = [(0, -k, 0), (k, 0, 0), (0, k, 0), (-k, 0, 0), (0, -k, 0)]
+    times = np.linspace(0.0, 4.0, 121)
+    trans, rots = _sample_path(_path_interp(points, tangents, 0x10 | 0x20), times)
+    radius = np.linalg.norm(trans - np.array([r, 0.0, 0.0]), axis=1)
+    assert radius.min() > 0.97 * r and radius.max() < 1.03 * r
+    w, x, y, z = rots.T
+    heading = np.stack([2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)], axis=1)
+    travel = np.diff(trans, axis=0)
+    travel /= np.linalg.norm(travel, axis=1, keepdims=True)
+    assert np.einsum('ij,ij->i', heading[:-1], travel).min() > 0.95
+
+
+def test_path_interpolator_without_follow_keeps_rotation():
+    """An open curve without Follow: only the place moves, stopping at its end; no rotation channel."""
+    from asset_convert.havok.kf_decode import _sample_path
+    trans, rots = _sample_path(_path_interp([(0, 0, 0), (10, 0, 0)], [(10, 0, 0), (10, 0, 0)], 0x10 | 0x2),
+                               np.linspace(0.0, 4.0, 5))
+    assert rots is None and trans[0] == pytest.approx([0, 0, 0]) and trans[-1] == pytest.approx([10, 0, 0])
+
+
+def test_an_embedded_gun_fires_from_the_aim_height_on_its_projectile_node():
+    """WEAPON becomes a skeleton.nif node under the root bone (the engine looks it up there) at the projectile
+    node's x / y and 0.75 of the bound top in the actor's frame, which the root plays at (offset from the root's
+    bind pose it sat at 153, fo3 m11_40); the authored hand keeps its tracks as TES4WeaponHand.
+
+    See: docs/commentary/asset_convert_falloutnv.md#embedded-gun-origin
+    """
+    from asset_convert.havok.hkx_anim import _merged_tracks
+    from asset_convert.havok.hkx_skeleton import Bone
+    from asset_convert.havok.ragdoll_math import bone_worlds
+    from asset_convert.havok.weapon_node_falloutnv import HAND_BONE, WEAPON_BONE, aim_weapon
+    turn = (0.0, 0.0, 0.7071068, 0.7071068)
+    bones = [Bone('NPC Root [Root]', -1, (0.0, 0.0, 378.0), turn, 1.0, 'Bip01'),
+             Bone('WEAPON', 0, (100.0, 0.0, -81.0), (0.5, 0.5, 0.5, 0.5), 1.0, 'Weapon'),
+             Bone('ProjectileNode_Laser', 0, (63.0, 0.0, 295.0), (0.0, 0.0, 0.0, 1.0), 1.0, 'ProjectileNode_Laser')]
+    renamed, node = aim_weapon(bones, 'ProjectileNode_Laser', 709.0)
+    laser = bone_worlds(bones)[2][1]
+    assert node['parent'] == 'NPC Root [Root]' and node['quat_xyzw'] == [0.0, 0.0, 0.0, 1.0]
+    assert np.allclose(node['translation'], (laser[0], laser[1], 531.75), atol=1e-3)
+    assert renamed[1].name == HAND_BONE and renamed[1].source == 'Weapon'
+    assert WEAPON_BONE not in [b.name for b in renamed]
+    clip = type('Clip', (), {'tracks': [type('T', (), {'bone': 'Weapon', 'translations': [1], 'rotations': None,
+                                                      'scales': None})()]})()
+    tracks = _merged_tracks(clip, [b.name for b in renamed], {b.source: b.name for b in renamed})
+    assert list(tracks) == [HAND_BONE]
+    assert aim_weapon(bones, 'ProjectileNode_Laser', 0.0) == (bones, None)
+
+
+def test_a_creature_shot_clip_ends_the_attack_for_the_next_press():
+    """The shot clip raises TES4GunAttackEnd at its end: FalloutRuntime releases a held press only on it, so
+    without it a creature fired once and never again (fo3 m11_16, Liberty Prime).
+
+    See: docs/commentary/asset_convert_falloutnv.md#creature-guns
+    """
+    from asset_convert.havok.behavior_gun_falloutnv import build_gun
+    from asset_convert.havok.behavior_nodes import GraphBuilder
+    from asset_convert.havok.gun_vocabulary_falloutnv import GUN_CLASS_VAR, GUN_FIRE_EVENTS
+    gb = GraphBuilder(['returnToDefault', *GUN_FIRE_EVENTS], [(GUN_CLASS_VAR, 'INT32', 0)])
+    attack_ml = gb.add('hkbModifierList')
+    states, _wild = build_gun(gb, {'gun': {'1hp': 'x/1hpattackright.kf'}}, {}, attack_ml, 7)
+    xml = gb.render(states[0])
+    arrays = xml.split('hkbClipTriggerArray')[1:]
+    assert arrays and all(f'<hkparam name="id">{gb.eid["TES4GunAttackEnd"]}</hkparam>' in a for a in arrays)
+
+
+def test_a_fallout_gun_attack_is_a_shot_clip_not_a_melee_swing(tmp_path):
+    """`1hpattack*` / `specialanims/2hlattack*` leave the melee set; each class keeps its attackright clip; the
+    first class's equip pair is the gun draw.
+
+    See: docs/commentary/asset_convert_falloutnv.md#creature-guns
+    """
+    from asset_convert.havok.behavior_clips import state_defs
+    from asset_convert.havok.hkx_behavior_falloutnv import claim_gun_clips
+    for rel in ('1hpattackright.kf', '1hpattackrightdown.kf', 'h2hattackleft_chop.kf',
+                os.path.join('specialanims', '2hlattackright.kf'), os.path.join('specialanims', '1hpequip.kf'),
+                os.path.join('specialanims', '1hpunequip.kf')):
+        (tmp_path / rel).parent.mkdir(exist_ok=True)
+        (tmp_path / rel).write_bytes(b'')
+    kfs = {'1hpattackright': str(tmp_path / '1hpattackright.kf'),
+           '1hpattackrightdown': str(tmp_path / '1hpattackrightdown.kf'),
+           'h2hattackleft_chop': str(tmp_path / 'h2hattackleft_chop.kf')}
+    used = set()
+    guns, equip = claim_gun_clips(str(tmp_path), kfs, used)
+    assert guns == {'1hp': kfs['1hpattackright'], '2hl': str(tmp_path / 'specialanims' / '2hlattackright.kf')}
+    assert equip == (str(tmp_path / 'specialanims' / '1hpequip.kf'), str(tmp_path / 'specialanims' / '1hpunequip.kf'))
+    assert {'1hpattackright', '1hpattackrightdown', '2hlattackright', '1hpequip'} <= used
+    assert 'h2hattackleft_chop' not in used
+    clips = {'idle': None, 'locomotion': {}, 'single': {}, 'attacks': [], 'equip': {}, 'swim': {}, 'block': {},
+             'cast': {}, 'bow': None, 'combat_idle': None, 'gun': guns}
+    assert [d[0] for d in state_defs(clips)] == ['Gun_1hp', 'Gun_2hl']

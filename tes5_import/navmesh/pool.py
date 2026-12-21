@@ -13,6 +13,7 @@ from output_layout import asset_cache_chain
 import gc
 import glob
 import hashlib
+import json
 import math
 import operator
 import os
@@ -390,9 +391,9 @@ def _overhang_index(cells, refr_by_cell, radius_by_base) -> dict:
     return out
 
 
-def _spawns_by_cell(by_type: dict, master_export: dict) -> dict:
-    """{cell FormID: sorted actor spawn points} for a Morrowind source (spawn_nodes), else {}."""
-    if not is_tes3_source():
+def _spawns_by_cell(by_type: dict, master_export: dict, seed_bare: bool = False) -> dict:
+    """{cell FormID: sorted actor spawn points} for a Morrowind source or `seed_bare` (spawn_nodes), else {}."""
+    if not is_tes3_source() and not seed_bare:
         return {}
     airborne = {fid for fid, crea in _records_of(by_type, master_export, ('CREA',))
                 if is_airborne(crea)}
@@ -587,26 +588,72 @@ def drop_leveled_placements(by_type: dict, ctx_master_export=None) -> int:
     return dropped
 
 
-def gather_navm_jobs(by_type: dict, door_fids: set = None,
-                     master_export: dict = None, seedable: dict = None, regrow: dict = None) -> list:
+#: A teleport door's fields whose change moves or re-links its door triangle.
+_DOOR_KEYS = ('XTEL.Door', 'PosX', 'PosY', 'PosZ')
+
+
+def _door_cell(rec, by_square):
+    """The cell a door's triangle belongs to: its ParentCELL, or for an exterior one its grid square's cell."""
+    wrld = get_formid(rec, 'ParentWRLD')
+    if not wrld:
+        return get_formid(rec, 'ParentCELL')
+    return by_square.get((wrld, int(get_float(rec, 'PosX') // _CELL_SIZE),
+                          int(get_float(rec, 'PosY') // _CELL_SIZE)))
+
+
+def door_edit_cells(by_type: dict, master_export: dict) -> set:
+    """Cells of this plugin's where it places, moves, re-points or strips a teleport door.
+
+    See: docs/commentary/tes5_import_navmesh.md#door-edits-in-master-cells
+    """
+    offset = get_formid_index_offset()
+    master = {_shift_index(key, offset): r for key, r in records_of(master_export, 'REFR')}
+    by_square = {(get_formid(c, 'ParentWRLD'), get_int(c, 'XCLC.X'), get_int(c, 'XCLC.Y')): get_formid(c, 'FormID')
+                 for c in by_type.get('CELL', []) if get_formid(c, 'ParentWRLD') and c.get('XCLC.X')}
+    out = set()
+    for rec in by_type.get('REFR', []):
+        old = master.get(get_formid(rec, 'FormID')) or {}
+        if (rec.get('XTEL.Door') or old.get('XTEL.Door')) and any(rec.get(k) != old.get(k) for k in _DOOR_KEYS):
+            out.add(_door_cell(rec, by_square))
+    out.discard(None)
+    return out
+
+
+def _add_master_pgrds(by_type: dict, pgrd_by_cell: dict, cells: set, master_export: dict) -> None:
+    """Give each of `cells` with no pathgrid of this plugin's the masters' pathgrids, joining by_type['PGRD'] so
+    the cell writers nest the rebuilt navmesh.
+
+    See: docs/commentary/tes5_import_navmesh.md#door-edits-in-master-cells
+    """
+    need = cells - set(pgrd_by_cell)
+    for cell, recs in _by_parent_cell(values_of(master_export, 'PGRD')).items():
+        if cell in need:
+            pgrd_by_cell[cell] = recs
+            by_type.setdefault('PGRD', []).extend(recs)
+
+
+def gather_navm_jobs(by_type: dict, door_fids: set = None, master_export: dict = None,
+                     seedable: dict = None, regrow: dict = None, seed_bare: bool = False) -> list:
     """Enumerate PGRD->NAVM jobs in the order the group builders visit them.
 
-    Interiors first (block/sub-block), then exteriors per worldspace, matching
-    the builders so allocated FormIDs match the serial path.  Geometry inputs
-    merge the masters in; the jobs themselves stay driven by the plugin's OWN
-    pathgrids, so no id moves.  `seedable` collects the land cells with none,
-    `regrow` the land cells' pathgrid jobs.
+    Interiors first (block/sub-block), then exteriors per worldspace, as the
+    builders visit them so FormIDs match.  Geometry merges the masters in; jobs
+    follow the plugin's own pathgrids, and the masters' where it edits a load
+    door.  `seedable` collects the land cells with none, `regrow` the land
+    cells' pathgrid jobs.  With neither, nothing unless `seed_bare`.
 
     See: docs/commentary/tes5_import_navmesh.md#pool-orchestration
     """
     cells = by_type.get('CELL', [])
-    if not by_type.get('PGRD'):
+    edited = door_edit_cells(by_type, master_export) if master_export else set()
+    if not by_type.get('PGRD') and not seed_bare and not edited:
         _gather_exteriors([], by_type, cells, ({}, lambda _square: None, {}, {}, {}), {})
         return []
     refr_by_cell = _by_parent_cell(_merged(by_type, master_export, 'REFR'))
     pgrd_by_cell = _by_parent_cell(by_type.get('PGRD', []))
+    _add_master_pgrds(by_type, pgrd_by_cell, edited, master_export)
     indexes = (refr_by_cell, navmesh_land_at(by_type, master_export),
-               pgrd_by_cell, _spawns_by_cell(by_type, master_export),
+               pgrd_by_cell, _spawns_by_cell(by_type, master_export, seed_bare),
                _obstacles_by_cell(by_type, master_export, refr_by_cell))
     pers_doors = _persistent_doors_by_grid(cells, refr_by_cell,
                                            door_fids or set())
@@ -695,8 +742,11 @@ def _emit_interior(jobs, by_type, cell_rec, indexes, landings, master_cells) -> 
 #: Cannot reach the cached payload; see #the-tag-hashes-geometry-only.
 _TAG_EXCLUDE = frozenset({
     'edge_links.py', 'navi.py', 'split.py', 'cache_audit.py', 'pool.py',
-    'worker.py', '__init__.py', 'lookup_grid.py', 'seeding.py', 'phase.py',
+    'worker.py', '__init__.py', 'lookup_grid.py', 'seeding.py', 'phase.py', 'geom_cache.py',
 })
+
+#: Beside this module in TESRACT.exe: {generator: tag} hashed from the build's sources.
+BAKED_TAGS = 'navmesh_tags.json'
 
 #: Native source directory deciding cell geometry; its .cpp/.h are hashed with the Python, never the .pyd.
 _TAG_NATIVE = 'navgrow'
@@ -764,8 +814,8 @@ def collision_cache_chain(export_dir: str) -> tuple:
     return asset_cache_chain(export_dir, 'collision_cache.bin')
 
 
-def tag_sources() -> list:
-    """The Python sources the current generator's tag hashes.
+def tag_sources(lattice=None) -> list:
+    """The Python sources a generator's tag hashes (the configured one when `lattice` is None).
 
     The corridor's (the published cache, gated on push) are the top-level
     navmesh modules only; the lattice adds its own package, which never
@@ -773,27 +823,18 @@ def tag_sources() -> list:
     """
     here = os.path.dirname(os.path.abspath(__file__))
     srcs = glob.glob(os.path.join(here, '*.py'))
-    if navmesh_generator() != CORRIDOR:
+    if navmesh_generator() != CORRIDOR if lattice is None else lattice:
         srcs += glob.glob(os.path.join(here, 'lattice', '*.py'))
     return sorted(s for s in srcs if os.path.basename(s) not in _TAG_EXCLUDE)
 
 
-def navmesh_geom_cache(collision_cache: str):
-    """(cache_dir, tag) for the on-disk navmesh geometry cache, or None.
-
-    The tag hashes `tag_sources` and the native march, so editing navmesh
-    code misses every entry.  Each generator has its own folder (the
-    corridor's is the published one), so switching never overwrites the
-    other's entries.  Collision enters per-cell via `from_pgrd._geom_hash`.
-    Sources are hashed with LF newlines.
-
-    See: docs/commentary/tes5_import_navmesh.md#pool-orchestration
-    """
-    if not collision_cache or not os.path.exists(collision_cache):
+def source_tag(lattice: bool):
+    """The tag hashed from this checkout's sources, or None where they are absent (TESRACT.exe)."""
+    srcs = tag_sources(lattice)
+    if not srcs:
         return None
-    lattice = navmesh_generator() != CORRIDOR
     h = hashlib.sha1(b'lattice' if lattice else b'')
-    for src in tag_sources():
+    for src in srcs:
         try:
             with open(src, 'rb') as fh:
                 h.update(fh.read().replace(b'\r\n', b'\n'))
@@ -801,10 +842,38 @@ def navmesh_geom_cache(collision_cache: str):
             return None
     for body in _native_tag_sources():
         h.update(body)
+    return h.hexdigest()
+
+
+def baked_tag(lattice: bool):
+    """The tag `tools/release/build_exe.py` hashed from the build's sources and shipped in BAKED_TAGS, or None."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), BAKED_TAGS), encoding='utf-8') as fh:
+            return json.load(fh).get('lattice' if lattice else CORRIDOR)
+    except (OSError, ValueError):
+        return None
+
+
+def navmesh_geom_cache(collision_cache: str):
+    """(cache_dir, tag) for the on-disk navmesh geometry cache, or None.
+
+    The tag hashes `tag_sources` and the native march, so editing navmesh
+    code misses every entry; TESRACT.exe has no sources and reads the tag its
+    build shipped.  Each generator has its own folder (the corridor's is the
+    published one).  Collision enters per-cell via `from_pgrd._geom_hash`.
+
+    See: docs/commentary/tes5_import_navmesh.md#pool-orchestration
+    """
+    if not collision_cache or not os.path.exists(collision_cache):
+        return None
+    lattice = navmesh_generator() != CORRIDOR
+    tag = source_tag(lattice) or baked_tag(lattice)
+    if tag is None:
+        return None
     folder = 'navmesh_geom_cache' + ('_lattice' if lattice else '')
     cache_dir = os.path.join(os.path.dirname(collision_cache), folder)
     os.makedirs(cache_dir, exist_ok=True)
-    return cache_dir, h.hexdigest()
+    return cache_dir, tag
 
 
 def stamp_navmesh_cache_tag(geom_cache) -> None:
@@ -1003,14 +1072,14 @@ def precompute_navmeshes(by_type: dict, writer, base_model_by_fid: dict,
                          door_fids: set, collision_cache: str = '',
                          master_index=None, master_export: dict = None,
                          activator_fids: frozenset = frozenset(),
-                         master_navms: dict = None, stamp: bool = True) -> dict:
+                         master_navms: dict = None, stamp: bool = True, seed_bare: bool = False) -> dict:
     """Run every PGRD->NAVM conversion in parallel; return {key: (bytes, meta)}.
 
     Results are byte-identical to the single-threaded path.  The worker
     context is initialized HERE because `navm_verify.prepare` re-keys entries
     from it.  `collision_cache` is a path or a masters-first chain whose LAST
     entry is this plugin's own.  `master_navms` is master_navm_grid's map.
-    `stamp` False (a partial build) leaves the cache tag unstamped.
+    `stamp` False (a partial build) leaves the cache tag unstamped; `seed_bare` as gather_navm_jobs.
 
     See: docs/commentary/tes5_import_navmesh.md#pool-orchestration
     """
@@ -1019,7 +1088,7 @@ def precompute_navmeshes(by_type: dict, writer, base_model_by_fid: dict,
         return fallout
 
     seedable, regrow = {}, {}
-    jobs = gather_navm_jobs(by_type, door_fids, master_export, seedable, regrow)
+    jobs = gather_navm_jobs(by_type, door_fids, master_export, seedable, regrow, seed_bare)
     playable_seedable(seedable, by_type, master_export)
     if not jobs:
         return {}

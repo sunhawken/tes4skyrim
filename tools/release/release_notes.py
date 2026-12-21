@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import re
 import subprocess
 import sys
@@ -22,62 +23,63 @@ import warnings
 from pathlib import Path
 
 from core.subprocess_flags import POPEN_FLAGS
+from output_layout import DATA_ROOT
 from version import STEP_KEYS
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent.parent
+#: Where git runs: this checkout, or the checkout a development TESRACT.exe (no .git of its own) reads data from.
+GIT_ROOT = SCRIPT_DIR if (SCRIPT_DIR / ".git").exists() else DATA_ROOT
+#: Holds the shared `git cat-file --batch` process once `_cat_file` starts it.
+_CAT_FILE: list = []
 
 #: Every step label in GUI run order. See: docs/commentary/version_upgrade_planning.md#one-table-not-four
 STEP_ORDER = [label for _key, label in STEP_KEYS]
 
-#: Steps that only repackage the per-plugin pipeline's output; added whenever a producing step fires.
-PACKAGING_STEPS = ["9. Pack BSAs", "10. Pack Mod Zip"]
+#: What a packer change re-runs: any producing step ends in a pack, and every plugin with archives has this one.
+REPACK_STEPS = ["5. Import"]
 
 #: The standalone LOD mod's packager, added only when its one producing step fires.
 LOD_PACKAGING_STEP = "Pack LOD"
 LOD_PRODUCING_STEP = "Create LOD"
 
-#: Global actions packaging their own standalone artefact, never read by 9./10.
-STANDALONE_STEPS = frozenset(
-    {"Body Slot Patch", "Package Start Mod", "Package SKSE Mod",
-     LOD_PRODUCING_STEP, LOD_PACKAGING_STEP})
-
 #: (repo-path regex, steps it stales); first match wins. See: docs/commentary/version_upgrade_planning.md#the-rules
 RULES: list[tuple[str, list[str]]] = [
-    (r"^tes4_export/",            ["1. Export", "6. Import"]),
-    (r"^tes5_import/",            ["6. Import"]),
-    (r"^script_convert/",         ["8. Scripts"]),
-    (r"^papyrus_compile\.py$",    ["8. Scripts"]),
-    (r"^navmesh_pins/",           ["6. Import"]),
+    (r"\.md$",                    []),
+    (r"^tes4_export/",            ["1. Export", "5. Import"]),
+    (r"^tes5_import/",            ["5. Import"]),
+    (r"^script_convert/",         ["7. Scripts"]),
+    (r"^papyrus_compile\.py$",    ["7. Scripts"]),
+    (r"^navmesh_pins/",           ["5. Import"]),
 
-    (r"^asset_convert/(?:\w+/)*bsa_extract\.py",        ["2. Extract"]),
-    (r"^asset_convert/(?:\w+/)*(spt_\w+|flipbook)\.py", ["4. SpeedTrees"]),
+    (r"^asset_convert/(?:\w+/)*bsa_extract\.py",        ["1. Export"]),
+    (r"^asset_convert/(?:\w+/)*(spt_\w+|flipbook)\.py", ["3. SpeedTrees"]),
     (r"^asset_convert/(?:\w+/)*(creature_pipeline|hkx_\w+|animation_data|"
      r"extract_skeleton_bones|kf_decode|kf_writer)\.py",
-                                               ["5. Creatures"]),
-    (r"^asset_convert/generated/",             ["5. Creatures"]),
-    (r"^asset_convert/(?:\w+/)*(audio_converter)\.py",  ["7. Sounds"]),
+                                               ["4. Creatures"]),
+    (r"^asset_convert/generated/",             ["4. Creatures"]),
+    (r"^asset_convert/(?:\w+/)*(audio_converter)\.py",  ["6. Sounds"]),
     (r"^asset_convert/(?:\w+/)*(sibling_lod|lod_gen|lod_far_gen|terrain_lod|"
      r"terrain_lod_textures|landscape_normals)\.py",
                                                ["Create LOD"]),
-    (r"^asset_convert/(?:\w+/)*worldmap_clouds\.py",    ["6. Import", "Create LOD"]),
-    (r"^asset_convert/(?:\w+/)*(body_slots|mesh_cut)\.py", ["3. Meshes", "Body Slot Patch"]),
+    (r"^asset_convert/(?:\w+/)*worldmap_clouds\.py",    ["5. Import", "Create LOD"]),
+    (r"^asset_convert/(?:\w+/)*(body_slots|mesh_cut)\.py", ["2. Meshes", "Body Slot Patch"]),
     (r"^tools/creature/patch_body_slots\.py",           ["Body Slot Patch"]),
-    (r"^asset_convert/(?:\w+/)*skin_replacement\.py",   ["3. Meshes", "Body Slot Patch"]),
-    (r"^asset_convert/(?:\w+/)*(bsa_pack)\.py",         ["9. Pack BSAs"]),
-    (r"^asset_convert/(?:\w+/)*texture_prune\.py",      ["3. Meshes"]),
+    (r"^asset_convert/(?:\w+/)*skin_replacement\.py",   ["2. Meshes", "Body Slot Patch"]),
+    (r"^asset_convert/(?:\w+/)*(bsa_pack|bsa_write)\.py", REPACK_STEPS),
+    (r"^asset_convert/(?:\w+/)*texture_prune\.py",      ["2. Meshes"]),
     (r"^asset_convert/(?:\w+/)*skyrim_assets\.py",
-                                               ["3. Meshes", "5. Creatures",
+                                               ["2. Meshes", "4. Creatures",
                                                 "Body Slot Patch"]),
     (r"^asset_convert/ui/(?:ui_menus|ui_cursor|swf)\.py$", ["Convert Oblivion UI"]),
-    (r"^asset_convert/(?:\w+/)*",                       ["3. Meshes"]),
+    (r"^asset_convert/(?:\w+/)*",                       ["2. Meshes"]),
 
-    (r"^native/.*\.(md|txt)$",    []),
-    (r"^native/",                 ["3. Meshes", "5. Creatures", "Create LOD"]),
-    (r"^convert\.py$",            ["CONVERT"]),
-    (r"^output_layout\.py$",      ["ALL"]),
-    (r"^core/collision_options\.py$",  ["3. Meshes"]),
-    (r"^core/(?:worker_budget|subprocess_flags|process_job)\.py$", ["ALL"]),
-    (r"^core/(?:run_log|plugin_masters)\.py$", []),
+    (r"^native/.*\.txt$|^native/src/launcher/", []),
+    (r"^native/",                 ["2. Meshes", "4. Creatures", "Create LOD"]),
+    (r"^convert_pipeline\.py$",   ["CONVERT"]),
+    (r"^convert\.py$",            []),
+    (r"^output_layout\.py$",      []),
+    (r"^core/collision_options\.py$",  ["2. Meshes"]),
+    (r"^core/(?:worker_budget|subprocess_flags|process_job|run_log|plugin_masters)\.py$", []),
     (r"^gui\.py$|^gui\.pyw$|^core/gui/|^core/", ["GUI"]),
 
     (r"^docs/",                   []),
@@ -101,23 +103,26 @@ RULES: list[tuple[str, list[str]]] = [
     (r"^CLAUDE\.md$|^README\.md$|^TODO\.txt$|^CK_WARNINGS", []),
     (r"^conversion_config\.json$|^pyproject\.toml$|^\.git\w+$", []),
     (r"^[^/]+\.code-workspace$", []),
+    (r"^TES Auto-Convert\.cmd$|^skyb_retarget/", []),
 ]
 
-#: The step each convert.py phase function produces. See: docs/commentary/version_upgrade_planning.md#convert-py
+#: The pipeline file whose phase functions the step mapper reads.
+PIPELINE_FILE = "convert_pipeline.py"
+
+#: The step each pipeline phase function produces. See: docs/commentary/version_upgrade_planning.md#convert-py
 PHASE_STEPS: dict[str, list[str]] = {
     "phase_export":             ["1. Export"],
-    "phase_extract":            ["2. Extract"],
-    "phase_assets":             ["3. Meshes"],
-    "phase_speedtrees":         ["4. SpeedTrees"],
-    "phase_creatures":          ["5. Creatures"],
-    "phase_import":             ["6. Import"],
-    "phase_sounds":             ["7. Sounds"],
-    "phase_scripts":            ["8. Scripts"],
-    "phase_compile":            ["8. Scripts"],
+    "phase_assets":             ["2. Meshes"],
+    "phase_speedtrees":         ["3. SpeedTrees"],
+    "phase_creatures":          ["4. Creatures"],
+    "phase_import":             ["5. Import"],
+    "phase_sounds":             ["6. Sounds"],
+    "phase_scripts":            ["7. Scripts"],
+    "phase_compile":            ["7. Scripts"],
     "phase_lod":                ["Create LOD"],
     "phase_modify_body_meshes": ["Body Slot Patch"],
-    "phase_pack":               ["9. Pack BSAs"],
-    "phase_pack_zip":           ["10. Pack Mod Zip"],
+    "phase_pack":               REPACK_STEPS,
+    "phase_pack_zip":           [],
 }
 
 #: The unit holding a file's top-level code that is not a def, class, assignment or import.
@@ -129,9 +134,9 @@ MODULE_UNIT = "<module>"
 # ---------------------------------------------------------------------------
 
 def _run(args: list[str]) -> str:
-    """Stdout of `git <args>` run at the repo root, stripped."""
+    """Stdout of `git <args>` run at GIT_ROOT, stripped."""
     return subprocess.run(
-        ["git", *args], cwd=SCRIPT_DIR, check=True,
+        ["git", *args], cwd=GIT_ROOT, check=True,
         capture_output=True, encoding="utf-8", errors="replace", **POPEN_FLAGS,
     ).stdout.strip()
 
@@ -173,12 +178,37 @@ def changed_files(rev_from: str | None, rev_to: str) -> list[str]:
     return [p for p in out.splitlines() if p.strip()]
 
 
+def _cat_file() -> subprocess.Popen:
+    """The one `git cat-file --batch` process at GIT_ROOT that every file read shares (started on first use)."""
+    if not _CAT_FILE or _CAT_FILE[0].poll() is not None:
+        _CAT_FILE[:] = [subprocess.Popen(["git", "cat-file", "--batch"], cwd=GIT_ROOT, stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, **POPEN_FLAGS)]
+    return _CAT_FILE[0]
+
+
+@functools.lru_cache(maxsize=1024)
 def _source_at(rev: str, path: str) -> str | None:
     """`path`'s text at `rev`; None when it does not exist there."""
-    try:
-        return _run(["show", f"{rev}:{path}"])
-    except subprocess.CalledProcessError:
+    proc = _cat_file()
+    proc.stdin.write(f"{rev}:{path}\n".encode())
+    proc.stdin.flush()
+    header = proc.stdout.readline().split()
+    if len(header) != 3:
         return None
+    data = proc.stdout.read(int(header[2]))
+    proc.stdout.read(1)
+    return data.decode("utf-8", "replace")
+
+
+def _release_tags(tags: list[str]) -> list[str]:
+    """The MAJOR.MM / MAJOR.MMM release tags among `tags`, oldest first."""
+    return sorted((t for t in tags if re.fullmatch(r"\d+\.\d{2,3}", t)), key=_tag_key)
+
+
+def first_release_containing(sha: str) -> str | None:
+    """The oldest release tag whose commit includes `sha`; None when no release does yet."""
+    found = _release_tags(_run(["tag", "--contains", sha]).split())
+    return found[0] if found else None
 
 
 # ---------------------------------------------------------------------------
@@ -278,17 +308,17 @@ def _reachable(graph: dict[str, set[str]], start: str) -> set[str]:
 
 
 def convert_py_steps(rev_from: str | None, rev_to: str) -> list[str] | None:
-    """Steps a convert.py change stales: each phase_* that reaches a changed unit.
+    """Steps a pipeline change stales: each phase_* that reaches a changed unit.
 
     A changed unit no phase reaches (main, the run and dispatch helpers) is
     orchestration and costs nothing.  None -- every step -- when the file is
     new, unparseable, or its loose top-level code changed.
     See: docs/commentary/version_upgrade_planning.md#convert-py
     """
-    changed = modified_units("convert.py", rev_from, rev_to)
+    changed = modified_units(PIPELINE_FILE, rev_from, rev_to)
     if changed is None or MODULE_UNIT in changed:
         return None
-    tree = _parse(_source_at(rev_to, "convert.py"))
+    tree = _parse(_source_at(rev_to, PIPELINE_FILE))
     graph = {_unit_name(n): _references(n) for n in tree.body if _unit_name(n)}
     steps = {step for phase, mapped in PHASE_STEPS.items()
              if _reachable(graph, phase) & changed for step in mapped}
@@ -297,7 +327,7 @@ def convert_py_steps(rev_from: str | None, rev_to: str) -> list[str] | None:
 
 def inert_paths(paths: list[str], rev_from: str | None, rev_to: str) -> set[str]:
     """Python files among `paths` whose change modified no top-level unit."""
-    return {p for p in paths if p != "convert.py"
+    return {p for p in paths if p != PIPELINE_FILE
             and modified_units(p, rev_from, rev_to) == set()}
 
 
@@ -333,8 +363,6 @@ def _rule_steps(mapped: list[str], convert_steps: list[str] | None) -> list[str]
 
 def _with_packaging(steps: set[str]) -> list[str]:
     """`steps` plus the packaging they imply, in GUI order."""
-    if steps - STANDALONE_STEPS:
-        steps |= set(PACKAGING_STEPS)
     if LOD_PRODUCING_STEP in steps:
         steps.add(LOD_PACKAGING_STEP)
     return [s for s in STEP_ORDER if s in steps]
@@ -405,12 +433,16 @@ def _unmatched_lines(unmatched: list[str]) -> list[str]:
             *[f"  {p}" for p in uniq[:20]], *more]
 
 
-def build_notes(tag: str | None, rev_from: str | None, rev_to: str) -> str:
-    """The full tag message: title, commit list, step checklist, unmapped paths."""
+def _live_changes(rev_from: str | None, rev_to: str) -> tuple[list[str], list[str] | None]:
+    """(paths rev_from..rev_to really changed, the steps the pipeline's change costs)."""
     paths = changed_files(rev_from, rev_to)
     inert = inert_paths(paths, rev_from, rev_to)
-    paths = [p for p in paths if p not in inert]
-    convert_steps = convert_py_steps(rev_from, rev_to)
+    return [p for p in paths if p not in inert], convert_py_steps(rev_from, rev_to)
+
+
+def build_notes(tag: str | None, rev_from: str | None, rev_to: str) -> str:
+    """The full tag message: title, commit list, step checklist, unmapped paths."""
+    paths, convert_steps = _live_changes(rev_from, rev_to)
     steps, unmatched, gui_only = steps_for_paths(paths, convert_steps)
     lines = [f"Release {tag}" if tag else "Release notes", ""]
     lines += _commit_lines(rev_from, commits_between(rev_from, rev_to))

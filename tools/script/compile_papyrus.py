@@ -17,7 +17,10 @@ from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
+from asset_convert.sources import output_files
+from source_paths import load_config
 from core.subprocess_flags import windows_cmd
+from papyrus_compile import find_skse_source_scripts, find_skyrim_source_scripts
 
 def find_compiler():
     p = _PROJECT_ROOT / 'external' / 'papyrus-compiler' / 'papyrus.exe'
@@ -34,14 +37,7 @@ def find_skyrim_headers():
     as that archive.  Off Windows, where winreg does not exist, that lookup
     resolves the install from conversion_config.json's tes5DataPath instead.
     """
-    sys.path.insert(0, str(_PROJECT_ROOT))
-    from convert import load_config
-    from papyrus_compile import find_skyrim_source_scripts
-    try:
-        cfg = load_config()
-    except (FileNotFoundError, OSError):
-        cfg = {}
-    headers = find_skyrim_source_scripts(cfg)
+    headers = find_skyrim_source_scripts(_config())
     if headers:
         return headers
     # Fallback for a non-registry (manually copied) install.
@@ -49,6 +45,19 @@ def find_skyrim_headers():
     if (p / 'Debug.psc').exists():
         return str(p)
     raise FileNotFoundError('Cannot find Skyrim papyrus headers')
+
+def find_skse_headers() -> str:
+    """SKSE's header directory by the pipeline's own lookup; '' when SKSE is not installed."""
+    return find_skse_source_scripts(_config())
+
+
+def _config() -> dict:
+    """conversion_config.json's settings, {} when there is none."""
+    try:
+        return load_config()
+    except (FileNotFoundError, OSError):
+        return {}
+
 
 def compile_one(args):
     f, compiler, out_dir, headers, polyfill_dir = args
@@ -69,7 +78,8 @@ def compile_one(args):
         return ('err', 'UNKNOWN', combined[:200], f.name)
     return ('ok', None, None, f.name)
 
-def main():
+def _parse_args():
+    """The command line."""
     parser = argparse.ArgumentParser(description='Compile Papyrus scripts')
     parser.add_argument('--src', default=str(_PROJECT_ROOT / 'output' / 'oblivion.esm' / 'scripts' / 'source'))
     parser.add_argument('--out', default=str(_PROJECT_ROOT / 'temp' / 'pex'))
@@ -79,18 +89,23 @@ def main():
                              'when compiling a subset that names other converted types)')
     parser.add_argument('--errors-detail', action='store_true', help='Show sample file per error category')
     parser.add_argument('--workers', type=int, default=max(1, (os.cpu_count() or 4) - 1))
-    args = parser.parse_args()
+    return parser.parse_args()
 
+
+def main():
+    """Compile every `.psc` in `--src`, archived ones included, and summarize the errors."""
+    args = _parse_args()
     compiler = find_compiler()
     headers = args.headers or find_skyrim_headers()
     src_dir = Path(args.src)
+    output_files.unpack(src_dir, '.psc')
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Use polyfill dir so scripts can import TES4Polyfill
-    polyfill_dir = str(src_dir) if (src_dir / 'TES4Polyfill.psc').exists() else None
-    if args.extra_headers:
-        polyfill_dir = f'{polyfill_dir};{args.extra_headers}' if polyfill_dir else args.extra_headers
+    dirs = [find_skse_headers()]
+    dirs.append(str(src_dir) if (src_dir / 'TES4Polyfill.psc').exists() else '')
+    dirs.append(args.extra_headers or '')
+    polyfill_dir = ';'.join(d for d in dirs if d) or None
 
     files = sorted(src_dir.glob('*.psc'))
     print(f'Compiling {len(files)} files with {args.workers} workers...')

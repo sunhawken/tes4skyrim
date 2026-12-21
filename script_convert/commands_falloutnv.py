@@ -10,8 +10,14 @@ imports nothing from `commands` and the two cannot form a cycle.
 See: docs/commentary/script_convert.md#getfactionrelation-has-two-receivers
 """
 
-from script_convert.constants import safe_property_name, typed_already
+from script_convert.constants import TALKING_LISTS_PROPERTY, USE_WEAPON_QUEST, safe_property_name, typed_already
 from script_convert.message_menus import authored_site
+from tes5_import.actors.karma_falloutnv import KARMA_GLOBAL
+from tes5_import.actors.radiation_falloutnv import EXPOSURE_GLOBAL
+from tes5_import.base.owned_records import CHARGEN_REQUEST_GLOBAL
+from tes5_import.dialogue.say_topics import PLAYER_TOKENS
+from tes5_import.base.conditions_falloutnv import has_note_global
+from tes5_import.packages.use_weapon_calls import use_weapon_key
 
 
 def faction_relation(ctx, call):
@@ -43,6 +49,32 @@ _QUEST_NATIVES = {
 
 #: Quest EditorID (lower) -> frozenset of authored QOBJ indices, per process.
 _QUEST_OBJECTIVES: dict = {}
+
+#: (quest EditorID lower, objective index) -> {state: mirror global}, per process (objectives_falloutnv).
+_OBJECTIVE_MIRRORS: dict = {}
+
+#: Objective writer -> the mirrored state it sets.
+_MIRRORED_STATE = {'setobjectivedisplayed': 'Shown', 'setobjectivecompleted': 'Done'}
+
+
+def set_objective_mirrors(mirrors: dict) -> None:
+    """Install the objective mirror globals in this process."""
+    _OBJECTIVE_MIRRORS.clear()
+    _OBJECTIVE_MIRRORS.update(mirrors)
+
+
+def _mirror_write(ctx, call, quest_edid: str, parts: list) -> str:
+    """The `<global>.SetValue(n)` line mirroring an objective write a condition tests, or ''.
+
+    See: docs/commentary/tes5_import_conditions.md#fallout-objective-conditions
+    """
+    index = parts[1].strip()
+    state = _MIRRORED_STATE.get(call.name)
+    name = _OBJECTIVE_MIRRORS.get((quest_edid.lower(), int(index)), {}).get(state) if index.isdigit() else None
+    if not name:
+        return ''
+    ctx.sc.property_refs[name] = 'GlobalVariable'
+    return f'\n{name}.SetValue({call.arg(2) if len(parts) > 2 else 1})'
 
 
 def set_quest_objectives(index: dict) -> None:
@@ -112,7 +144,7 @@ def quest_native(ctx, call):
     if not typed_already(ctx.sc.property_refs, prop):
         ctx.sc.property_refs[prop] = 'Quest'
     args = ', '.join(call.arg(i) for i in range(1, len(parts)))
-    return f'{prop}.{native}({args})'
+    return f'{prop}.{native}({args})' + _mirror_write(ctx, call, quest_edid, parts)
 
 
 def show_message(ctx, call):
@@ -133,7 +165,122 @@ def show_message(ctx, call):
     return f'TES4_MsgButton = TES4_ShowMsg({mesg})'
 
 
+def set_talking_activator_actor(ctx, call):
+    """`[talker.]SetTalkingActivatorActor [actor]` -- the talker speaks as the actor, or as itself with no actor.
+
+    Papyrus cannot set Skyrim's talking actor, so the polyfill moves the
+    talker's base into the actor's talking-as list, which that actor's lines ask.
+    See: docs/commentary/tes5_import_dialogue.md#fallout-talking-activators
+    """
+    talker = ctx._resolve_objref_ref(call.ref, call.extends)
+    actor = ctx._cast(ctx.arg_expr(0, call.extends), 'Actor') if len(call) else 'None'
+    ctx.sc.property_refs[TALKING_LISTS_PROPERTY] = 'FormList'
+    return f'TES4Polyfill.SetTalkingActivatorActor({talker}, {actor}, {TALKING_LISTS_PROPERTY})'
+
+
+def reward_karma(ctx, call):
+    """`RewardKarma <n>` -- the player's karma moves by n; MorrowindRuntime clamps it and shows the notice.
+
+    See: docs/commentary/tes_runtime_karma.md#scripts
+    """
+    if not len(call):
+        return None
+    ctx.sc.property_refs[KARMA_GLOBAL] = 'GlobalVariable'
+    return f'{KARMA_GLOBAL}.Mod({call.arg(0)})'
+
+
+def attribute_screen(ctx, call):
+    """Fallout's SPECIAL screen (`SetSPECIALPoints` and kin) as the shared attribute screen.
+
+    See: docs/plans/character_sheet.md#special
+    """
+    ctx.sc.property_refs[CHARGEN_REQUEST_GLOBAL] = 'GlobalVariable'
+    return f'TES4_Chargen.AskAttributes({CHARGEN_REQUEST_GLOBAL})'
+
+
+#: Fallout's commands that open its SPECIAL screen, long and short names.
+_ATTRIBUTE_SCREENS = ('setspecialpoints', 'showlovetestermenuparams', 'showspecialbookmenuparams', 'ssbmp')
+
+
+def show_recipe_menu(ctx, call):
+    """`ShowRecipeMenu <category>` -- Skyrim's crafting menu on that category's bench.
+
+    See: docs/commentary/tes5_import_recipes_falloutnv.md#benches
+    """
+    if not len(call):
+        return None
+    bench = safe_property_name(f'TES4BenchRef{call.source(0).strip()}')
+    ctx.sc.property_refs[bench] = 'ObjectReference'
+    return f'TES4_Recipes.ShowRecipeMenu({bench})'
+
+
+def _note_properties(ctx, call) -> 'tuple | None':
+    """(book property, flag property) of the note a call names, typed on this script; None without one."""
+    if not len(call):
+        return None
+    edid = call.source(0).strip()
+    book, flag = safe_property_name(edid), safe_property_name(has_note_global(edid))
+    if not typed_already(ctx.sc.property_refs, book):
+        ctx.sc.property_refs[book] = 'Book'
+    ctx.sc.property_refs[flag] = 'GlobalVariable'
+    return book, flag
+
+
+def add_note(ctx, call):
+    """`AddNote <note>` -- the player gets the note's book unless they have had it before.
+
+    See: docs/commentary/tes5_import_notes_falloutnv.md#design
+    """
+    note = _note_properties(ctx, call)
+    return f'TES4_Notes.Add({note[0]}, {note[1]})' if note else None
+
+
+def get_has_note(ctx, call):
+    """`GetHasNote <note>` -- 1 once the player has had the note, dropped or not.
+
+    See: docs/commentary/tes5_import_notes_falloutnv.md#design
+    """
+    note = _note_properties(ctx, call)
+    return f'({note[1]}.GetValue() as Int)' if note else None
+
+
+def get_radiation_level(ctx, call):
+    """`[player.]GetRadiationLevel` -- the player's exposure, rads per second; None for another actor's.
+
+    See: docs/commentary/tes_runtime_radiation.md#scripts-and-conditions
+    """
+    if call.ref and call.ref.lower() not in PLAYER_TOKENS:
+        return None
+    ctx.sc.property_refs[EXPOSURE_GLOBAL] = 'GlobalVariable'
+    return f'{EXPOSURE_GLOBAL}.GetValue()'
+
+
 #: TES4 command name -> handler, merged into `commands.REGISTRY`.
+
+def use_weapon(ctx, call):
+    """UseWeapon <weapon> <source> <target> ...: fill a slot of the call shape's UseWeapon pool.
+
+    See: docs/commentary/script_convert.md#useweapon-is-a-package
+    """
+    slot = ctx.use_weapon_slots.get(use_weapon_key(call.ref or '', ctx.arg_srcs()))
+    if not slot or len(call) < 3:
+        return ctx.note(f'NE: {call.raw_name} - no UseWeapon pool for this call')
+    shooter = ctx._resolve_self_ref(call.ref, call.extends, actor_func=True)
+    if shooter == 'Self' and call.extends != 'Actor':
+        shooter = '(Self as Actor)'
+    ctx.sc.property_refs[USE_WEAPON_QUEST] = 'Quest'
+    return (f'TES4Polyfill.UseWeapon({USE_WEAPON_QUEST}, {slot[0]}, {slot[1]}, {shooter}, '
+            f'{call.arg(0)}, {call.arg(1)}, {call.arg(2)})')
+
+
 FALLOUT_HANDLERS = {'getfactionrelation': faction_relation,
+                    'addnote': add_note,
+                    'gethasnote': get_has_note,
+                    'getradiationlevel': get_radiation_level,
+                    'rewardkarma': reward_karma,
+                    'showrecipemenu': show_recipe_menu,
                     'showmessage': show_message,
-                    **{name: quest_native for name in _QUEST_NATIVES}}
+                    'settalkingactivatoractor': set_talking_activator_actor,
+                    'useweapon': use_weapon,
+                    **{name: quest_native for name in _QUEST_NATIVES},
+                    **{name: attribute_screen for name in _ATTRIBUTE_SCREENS}}

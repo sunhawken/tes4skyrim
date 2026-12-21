@@ -12,6 +12,9 @@ import struct
 
 import pytest
 
+from asset_convert.character import race_packs
+from asset_convert.sources import source_files
+
 from asset_convert.character.facegen_tri import (MAGIC, SKYRIM_HAIR_MORPH, TriError,
                                        TriFile, build_skyrim_hair_tri)
 from asset_convert.character.hair_plan import (LENGTH_BUCKETS, bucket_weight,
@@ -19,15 +22,16 @@ from asset_convert.character.hair_plan import (LENGTH_BUCKETS, bucket_weight,
                                                output_tri_path, quantize_length,
                                                variant_edid, variant_stem,
                                                wearer_variant)
+from asset_convert.nif.nifcore import NifFormat
 
 _HAIR_DIR = os.path.join('export', 'Oblivion.esm', 'meshes', 'characters', 'hair')
-_HAS_SOURCE = os.path.isdir(_HAIR_DIR)
+_HAS_SOURCE = source_files.is_dir(_HAIR_DIR)
 _needs_source = pytest.mark.skipif(not _HAS_SOURCE,
                                    reason='Oblivion hair export not present')
 
 
 def _tri(name):
-    return TriFile.from_file(os.path.join(_HAIR_DIR, name + '.tri'))
+    return TriFile.from_bytes(source_files.read_bytes(os.path.join(_HAIR_DIR, name + '.tri')))
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +69,7 @@ def test_rejects_truncated_vertex_block():
 @_needs_source
 def test_roundtrip_every_vanilla_hair_tri():
     """Parse + re-serialize every shipped hair .tri without drift."""
-    names = [f[:-4] for f in os.listdir(_HAIR_DIR) if f.lower().endswith('.tri')]
+    names = [f[:-4] for f in source_files.listdir(_HAIR_DIR) if f.lower().endswith('.tri')]
     assert names, 'no hair .tri files found'
     for name in names:
         src = _tri(name)
@@ -93,7 +97,7 @@ def test_hair_morph_only_ever_lengthens():
     set the morph lowers the mesh's z-minimum (or leaves it alone for the
     short/spiky styles that have no length to add) and never raises it.
     """
-    names = [f[:-4] for f in os.listdir(_HAIR_DIR) if f.lower().endswith('.tri')]
+    names = [f[:-4] for f in source_files.listdir(_HAIR_DIR) if f.lower().endswith('.tri')]
     grew_down = 0
     for name in names:
         tri = _tri(name)
@@ -208,9 +212,6 @@ def test_converted_hair_uses_the_hair_tint_shader():
     wearer's HCLF says — which is exactly how it shipped before this.
     """
     from asset_convert.character import hair_pipeline
-    from asset_convert.nif.pyffi_monkey_patch import apply_patches
-    apply_patches()
-    from pyffi.formats.nif import NifFormat
 
     built = os.path.join('output', 'Oblivion.esm', 'meshes', 'tes4',
                          'characters', 'hair')
@@ -238,9 +239,6 @@ def test_converted_hair_uses_the_hair_tint_shader():
 def test_apply_hair_shader_sets_the_vanilla_shape():
     from asset_convert.character.hair_pipeline import (SHADER_TYPE_HAIR_TINT,
                                              apply_hair_shader)
-    from asset_convert.nif.pyffi_monkey_patch import apply_patches
-    apply_patches()
-    from pyffi.formats.nif import NifFormat
 
     shader = NifFormat.BSLightingShaderProperty()
 
@@ -354,11 +352,8 @@ _BS = chr(92)
 
 def _mesh_bounds(path):
     """(min, max) per axis over every vertex in a NIF."""
-    from asset_convert.nif.pyffi_monkey_patch import apply_patches
-    apply_patches()
-    from pyffi.formats.nif import NifFormat
     data = NifFormat.Data()
-    with open(path, 'rb') as fh:
+    with source_files.open_binary(path) as fh:
         data.read(fh)
     lo = [1e9] * 3
     hi = [-1e9] * 3
@@ -403,7 +398,7 @@ def test_head_fit_preserves_authored_clearance():
         ('helmet', os.path.join('export', 'Oblivion.esm', 'meshes', 'armor',
                                 'iron', 'm', 'helmet.nif')),
     ]
-    sources = [(k, p) for k, p in sources if os.path.isfile(p)]
+    sources = [(k, p) for k, p in sources if source_files.exists(p)]
     if not sources:
         pytest.skip('source meshes not exported')
 
@@ -460,11 +455,8 @@ def test_head_fit_preserves_authored_clearance():
 def _load_nif_shapes(path):
     """[(verts, tris)] for every trishape in a NIF (authored coords)."""
     import numpy as np
-    from asset_convert.nif.pyffi_monkey_patch import apply_patches
-    apply_patches()
-    from pyffi.formats.nif import NifFormat
     data = NifFormat.Data()
-    with open(path, 'rb') as fh:
+    with source_files.open_binary(path) as fh:
         data.read(fh)
     out = []
     for block in data.roots[0].tree():
@@ -506,7 +498,7 @@ def test_generic_hair_is_baked_per_race_group():
         pytest.skip('group fields not built')
 
     path = os.path.join(_HAIR_DIR, 'style07.nif')
-    if not os.path.isfile(path):
+    if not source_files.exists(path):
         pytest.skip('source hair not exported')
     sep = chr(92)
     raw = get_asset_bytes(sep.join(
@@ -559,7 +551,7 @@ def test_built_hair_is_fitted_not_a_passthrough():
     so the two gendered outputs of a unisex hair must differ from the source
     AND from each other.
     """
-    if not (os.path.isdir(_BUILT) and os.path.isdir(_HAIR_DIR)):
+    if not (os.path.isdir(_BUILT) and source_files.is_dir(_HAIR_DIR)):
         pytest.skip('converted hair not built')
 
     checked = 0
@@ -567,7 +559,7 @@ def test_built_hair_is_fitted_not_a_passthrough():
         src = os.path.join(_HAIR_DIR, stem + '.nif')
         out_m = os.path.join(_BUILT, stem + '.nif')
         out_f = os.path.join(_BUILT, stem + '__f.nif')
-        if not all(os.path.isfile(p) for p in (src, out_m, out_f)):
+        if not (source_files.exists(src) and all(os.path.isfile(p) for p in (out_m, out_f))):
             continue
         src_lo, src_hi = _mesh_bounds(src)
         m_lo, m_hi = _mesh_bounds(out_m)
@@ -660,13 +652,10 @@ def test_race_hair_is_fitted_to_its_own_heads():
     fit = head_fit._get(False)
     if not fit.races:
         pytest.skip('race packs not built')
-    assert head_fit.fit_race_for_hair('KhajiitMane') == 'khajiit'
-    assert head_fit.fit_race_for_hair('ArgonianSpikes') == 'argonian'
-    # orc deliberately has NO pack: Skyrim orcs share the human head and the
-    # OB orc scalp is within 0.36 mean of the human one, while an orc pack
-    # measured the worst distortion of any race — see head_fit._RACE_PACKS.
-    assert head_fit.fit_race_for_hair('OrcMaleStubs') is None
-    assert head_fit.fit_race_for_hair('MediumLength') is None
+    assert race_packs.fit_race_for_hair('KhajiitMane') == 'khajiit'
+    assert race_packs.fit_race_for_hair('ArgonianSpikes') == 'argonian'
+    assert race_packs.fit_race_for_hair('OrcMaleStubs') is None
+    assert race_packs.fit_race_for_hair('MediumLength') is None
 
     from scipy.spatial import cKDTree
 
@@ -686,7 +675,7 @@ def test_race_hair_is_fitted_to_its_own_heads():
     for stem, race in (('khajiitmane', 'khajiit'),
                        ('argonianspikes', 'argonian')):
         path = os.path.join(_HAIR_DIR, stem + '.nif')
-        if not os.path.isfile(path) or race not in fit.races:
+        if not source_files.exists(path) or race not in fit.races:
             continue
         shapes = _load_nif_shapes(path)
         out = head_fit.fit_head_gear(shapes, False, race=race)
@@ -730,10 +719,10 @@ def test_head_fit_keeps_the_mesh_intact_and_unsized():
                          ('nordfemalebunches', False),
                          ('woodelffemalepony', True), ('khajiitmane', False)):
         path = os.path.join(_HAIR_DIR, stem + '.nif')
-        if not os.path.isfile(path):
+        if not source_files.exists(path):
             continue
         shapes = _load_nif_shapes(path)
-        race = head_fit.fit_race_for_hair(stem)
+        race = race_packs.fit_race_for_hair(stem)
         fitted = head_fit.fit_head_gear(shapes, female, race=race)
         assert fitted is not None, stem
         for (v, t), out in zip(shapes, fitted):
@@ -789,7 +778,7 @@ def test_converted_helmet_is_fitted_not_scaled():
 
     src = os.path.join('export', 'Oblivion.esm', 'meshes', 'armor', 'iron',
                        'm', 'helmet.nif')
-    if not os.path.isfile(src) or not head_fit.fit_available(False):
+    if not source_files.exists(src) or not head_fit.fit_available(False):
         pytest.skip('source or fit data missing')
     plan = wp.build_plan(os.path.join('export', 'Oblivion.esm'))
 
@@ -837,11 +826,11 @@ def test_hanging_hair_keeps_its_authored_length():
         pytest.skip('head-fit data not built')
     nif = os.path.join(_HAIR_DIR, 'style01.nif')
     tri = os.path.join(_HAIR_DIR, 'style01.tri')
-    if not (os.path.isfile(nif) and os.path.isfile(tri)):
+    if not (source_files.exists(nif) and source_files.exists(tri)):
         pytest.skip('style01 not exported')
 
     shapes = _load_nif_shapes(nif)
-    deltas = np.array(TriFile.from_file(tri).hair_morph())
+    deltas = np.array(TriFile.from_bytes(source_files.read_bytes(tri)).hair_morph())
     v, t = shapes[0]
     assert len(v) == len(deltas)
     v = v + deltas                              # fully lengthened variant
@@ -906,9 +895,6 @@ def test_hair_alpha_tests_rather_than_blends():
     if not os.path.isdir(_BUILT):
         pytest.skip('converted hair not built')
 
-    from asset_convert.nif.pyffi_monkey_patch import apply_patches
-    apply_patches()
-    from pyffi.formats.nif import NifFormat
 
     checked = 0
     for name in sorted(os.listdir(_BUILT))[:40]:
@@ -1114,3 +1100,23 @@ def test_head_bones_cover_both_naming_conventions():
     from asset_convert.character.body_wrap import HEAD_BONES
     assert 'Bip01 Head' in HEAD_BONES
     assert 'NPC Head [Head]' in HEAD_BONES
+
+
+def test_alpha_weighted_mean_matches_the_whole_image_formula():
+    """Block sums give the alpha-weighted mean of the whole image; an all-clear image is unweighted.
+
+    See: docs/commentary/asset_convert_armor.md#hair-texture-bias-memory
+    """
+    import numpy as np
+    from PIL import Image
+    from asset_convert.character.hair_pipeline import _alpha_weighted_mean, _rgba_blocks
+    rgba = np.random.default_rng(7).integers(0, 256, (1000, 4), dtype=np.uint8)
+    alpha = rgba[:, 3:4] / 255.0
+    whole = (rgba[:, :3] * alpha).sum(axis=0) / alpha.sum()
+    image = Image.fromarray(rgba.reshape(25, 40, 4), 'RGBA')
+    assert np.array_equal(np.concatenate(list(_rgba_blocks(image, block=97))), rgba)
+    assert np.allclose(_alpha_weighted_mean(_rgba_blocks(image, block=97)), whole, rtol=0, atol=1e-9)
+    rgba[:, 3] = 0
+    image = Image.fromarray(rgba.reshape(25, 40, 4), 'RGBA')
+    assert np.allclose(_alpha_weighted_mean(_rgba_blocks(image, block=97)), rgba[:, :3].mean(axis=0),
+                       rtol=0, atol=1e-9)

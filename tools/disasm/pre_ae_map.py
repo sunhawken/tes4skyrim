@@ -17,6 +17,7 @@ VR is matched from the SE result: both are pre-AE code, so they differ less.
 Usage:
     python -m tools.disasm.pre_ae_map --plugin tes_runtime/morrowind/plugin
     python -m tools.disasm.pre_ae_map --plugin ... --write
+    python -m tools.disasm.pre_ae_map --plugin ... --listed   # only pre_ae_ids.txt's ids
 See: docs/reference/address_library_formats.md#pre-ae-tables
 """
 
@@ -45,8 +46,8 @@ EXES = {AE_VERSION: DEPOT / 'SkyrimSE.1.6.1170.unpacked.exe',
 #: The ids every runtime shares, declared beside the plugins.
 COMMON = Path('tes_runtime/common')
 
-#: Papyrus natives a plugin resolves through `Resolve` rather than `Native<>`.
-RESOLVED_NATIVES = {'kGetFormFromFile': ('Game', 'GetFormFromFile')}
+#: Where files a part compiles live once moved out of its own folder.
+LEGACY = Path('tes_runtime/legacy')
 
 #: Rows no anchor reaches, proven by hand. See: docs/reference/address_library_formats.md#hand-proven
 HAND_PROVEN = {'kTrainingMenuTrain': {SE_VERSION: 0x8ce8e0, 'VR': 0x8fb9c0},
@@ -54,7 +55,72 @@ HAND_PROVEN = {'kTrainingMenuTrain': {SE_VERSION: 0x8ce8e0, 'VR': 0x8fb9c0},
                'kControlMapAllowTextInput': {SE_VERSION: 0xc11f30, 'VR': 0xc4e8d0},
                'kControlMapSingleton': {SE_VERSION: 0x2ec5bd0, 'VR': 0x2f8aaa0},
                'kMenuManagerIsMenuOpen': {SE_VERSION: 0xebe150, 'VR': 0xf1a3b0},
-               'kGfxReleaseManaged': {SE_VERSION: 0xecb0e0}}
+               'kGfxReleaseManaged': {SE_VERSION: 0xecb0e0, 'VR': 0xf27c30},
+               'kCraftingHelpId': {SE_VERSION: 0x8cfea0, 'VR': 0x8fcf60},
+               'kInventoryItemSelect': {'VR': 0x8bb9c0},
+               'kQuestInstanceText': {SE_VERSION: 0x33a7c0, 'VR': 0x34a080},
+               'kQuestEnsureStarted': {SE_VERSION: 0x370910, 'VR': 0x3802b0},
+               'kQuestObjectiveSetState': {SE_VERSION: 0x33c010, 'VR': 0x34b8d0},
+               'kRefRemoveForm': {SE_VERSION: 0x9af710, 'VR': 0x9ea240},
+               'kToggleSleepWaitMenu': {SE_VERSION: 0x8bde30, 'VR': 0x8ead70},
+               'kActorDrinkPotion': {'VR': 0x639d50},
+               'kGameSettings': {SE_VERSION: 0x2ec58b0, 'VR': 0x2f8a780},
+               'kVmHitProcess': {SE_VERSION: 0x9271e0, 'VR': 0x961c30},
+               'kVmSleepStartProcess': {SE_VERSION: 0x929580, 'VR': 0x963fd0},
+               'kVmSleepStopProcess': {SE_VERSION: 0x9296b0, 'VR': 0x964100},
+               'kActorFollowUpdate': {SE_VERSION: 0x661be0, 'VR': 0x66af30},
+               'kActorGetCharController': {SE_VERSION: 0x5d2190, 'VR': 0x5da750},
+               'kExtraListInventoryChanges': {SE_VERSION: 0x113e20, 'VR': 0x124400},
+               'kExtraListSoulLevel': {SE_VERSION: 0x113900, 'VR': 0x123ee0},
+               'kExtraListCount': {SE_VERSION: 0x1137b0, 'VR': 0x123d90},
+               'kDescriptionGet': {SE_VERSION: 0x190480, 'VR': 0x1a01b0},
+               'kIoManagerPump': {SE_VERSION: 0xd2bb80, 'VR': 0xd73e20},
+               'kMovieFileExists': {SE_VERSION: 0xec4420, 'VR': 0xf20ef0},
+               'kHandAnimType': {SE_VERSION: 0x186ef0, 'VR': 0x196c20},
+               'kGraphSetVariableInt': {SE_VERSION: 0xaf7190, 'VR': 0xb31f70},
+               'kGraphSetVariableFloat': {SE_VERSION: 0xaf7250, 'VR': 0xb32030},
+               'kShowArrowCountName': {SE_VERSION: 0x16b2e18, 'VR': 0x1737218},
+               'kNodeHavokFlag': {SE_VERSION: 0xda8280, 'VR': 0xdfd200},
+               'kNodeHavokEnable': {SE_VERSION: 0xda8780, 'VR': 0xdfd700},
+               'kReapplyDismember': {SE_VERSION: 0x5f3470, 'VR': 0x5fbba0},
+               'kSkinnedToLimb': {SE_VERSION: 0x5f1bf0, 'VR': 0x5fa330},
+               'kDismemberSkinRtti': {SE_VERSION: 0x3013660, 'VR': 0x316be60},
+               'kHitArmorXp': {SE_VERSION: 0x628c20, 'VR': 0x631af0},
+               'kRandomInt': {SE_VERSION: 0xc081a0, 'VR': 0xc43030},
+               'kBipedBodyEntry': {SE_VERSION: 0x1c98f0, 'VR': 0x1da060},
+               'kRandomSource': {'VR': 0x1766a0},
+               'kExtraListGetByType': {SE_VERSION: 0x107480, 'VR': 0x117a70},
+               'TESObjectACTI Activate': {SE_VERSION: 0x2245a0, 'VR': 0x2358d0},
+               'TESObjectCONT Activate': {SE_VERSION: 0x22b6d0, 'VR': 0x23ca20},
+               'TESObjectWEAP Activate': {SE_VERSION: 0x235230, 'VR': 0x2465a0},
+               'TESObjectLIGH Activate': {SE_VERSION: 0x21fbb0, 'VR': 0x2314a0},
+               'TESFlora Activate': {SE_VERSION: 0x218ce0, 'VR': 0x22a5e0},
+               'kSetPlayerEnemy': {SE_VERSION: 0x355500, 'VR': 0x364dc0},
+               'kAlarmReaction': {SE_VERSION: 0x686db0, 'VR': 0x690220},
+               'kToolButtonPress': {SE_VERSION: 0x8ab9e0, 'VR': 0x8d8840},
+               'kMessageBoxButtonPress': {SE_VERSION: 0x8ab9e0, 'VR': 0x8d8840},
+               'kToolMessageBoxQueue': {SE_VERSION: 0x2f4e690, 'VR': 0x3013ac8},
+               'kMessageBoxQueue': {SE_VERSION: 0x2f4e690, 'VR': 0x3013ac8},
+               'kToolNewGame': {'VR': 0x8d0500},
+               'kToolGameDelta': {SE_VERSION: 0x2f6b948, 'VR': 0x30c3a08},
+               'kToolRealDelta': {SE_VERSION: 0x2f6b94c, 'VR': 0x30c3a0c},
+               'kConsoleExecute': {SE_VERSION: 0x2eb230, 'VR': 0x2fc730},
+               'kCompileAndRun': {SE_VERSION: 0x2edcc0, 'VR': 0x2ff1c0},
+               'kPapyrusLoggerVtable': {SE_VERSION: 0x16c73c0, 'VR': 0x174f948},
+               'kSetScale': {SE_VERSION: 0x997e80, 'VR': 0x9d29a0},
+               'kMagicTargetHasMagicEffect': {'VR': 0x557380},
+               'kPerksHandlerVtable': {'VR': 0x1741c68},
+               'kPerksCanProcess': {'VR': 0x8ed870},
+               'kCachedWorldFov': {SE_VERSION: 0x1e06f00, 'VR': 0x1ec6d40},
+               'kCachedFirstFov': {SE_VERSION: 0x1e06f18, 'VR': 0x1ec6d58},
+               'kBipedPlaceAddon': {SE_VERSION: 0x1c6c50, 'VR': 0x1d70b0},
+               'kSequenceActivate': {SE_VERSION: 0xcc7cb0, 'VR': 0xd0e800},
+               'kSetHasNoRumors': {SE_VERSION: 0x1195a0, 'VR': 0x129b80},
+               'kRemoveHasNoRumors': {SE_VERSION: 0x1196e0, 'VR': 0x129cc0},
+               'kActorIsRunningNative': {SE_VERSION: 0x9584f0, 'VR': 0x992460},
+               'kWeaponSheathName': {SE_VERSION: 0x231a60, 'VR': 0x242dd0},
+               'kUpdateNonHighActors': {SE_VERSION: 0x6d46d0, 'VR': 0x6fb570},
+               'kLowMessagesJob': {SE_VERSION: 0x1dee4c0, 'VR': 0x1eab610}}
 
 #: SKSE's packed runtime version of each pre-AE build: major<<24 | minor<<16 | build<<4.
 RUNTIMES = {SE_VERSION: 0x01050610, 'VR': 0x010400F0}
@@ -73,9 +139,11 @@ MAX_STRING_SITES = 30
 
 _DECL = re.compile(r'constexpr\s+std::uint64_t\s+(\w+)\s*=\s*(\d+)\s*;')
 _ROW = re.compile(r'\{"(\w+)",\s*(\d+),\s*(\d+)\}')
-_NATIVE = re.compile(r'Native<\w+>\(\s*"(\w+)\.(\w+)",\s*ids::(\w+)\)')
-_USE = re.compile(r'(?:Resolve\([^;]*?|Native<[^>]+>\([^;]*?)ids::(\w+)', re.S)
+_NATIVE = re.compile(r'"(\w+)\.(\w+)",\s*ids::(\w+)\)')
+_USE = re.compile(r'ids::(\w+)')
 _LEA_MOV = re.compile(rb'[\x48\x4c][\x8d\x8b\x89][\x05\x0d\x15\x1d\x25\x2d\x35\x3d]', re.S)
+_STORE_50 = re.compile(r'qword ptr \[r\w+ \+ 0x50\], rax$')
+_RIP = re.compile(r'\[rip ([+-]) (0x[0-9a-f]+)\]')
 _PRINTABLE = re.compile(rb'[\x20-\x7e]{4,}\0')
 
 
@@ -270,8 +338,9 @@ class Matcher:
         return result
 
     def _decide(self, start: int, votes: dict):
-        """The one candidate the anchors agree on that passes the shape check."""
-        good = {c: k for c, k in votes.items() if same_shape(self.src, start, self.dst, c)}
+        """The one candidate the anchors agree on that passes the shape check; a native's own registration
+        needs no shape check, since it names the callback exactly."""
+        good = {c: k for c, k in votes.items() if 'papyrus' in k or same_shape(self.src, start, self.dst, c)}
         strong = {c: k for c, k in good.items() if k - {'caller'} or len(k) > 1}
         pick = strong or {c: k for c, k in good.items() if len(votes) == 1}
         if len(pick) != 1:
@@ -415,24 +484,48 @@ def _first_branch(image: Image, site: int):
 
 
 def native_in(src: Image, dst: Image, start: int, script: str, name: str):
-    """The dst native: the callback loaded first after the name at `script.name`'s
-    registration, when that is what `start` is on src."""
-    src_cands = _registration(src, script, name)
-    dst_cands = _registration(dst, script, name)
-    if not src_cands or not dst_cands or src_cands[0] != start:
-        return None
-    return dst_cands[0]
+    """The dst callback of `script.name`'s registration, when src's is `start`."""
+    src_cb = registration(src, script, name)
+    return registration(dst, script, name) if src_cb == start else None
 
 
-def _registration(image: Image, script: str, name: str) -> list:
-    """Code candidates at `script`'s registration of `name`, those loaded after the
-    name first and nearest first: a window can also catch a neighbour's callback."""
+def registration(image: Image, script: str, name: str):
+    """The callback `script`'s registration of `name` hands the VM, or None."""
     for text in locate.find_strings(image.bin, name):
         for site in image.leas.get(text, ()):
             if locate.class_at(image.bin, site) == script:
-                near = [(r, t) for r, t in locate.code_leas_near(image.bin, site) if image.is_code(t)]
-                return [t for r, t in sorted(near, key=lambda rt: (rt[0] < site, abs(rt[0] - site)))]
-    return []
+                return _block_callback(image, site)
+    return None
+
+
+def _block_callback(image: Image, site: int):
+    """The one code address loaded between the call before the name's `lea` at `site` and the
+    constructor call after it, else the one loaded right after that call (stored at +0x50)."""
+    first = image.func_of(site)
+    if first is None:
+        return None
+    base = image.bin.base
+    insns = [i for i in image.bin.disasm(first, site + 0x80 - first) if i.address - base <= site + 0x80]
+    at = next((k for k, i in enumerate(insns) if i.address - base == site), None)
+    ctor = next((k for k in range(at, len(insns)) if insns[k].mnemonic == 'call'), None) if at is not None else None
+    if ctor is None:
+        return None
+    prev = max((k for k in range(at) if insns[k].mnemonic == 'call'), default=-1)
+    inside = [t for t in map(lambda i: _code_lea(image, i), insns[prev + 1:ctor]) if t is not None]
+    after = insns[ctor + 1:ctor + 8]
+    stored = [_code_lea(image, i) for i, nxt in zip(after, after[1:]) if _STORE_50.match(nxt.op_str)]
+    picks = inside or [t for t in stored if t is not None][:1]
+    return picks[0] if len(picks) == 1 else None
+
+
+def _code_lea(image: Image, insn):
+    """The code rva a rip-relative `lea` loads, or None."""
+    m = _RIP.search(insn.op_str) if insn.mnemonic == 'lea' else None
+    if not m:
+        return None
+    disp = int(m.group(2), 16) * (-1 if m.group(1) == '-' else 1)
+    target = insn.address + insn.size + disp - image.bin.base
+    return target if image.is_code(target) else None
 
 
 def vtable_in(src: Image, dst: Image, vtable: int):
@@ -469,20 +562,25 @@ def _class_name(image: Image, col: int):
     """The bare class name a complete object locator's type descriptor carries."""
     desc = image.bin.u32(col + 12)
     raw = image.bin.read(desc + 16, 160).split(b'\0', 1)[0].decode('latin1')
-    m = re.fullmatch(r'\.\?A[UV](\w+)@@', raw)
+    m = re.fullmatch(r'\.\?A[UV]([\w@]+)@@', raw)
     return m.group(1) if m else None
 
 
 def declared(plugin: Path) -> tuple:
-    """(`{constant: AE id}` of ids looked up, `{constant: (script, name)}` of natives)."""
+    """(`{constant: AE id}` of ids looked up, `{constant: (script, name)}` of natives).
+
+    An id `pre_ae_ids.txt` lists counts as looked up even when no C++ names it: the test tools pass some to the
+    bridge by number.
+    """
     header = (plugin / 'ids.h').read_text(encoding='utf-8')
-    shared = (COMMON / 'engine_ids.h').read_text(encoding='utf-8')
+    shared = ''.join(h.read_text(encoding='utf-8') for h in sorted(COMMON.glob('*ids.h')))
     ids = {n: int(v) for n, v in _DECL.findall(shared + header)}
-    used, natives = set(), dict(RESOLVED_NATIVES)
-    for cpp in sorted(plugin.glob('*.cpp')) + sorted(COMMON.glob('*.cpp')):
+    used, natives = set(), {}
+    for cpp in sorted(plugin.glob('*.cpp')) + sorted(COMMON.glob('*.cpp')) + sorted(LEGACY.glob('*.cpp')):
         text = cpp.read_text(encoding='utf-8', errors='replace')
         used |= set(_USE.findall(text))
         natives.update({c: (s, f) for s, f, c in _NATIVE.findall(text)})
+    used |= verified(plugin)
     for name, vt, act in _ROW.findall(header):
         ids.update({'%s vtable' % name: int(vt), '%s Activate' % name: int(act)})
         used |= {'%s vtable' % name, '%s Activate' % name}
@@ -546,16 +644,19 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--plugin', required=True, help='plugin source folder holding ids.h')
     ap.add_argument('--write', action='store_true', help='write ids_pre_ae.h beside ids.h')
+    ap.add_argument('--listed', action='store_true', help="map only the ids pre_ae_ids.txt lists")
     args = ap.parse_args()
     plugin = Path(args.plugin)
     ids, natives = declared(plugin)
+    if args.listed:
+        ids = {n: v for n, v in ids.items() if n in verified(plugin)}
     table = address_lib.load(address_lib.find_versionlib(AE_VERSION))
     wanted = {n: table[v] for n, v in ids.items() if v in table}
     images = {b: Image(p) for b, p in EXES.items()}
     print('indexed; %d ids to map' % len(wanted), flush=True)
     se, se_how = map_build(images[AE_VERSION], images[SE_VERSION], wanted, natives)
     vr, vr_how = map_build(images[SE_VERSION], images['VR'], se, natives)
-    for name, rows in HAND_PROVEN.items():
+    for name, rows in ((n, r) for n, r in HAND_PROVEN.items() if n in ids):
         for build, found, how in ((SE_VERSION, se, se_how), ('VR', vr, vr_how)):
             if name not in found and build in rows:
                 found[name], how[name] = rows[build], 'by hand'

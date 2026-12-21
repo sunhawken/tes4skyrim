@@ -14,6 +14,7 @@
 - [Override reference flags](#override-reference-flags)
 - [Deleting a master's record: the three shapes](#deleting-masters-record-three-shapes)
 - [A quest-owned package must never be in an NPC's PKID list](#quest-owned-package-must-never)
+  - [Any unresolvable entry in a FormID list loops the load forever](#unresolvable-list-entry-loops)
 - [Generated records reuse the master's](#generated-records-reuse-the-masters)
 - [Generated copies follow a rename](#generated-copies-follow-a-rename)
 - [The nested-override emission passes](#nested-override-emission-passes)
@@ -523,6 +524,15 @@ NPCs.
     actually move may be rewritten — remap per byte, matching the master's own
     masters BY NAME against the child's list. A uniform +1 turned every
     Oblivion.esm reference into a Tamriel.esp one.
+  - <a id="wrld-formid-fields"></a>**Every FormID subrecord must be listed, or it ships
+    verbatim.** `_shift_body_formids` rewrites only the fields in `_FORMID_FIELDS` /
+    `_FORMID_FIELDS_BY_SIG`. WRLD listed only `CNAM`/`NAM2`, so its music `ZNAM` (and `WNAM`
+    parent, `NAM3` LOD water) kept the master's slot. `Grass_Aes_TRv25_05_mowed.esp` lists
+    `tribunal.esm` before `morrowind.esm`, and it is the last plugin to override `WrldMorrowind`.
+    Its `ZNAM` stayed `0x01060C04` (Morrowind's Explore music in the master's own numbering),
+    which in the child names a Tribunal record that does not exist, so Vvardenfell had no exterior
+    music while interiors (their own `XCMO`) still played. WRLD's list now holds every FormID
+    field xEdit defines for it: `WNAM CNAM NAM2 NAM3 ZNAM`, plus the shared `LTMP XEZN XLCN`.
 - <a id="exterior-block-order"></a>**🔴 EXTERIOR BLOCKS ASCEND BY UNSIGNED
   (X, Y), X MAJOR — AND THE TWO PASSES MUST MERGE INTO ONE RUN.**
   (found 2026-08-12, confirmed in-game)
@@ -662,6 +672,23 @@ NPCs.
   "unexpected (or out of order) subrecord RPLD"). Such families are listed in
   `_INTERLEAVED_FAMILIES` and substituted one occurrence at a time, in place.
   Guarded by `tests/test_interleaved_subrecords.py`.
+- <a id="run-families"></a>🛑 **THE GENERIC DIFF NEVER TOUCHES A RUN FAMILY A RUN
+  REBUILDER OWNS.** `_run_families(sig)` (every `_RUN_REBUILDERS` family of the
+  record type: COCT/CNTO, SPCT/SPLO, PKID, ...) joins `claimed` in
+  `_apply_generic`. The generic path converts the master's and the plugin's
+  export *standalone* and swaps every signature that differs, and a standalone
+  conversion lacks run state: it drops the entries the master's real run added
+  (vendor gold, clothing lists it kept in CNTO) and emits the count from its
+  own run. Better Cities Full.esp changed only `Faction[]` and `ACBS.Flags` on
+  Oblivion's `Rana` (`NPC_ 01034E7B`) and merely reordered her items; the
+  standalone CNTO run (3 items) replaced the master's 5 while the master's
+  `COCT 5` stayed, since the two standalone COCTs were equal. The engine sized
+  the container from COCT and dereferenced 2 null entries during data load
+  (access violation at `SkyrimSE+0x1dab7a`, the actor-base container InitItem,
+  1.6.1170). 3 NPCs in that plugin had a count/run mismatch. Unchanged, the
+  family now stays the master's; changed, its run rebuilder writes run and count
+  together. Guarded by `tests/test_override_run_families.py`. Confirmed in game
+  2026-12-16.
 - <a id="achr-base-must-be-an-actor"></a>🛑 **AN ACHR'S BASE MUST BE AN NPC_,
   NEVER A LEVELLED LIST — THIS CRASHES THE GAME ON STARTUP.** A TES4 REFR that
   places an LVLC becomes `ACHR → shell NPC_ → LVLN` (see `leveled_actors`), and
@@ -995,6 +1022,37 @@ variables. Identical values across both means wedged, not slow — that is what
 pinned `0x02002D7C`. But the record's *identity* is only the start; xEdit's
 error on that record is what names the rule being broken, and is far cheaper
 than reverse-engineering the engine's resolution path.
+
+### <a id="unresolvable-list-entry-loops"></a>Any unresolvable entry in a FormID list loops the load forever
+
+The same symptom (main menu never comes, threads pegged, memory flat, no log)
+comes from **any** entry of an engine FormID *linked list* that does not resolve
+to a form of the right type. Two resolvers share the flaw (1.6.1170, read from
+the disassembly):
+
+- the actor's AI package list, id 29787 (`SkyrimSE+0x49b7c0`), called from the
+  actor-base InitItem (id 24719) for TESAIForm;
+- an INFO's linked-topic list (`TCLT`), inside TopicInfo InitItem, id 25598
+  (`SkyrimSE+0x3eaab0`), which also formats
+  `TopicInfo %08X "%s" in Quest %s (%08x) Topic %s (%08x)` on every pass.
+
+Each node holds the FILE-LOCAL FormID. The resolver converts it to the load-order
+id, looks it up, and on a miss tries to unlink the node by searching the list for
+the *converted* id. The node still holds the file-local one, so the search fails
+whenever the plugin's index differs from its load slot (every plugin but
+Skyrim.esm), and the loop re-reads the same node forever. A missing entry at the
+head of the list takes a different branch and is cleared.
+
+So every FormID the converter writes into PKID or TCLT must name a record that
+will exist. Better Cities (2026-12-16) hit both:
+
+- `Better Cities Full.esp`: 92 PKID entries on 56 NPCs named own-list copies of
+  master packages the plugin overrides; the copies were planned but never
+  written ([own-list copies](tes5_import_package.md#own-list-copies)).
+- `Better Cities Resources.esm`: 445 TCLT choices on 80 INFOs named Oblivion
+  topics our Oblivion.esm never emits (`TRANSITION`, `AnswerNegative`, ...) or
+  its own dropped NPC-to-NPC topic
+  ([choice filter](tes5_import_dialogue.md#info-tclt-choice-filter)).
 
 ### <a id="scriptvar-owner-reads-masters"></a>A master package owned through GetScriptVariable
 

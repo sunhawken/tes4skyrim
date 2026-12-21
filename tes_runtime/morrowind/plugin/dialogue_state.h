@@ -224,6 +224,15 @@ struct GameHooks {
     bool (*levelProgress)(float* points, float* most) = nullptr;
     // `EnableLevelUpMenu`: fills that experience to what the next level takes.
     void (*fillLevelProgress)() = nullptr;
+    // A custom skill reached `level`: Skyrim's own skill-increase notice for
+    // `name`, and level * fXPPerSkillRank toward the next character level.
+    // See: docs/commentary/tes_runtime_custom_skills.md#engine-facts-161170
+    void (*customSkillIncreased)(const std::string& name, int level) = nullptr;
+    // The engine's float game setting `name`, or `fallback` when absent.
+    float (*gameFloat)(const char* name, float fallback) = nullptr;
+    // The custom skills' tick: the current game, the player's skill ranks,
+    // Unarmored's armor. Posts itself to the game thread.
+    void (*tickCustomSkills)() = nullptr;
     // Settles every TES4 plugin's player attribute globals with the sheet's
     // store: what a script wrote moves the base, then the attribute is
     // written back. Game thread.
@@ -232,6 +241,12 @@ struct GameHooks {
     // The value of the GLOB at `formId` in `plugin`, read and written in
     // place; null when it does not resolve. Game thread.
     float* (*globalSlot)(const std::string& plugin, std::uint32_t formId) = nullptr;
+    // Skyrim's own HUD notice (Debug.Notification) of `text`. Game thread.
+    void (*notify)(const std::string& text) = nullptr;
+    // Plays the SNDR at `formId` in `plugin` on the player. Game thread.
+    void (*playSoundForm)(const std::string& plugin, std::uint32_t formId) = nullptr;
+    // Settles the player's Fallout karma (karma.h). Game thread.
+    void (*syncKarma)() = nullptr;
     // `EnableClassMenu` (1) / `EnableBirthMenu` (2): the runtime's own menu.
     // See: docs/commentary/morrowind_runtime.md#chargen-menus
     void (*showChargenMenu)(int kind) = nullptr;
@@ -477,6 +492,9 @@ struct GameHooks {
     void (*paceFrames)(float gameSeconds, float realSeconds, float tickSeconds) = nullptr;
     // The speed paceFrames steers toward; 0 or less restores the default.
     void (*setPaceTarget)(float speed) = nullptr;
+    // A script asked for a spoken line (true) or stopped waiting for it to begin (false): a paced game
+    // runs at real speed in between, as the line starts in real time.
+    void (*holdPaceForLine)(bool asked) = nullptr;
     // Once a tick of unpaused play: re-reads the runtime-carried duration
     // effects -- Levitate, SlowFall for the physics hook, Sanctuary's ranks.
     void (*effectTick)() = nullptr;
@@ -552,6 +570,8 @@ struct GameHooks {
     void (*glideRef)(std::uint32_t runtimeFormId, const float pose[6],
                      float seconds) = nullptr;
     bool (*inCombat)(std::uint32_t runtimeFormId) = nullptr;
+    // Whether the actor touches any collision; true when it cannot be read.
+    bool (*onFloor)(std::uint32_t runtimeFormId) = nullptr;
     // `GetAttacked`: an actor struck by another it was not already fighting
     // stays attacked, as OpenMW's `CreatureStats::mAttacked`.
     // See: docs/commentary/morrowind_runtime.md#disease-queries

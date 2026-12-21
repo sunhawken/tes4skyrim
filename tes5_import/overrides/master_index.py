@@ -121,6 +121,10 @@ class MasterIndex:
     def __contains__(self, formid: int) -> bool:
         return formid in self._offsets
 
+    def owns(self, formid: int) -> bool:
+        """True when `formid`'s index byte names this converted master."""
+        return (formid >> 24) == self.own_index
+
     def __len__(self) -> int:
         return len(self._offsets)
 
@@ -227,9 +231,9 @@ _FORMID_FIELDS = {
     #   XRGD / XRGB      (ragdoll/biped data blobs)
 }
 
-#: Per-signature FormID fields: WRLD CNAM is a CLMT, a CELL's is a colour.
+#: Per-signature FormID fields: WRLD CNAM is a CLMT, a CELL's is a colour; WRLD's all from wbDefinitionsTES5.
 _FORMID_FIELDS_BY_SIG = {
-    b'WRLD': {b'CNAM': None, b'NAM2': None},
+    b'WRLD': {b'WNAM': None, b'CNAM': None, b'NAM2': None, b'NAM3': None, b'ZNAM': None},
     b'MGEF': {b'SNDD': (4, 12, 20, 28, 36, 44), b'DATA': (8, 72, 92, 96)},
 }
 
@@ -503,6 +507,10 @@ class ChainedMasterIndex:
     def __contains__(self, formid: int) -> bool:
         idx, own = self._route(formid)
         return idx is not None and own in idx
+
+    def owns(self, formid: int) -> bool:
+        """True when `formid`'s index byte names one of these converted masters."""
+        return ((formid >> 24) & 0xFF) in self._by_slot
 
     def __len__(self) -> int:
         return len(self.formids())

@@ -9,19 +9,24 @@ from ..base.constants import (
     EFSH_PARTICLES_PER_RATIO,
     MAP_MARKER_TYPE_MAP,
     MATT_MAP,
+    FALLOUT_KEY_LEVEL,
     SKYRIM_MAP_MARKER_LCRT,
+    TES4_KEY_LEVEL,
     map_lock_level,
 )
 from ..base.locations import WORLD_NAMES
+from ..base.scripted_locks import is_scripted_lock_door
 from ..base.equivalents import TES4_MARKER_FORMID_TO_SKYRIM
-from .world_falloutnv import (marker_substitute, parent_use_flags,
-                              tes5_world_flags, world_map_offset)
-from .world_morrowind import actor_placement_z, is_tes3_source, lock_is_exit_only, tes3_refr_flags
+from .world_falloutnv import (activate_parent_subrecords, is_fallout_source, marker_substitute, terminal_lock_level,
+                              parent_use_flags, tes5_world_flags, world_map_offset)
+from .world_morrowind import (actor_placement_z, held_light_vmad, is_tes3_source, lock_is_exit_only, placement_angles,
+                              tes3_refr_flags)
 from .vendor_stock_morrowind import stock_owner
 from .npc_markers_morrowind import final_base, linked_ref_subrecord
 from .items import get_base_origin_shift
 from ..actors.starts_dead import STARTS_DEAD_FLAG, starts_dead
-from ..base.text_reader import remap_formid
+from ..base.land_vertices import vertex_pairs
+from ..base.text_reader import parse_float, parse_int, remap_formid
 from .region import default_water
 from .common import (
     TES4_DEFAULT_MUSIC_ENUM,
@@ -49,6 +54,9 @@ _TES4_DEFAULT_LAND_HEIGHT = -2048.0
 
 #: TES4 sea level: the default water plane for any worldspace with no DNAM.
 _TES4_DEFAULT_WATER_HEIGHT = 0.0
+
+#: Read for a cell height that is no height (get_float maps FLT_MAX here): outside build_cell_xclw's range.
+_NO_WATER_HEIGHT = -2e9
 
 #: XACT Use Default | Open | Open by Default: all 354 vanilla ONAM refs write it.
 _REFR_ACTION_OPEN_BY_DEFAULT = 0x0D
@@ -478,15 +486,15 @@ def build_cell_xcll(rec: dict):
 def build_cell_xclw(rec: dict):
     """TES5 XCLW payload from a TES4 CELL record, or None to omit.
 
-    TES4 stores -2147483648.0 as "use worldspace default"; writing that
-    through as a literal TES5 height puts the cell's water at -2e9 (i.e.
-    nowhere).  Omit it so the engine falls back to the worldspace default
+    TES4 stores -2147483648.0 and FO3/FNV FLT_MAX as "use worldspace default";
+    either is omitted so the engine falls back to the worldspace default
     water height (WRLD DNAM).  Shared with the override path.
+    See: docs/commentary/tes5_import_world.md#cell-water-default
     """
     wh = get_str(rec, 'XCLW.WaterHeight')
     if not wh:
         return None
-    whf = get_float(rec, 'XCLW.WaterHeight')
+    whf = get_float(rec, 'XCLW.WaterHeight', _NO_WATER_HEIGHT)
     if not (-1e9 < whf < 1e9):
         return None
     return struct.pack('<f', whf)
@@ -498,6 +506,11 @@ def cell_water_height(rec: dict, wrld_rec: dict = None) -> float:
     if xclw is not None:
         return struct.unpack('<f', xclw)[0]
     return get_float(wrld_rec or {}, 'DNAM.DefaultWaterHeight', _TES4_DEFAULT_WATER_HEIGHT)
+
+
+def cell_water_type(rec: dict, world_water: dict) -> int:
+    """A cell's WATR: its own XCWT, else its worldspace's (`world_water`: {WRLD: WATR}); 0 for none."""
+    return get_formid(rec, 'XCWT.Water') or world_water.get(get_formid(rec, 'ParentWRLD'), 0)
 
 
 def build_wrld_mnam(rec: dict):
@@ -882,28 +895,35 @@ def _refr_xtel(rec: dict) -> bytes:
 def _refr_xloc(rec: dict):
     """The XLOC lock subrecord and whether this is a keyless barrier door.
 
-    Returns (bytes, barrier_door).  XLOC is 20 bytes in TES5 and the lock is
-    transferred faithfully -- TES4 level 100 becomes Requires Key (255).  AI
-    passes a locked barrier door by OWNERSHIP, never a weakened lock.  A TES3
-    lock sealing only the way out is dropped: TES5 locks the doorway.
+    Returns (bytes, barrier_door).  The lock transfers faithfully -- TES4 level
+    100 becomes Requires Key (255).  AI passes a locked barrier door by
+    OWNERSHIP.  A TES3 lock sealing only the way out is dropped.  A locked
+    FO3/FNV terminal placement takes its base's lock.
 
     See: docs/commentary/tes5_import_actors.md#barrier-door-ownership
     See: docs/commentary/tes5_import_world.md#tes3-exit-only-door-locks
+    See: docs/commentary/tes_runtime_terminals.md#lock-on-the-hud
     """
     lock_level = get_int(rec, 'XLOC.Level', -1)
     if lock_level < 0:
-        return b'', False
+        terminal_level = terminal_lock_level(rec.get('NAME', ''))
+        return (_pack_xloc(terminal_level, 0, 0) if terminal_level >= 0 else b''), False
     if is_tes3_source() and lock_is_exit_only(rec):
         return b'', False
     barrier_door = False
     lock_key = get_formid(rec, 'XLOC.Key')
     lock_flags = get_int(rec, 'XLOC.Flags')
-    tes5_level = map_lock_level(lock_level, leveled=bool(lock_flags & 0x4))
+    tes5_level = map_lock_level(lock_level, leveled=bool(lock_flags & 0x4),
+                                key_level=FALLOUT_KEY_LEVEL if is_fallout_source() else TES4_KEY_LEVEL)
     if tes5_level == 255 and not lock_key:
         from ..base.object_scripts import base_is_consume_door
         barrier_door = base_is_consume_door(rec.get('NAME', ''))
-    return pack_subrecord('XLOC', struct.pack(
-        '<BxxxIBxxx8x', tes5_level, lock_key, lock_flags)), barrier_door
+    return _pack_xloc(tes5_level, lock_key, lock_flags), barrier_door
+
+
+def _pack_xloc(level: int, key: int, flags: int) -> bytes:
+    """TES5's 20-byte XLOC: level, key, flags."""
+    return pack_subrecord('XLOC', struct.pack('<BxxxIBxxx8x', level, key, flags))
 
 
 def _refr_map_marker(rec: dict) -> bytes:
@@ -969,10 +989,7 @@ def _refr_data(rec: dict, scale) -> bytes:
     px, py, pz = shifted_position(rec, scale)
     onam = pack_subrecord('ONAM', b'') if _refr_open_by_default(rec) else b''
     return onam + pack_subrecord('DATA', struct.pack(
-        '<ffffff', px, py, pz,
-        _safe_angle(get_float(rec, 'RotX')),
-        _safe_angle(get_float(rec, 'RotY')),
-        _safe_angle(get_float(rec, 'RotZ'))))
+        '<ffffff', px, py, pz, *map(_safe_angle, placement_angles(rec))))
 
 
 def _refr_head(rec: dict) -> bytes:
@@ -990,6 +1007,8 @@ def _refr_head(rec: dict) -> bytes:
     edid = get_str(rec, 'EditorID')
     if edid:
         subs += pack_string_subrecord('EDID', edid)
+    from ..base.object_scripts import authored_vmad
+    subs += held_light_vmad(rec) or authored_vmad(rec)
     name_raw = int(rec.get('NAME', '0') or '0', 16)
     name_fid = _refr_base_formid(rec, name_raw)
     if name_raw == 0x10 and get_str(rec, 'MapMarker') != '1':
@@ -1041,23 +1060,21 @@ def convert_REFR(rec: dict) -> bytes:
         subs += pack_subrecord('XESP', struct.pack('<II', xesp_ref, xesp_flags))
 
     from ..base.object_scripts import base_uses_parent_ref
-    if xesp_ref and base_uses_parent_ref(rec.get('NAME', '')):
-        subs += pack_subrecord('XLKR', struct.pack('<II', 0, xesp_ref))
+    subs += linked_ref_subrecord(rec, xesp_ref if base_uses_parent_ref(rec.get('NAME', '')) else 0)
 
     xown = (stock_owner(get_formid(rec, 'FormID'))
             or get_formid(rec, 'XOWN.Owner'))
-    if not xown and barrier_door:
+    if not xown and (barrier_door or is_scripted_lock_door(rec)):
         from .actor_common import get_origin_faction_fid, is_support_root
         xown = get_origin_faction_fid() if is_support_root() else 0
     if xown:
         subs += pack_formid_subrecord('XOWN', xown)
 
-    # Scale (XSCL)
     scale = get_float(rec, 'XSCL.Scale')
     if scale and scale != 1.0:
         subs += pack_float_subrecord('XSCL', scale)
+    subs += activate_parent_subrecords(rec)
 
-    # XTRG does NOT exist in TES5 — skip it entirely
 
     # Map Marker (XMRK + FNAM + FULL + TNAM, then XLRT).
     is_map_marker = get_str(rec, 'MapMarker') == '1'
@@ -1107,6 +1124,8 @@ def _achr_links(rec: dict) -> bytes:
     owner = get_formid(rec, 'XOWN.Owner')
     if owner:
         subs += pack_formid_subrecord('XOWN', owner)
+        if rec.get('XRNK.Rank'):
+            subs += pack_subrecord('XRNK', struct.pack('<i', get_int(rec, 'XRNK.Rank')))
     return subs
 
 
@@ -1130,10 +1149,8 @@ def convert_ACHR(rec: dict) -> bytes:
     if edid:
         subs += pack_string_subrecord('EDID', edid)
 
-    from ..base.object_scripts import get_object_vmad
-    vmad = get_object_vmad(get_formid(rec, 'FormID'))
-    if vmad:
-        subs += vmad
+    from ..base.object_scripts import authored_vmad, get_object_vmad
+    subs += get_object_vmad(get_formid(rec, 'FormID')) or authored_vmad(rec)
 
     name_fid = get_formid(rec, 'NAME')
     if name_fid:
@@ -1144,7 +1161,7 @@ def convert_ACHR(rec: dict) -> bytes:
     scale = get_float(rec, 'XSCL.Scale')
     if scale and scale != 1.0:
         subs += pack_float_subrecord('XSCL', scale)
-    subs += _achr_data(rec)
+    subs += activate_parent_subrecords(rec) + _achr_data(rec)
 
     flags = get_int(rec, 'RecordFlags')
     if starts_dead(get_str(rec, 'FormID')):
@@ -1193,83 +1210,74 @@ def convert_LAND(rec: dict) -> bytes:
     return pack_record('LAND', get_formid(rec, 'FormID'), flags, subs)
 
 
+#: TES5's cap on alpha layers per LAND quadrant.
+_MAX_ALPHA_LAYERS = 6
+
+
+def _alpha_opacities(rec: dict, pfx: str) -> dict:
+    """{vertex pos: opacity} of one exported ALPHA layer, later pairs winning."""
+    count = get_int(rec, f'{pfx}.VTXTCount')
+    return {parse_int(pos): parse_float(opacity)
+            for pos, opacity in vertex_pairs(rec, pfx, count)}
+
+
+def _merge_alpha(layers: list, tex: int, vtxt: dict) -> None:
+    """Add an alpha layer to a quadrant's list; a repeated texture keeps max opacity per vertex."""
+    existing = next((e for e in layers if e[0] == tex), None)
+    if existing is None:
+        layers.append([tex, vtxt])
+        return
+    for pos, op in vtxt.items():
+        if op > existing[1].get(pos, 0.0):
+            existing[1][pos] = op
+
+
+def _collect_land_layers(rec: dict) -> tuple:
+    """({quad: base texture}, {quad: [[texture, {pos: opacity}]]}); first BASE per quad wins."""
+    base_layers, alpha_layers = {}, {}
+    for i in range(get_int(rec, 'LayerCount')):
+        pfx = f'Layer[{i}]'
+        ltype = get_str(rec, f'{pfx}.Type')
+        if ltype == 'BASE':
+            base_layers.setdefault(get_int(rec, f'{pfx}.BTXT.Quadrant'),
+                                   get_formid(rec, f'{pfx}.BTXT.Texture'))
+            continue
+        tex = get_formid(rec, f'{pfx}.ATXT.Texture') if ltype == 'ALPHA' else 0
+        if tex:
+            quad = get_int(rec, f'{pfx}.ATXT.Quadrant')
+            _merge_alpha(alpha_layers.setdefault(quad, []), tex,
+                         _alpha_opacities(rec, pfx))
+    return base_layers, alpha_layers
+
+
+def _quadrant_alpha_run(quad: int, layers: list) -> bytes:
+    """ATXT/VTXT of one quadrant: its top layers by coverage, in that order."""
+    subs = b''
+    layers.sort(key=lambda e: sum(e[1].values()), reverse=True)
+    for alpha_idx, (tex, vtxt) in enumerate(layers[:_MAX_ALPHA_LAYERS]):
+        subs += pack_subrecord('ATXT', struct.pack('<IBBH', tex, quad, 0, alpha_idx))
+        if vtxt:
+            subs += pack_subrecord('VTXT', b''.join(
+                struct.pack('<HHf', vpos, 0, opacity)
+                for vpos, opacity in sorted(vtxt.items())))
+    return subs
+
+
 def build_land_layers(rec: dict) -> bytes:
     """The LAND texture-layer run: BTXT/ATXT/VTXT, in TES5 order.
 
     Split out of convert_LAND so the override path can rebuild the whole run
-    from the PLUGIN's export when an author changes Layer[] (override_builder
-    _RUN_LAND_LAYERS). The merge/sort/cap below is lossy and order-dependent,
-    so an override MUST reuse this function: two implementations would
-    disagree and re-texture the terrain on every unrelated edit. A quadrant
-    with alpha layers and no BASE is written without a BTXT.
+    from the PLUGIN's export (override_builder _RUN_LAND_LAYERS); the merge,
+    sort and cap are lossy and order-dependent, so both MUST use this function.
+    A quadrant with alpha layers and no BASE is written without a BTXT.
     See: docs/commentary/tes5_import_world.md#land-quadrants-without-a-base-layer
     """
+    base_layers, alpha_layers = _collect_land_layers(rec)
     subs = b''
-
-    # Layers (BTXT/ATXT/VTXT)
-    # TES5 limit: max 6 alpha layers per quadrant (indices 0–5).
-    # Strategy: two-pass approach.
-    #   Pass 1: collect all alpha layers per quadrant; merge same-texture layers
-    #           by taking the max opacity per vertex position.
-    #   Pass 2: sort by coverage score (sum of opacities) descending, keep top 6,
-    #           write in coverage order so the most visually significant layers survive.
-    _MAX_ALPHA_LAYERS = 6
-    layer_count = get_int(rec, 'LayerCount')
-
-    # Pass 1: collect layers
-    # base_layers: quad -> (tex, order_index) — we keep first BASE seen per quad
-    base_layers: dict = {}
-    # alpha_layers: quad -> list of [tex, {pos: opacity}]
-    alpha_layers: dict = {}
-
-    for i in range(layer_count):
-        pfx = f'Layer[{i}]'
-        ltype = get_str(rec, f'{pfx}.Type')
-        if ltype == 'BASE':
-            tex = get_formid(rec, f'{pfx}.BTXT.Texture')
-            quad = get_int(rec, f'{pfx}.BTXT.Quadrant')
-            if quad not in base_layers:
-                base_layers[quad] = tex
-        elif ltype == 'ALPHA':
-            tex = get_formid(rec, f'{pfx}.ATXT.Texture')
-            quad = get_int(rec, f'{pfx}.ATXT.Quadrant')
-            if tex == 0:
-                continue
-            # Collect vtxt as pos->opacity dict
-            vtxt_count = get_int(rec, f'{pfx}.VTXTCount')
-            vtxt: dict = {}
-            for vi in range(vtxt_count):
-                vpos = get_int(rec, f'{pfx}.VT[{vi}].Pos')
-                opacity = get_float(rec, f'{pfx}.VT[{vi}].Opacity')
-                vtxt[vpos] = opacity
-            # Merge duplicate textures in the same quadrant: keep max opacity per vertex
-            if quad not in alpha_layers:
-                alpha_layers[quad] = []
-            existing = next((e for e in alpha_layers[quad] if e[0] == tex), None)
-            if existing is not None:
-                for pos, op in vtxt.items():
-                    if op > existing[1].get(pos, 0.0):
-                        existing[1][pos] = op
-            else:
-                alpha_layers[quad].append([tex, vtxt])
-
     for quad in sorted(base_layers.keys() | alpha_layers.keys()):
         if quad in base_layers:
-            btxt = struct.pack('<IBBxx', base_layers[quad], quad, 0)
-            subs += pack_subrecord('BTXT', btxt)
-
-        layers_for_quad = alpha_layers.get(quad, [])
-        # Sort by coverage score descending (sum of opacity values), keep top 6
-        layers_for_quad.sort(key=lambda e: sum(e[1].values()), reverse=True)
-        for alpha_idx, (tex, vtxt) in enumerate(layers_for_quad[:_MAX_ALPHA_LAYERS]):
-            atxt = struct.pack('<IBBH', tex, quad, 0, alpha_idx)
-            subs += pack_subrecord('ATXT', atxt)
-            if vtxt:
-                vtxt_data = bytearray()
-                for vpos, opacity in sorted(vtxt.items()):
-                    vtxt_data += struct.pack('<HHf', vpos, 0, opacity)
-                subs += pack_subrecord('VTXT', bytes(vtxt_data))
-
+            subs += pack_subrecord('BTXT', struct.pack('<IBBxx', base_layers[quad], quad, 0))
+        subs += _quadrant_alpha_run(quad, alpha_layers.get(quad, []))
     return subs
 
 

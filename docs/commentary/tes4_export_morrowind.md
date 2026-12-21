@@ -651,7 +651,7 @@ given (`register_source`), and the patch's Export step reads it back from there.
 
 ### <a id="who-owns-a-mesh"></a>Ownership is asked of the SOURCE, not the extracted tree
 
-**Code:** `source_meshes` in `asset_convert/sources/morrowind_assets.py`,
+**Code:** `plugin_meshes` in `asset_convert/sources/morrowind_assets.py`,
 `MorroblivionModels.owns`.
 
 Every routing decision below starts with "does this plugin ship this mesh
@@ -667,10 +667,21 @@ were already extracted.
 
 So ownership is read from the plugin's own SOURCE: its extracted tree when
 that exists (an imported mod's ingest writes it before any export), else the
-name tables of the archives beside the source ESM, which `read_index` reads
-without touching file data. `Morrowind.esm` sits beside `Morrowind.bsa`, so
-its creatures resolve identically on run 1 and run 2. The export prints the
-count it owns, because a silent zero is what hid this.
+name tables of the archives the plugin itself claims (`get_bsa_files`), which
+`read_index` reads without touching file data. `Morrowind.esm` claims
+`Morrowind.bsa`, so its creatures resolve identically on run 1 and run 2. The
+export prints the count it owns, because a silent zero is what hid this.
+
+The archives must be the plugin's OWN, not every archive in its folder. The
+first version read the whole Data Files folder, so all three vanilla ESMs, and
+Tamriel_Data and TR_Mainland beside them, each "owned" all 7,481 vanilla
+meshes. Per plugin it is 5,895 / 652 / 935 for Morrowind, Tribunal and
+Bloodmoon, and 0 archive meshes for the TR pair (their own come from their
+extracted tree). The over-claim pinned Bloodmoon's 17 hand-made `_far` meshes
+onto Morrowind.esm's LOD list, gave Tribunal and Bloodmoon Morrowind's whole
+list, and in `morroblivion` mode kept every TR record on its vanilla path,
+because an owned mesh never remaps. Hybrid TR was unaffected: `keeps_own` also
+requires the file to differ from vanilla's.
 
 ### <a id="morroblivion-meshes"></a>Vanilla meshes map through their records
 
@@ -755,18 +766,20 @@ mesh swaps by default.
   `BSFurnitureMarker` is taken without review, for its markers.
 - **Wearables swap as a whole.** The whitelist approves Morroblivion's worn
   model; the item then takes Morroblivion's worn AND ground models (ground
-  models were never reviewed apart). A left or right piece pairs through the
+  models were never reviewed apart). Morroblivion's female worn model comes
+  too, even when the Morrowind record has no female part (Morrowind's robes
+  list only male parts, so women otherwise wore the male mesh). A left or right piece pairs through the
   right's id, as [split pairs](#split-pairs) do, and wears its half of the
   two-handed item (`split_models`). Outside the three vanilla ESMs an item swaps
   only when its body parts are the vanilla record's of the same id.
 - A swapped model's references take Morroblivion's measured pitch and Z
   corrections and the [origin shift](#morroblivion-origin-shift), as in
   Morroblivion mode, including references to a master's swapped bases.
-- **Assets ship with the plugin.** Each swapped mesh and every texture it names
-  (with `_n`/`_g` maps) is copied into the plugin's own asset tree, unless a
-  master's tree already holds it, so the mode never needs Morroblivion's output
-  installed. The copies are listed in `morroblivion_hybrid_assets.txt` and
-  deleted by the next export in any mode.
+- **Assets ship in one shared mod** ([below](#hybrid-shared-assets)). Each
+  swapped mesh and every texture it names (with `_n`/`_g` maps) is borrowed, not
+  copied: the export lists it, and the Meshes step converts it into
+  `Morroblivion Hybrid Assets`, so the mode never needs Morroblivion's output
+  installed.
 - **Textures use the [one map](asset_convert_texture.md#one-map)**, which a
   hybrid export proves itself when it is missing or stale (the patch is never
   needed) and ships the twins, each with its `_n`/`_g` maps (`with_maps`): the
@@ -805,6 +818,77 @@ mesh swaps by default.
   them.
 - The worn-armor assembler writes only models under `armor\morrowind\`, so a
   swapped worn model is never overwritten by the vanilla assembly.
+- **Creatures** follow [hybrid creatures](#hybrid-creatures).
+
+### <a id="hybrid-creatures"></a>Hybrid creatures: Morroblivion's own rigs, Skyrim's skeleton
+
+**Code:** `tes4_export/morroblivion_hybrid_creatures.py`; `remove_stale_splits`
+(`creature_split_morrowind.py`); the creature stage's
+`_borrowed_creatures` (`creature_pipeline.py`); `VANILLA_SWAP` in
+`tes5_import/actors/vanilla_creature_swap.py`.
+
+Morroblivion's animations are already one clip per animation group, the path
+every Oblivion creature takes, and many of its skeletons carry hand-made Havok
+bodies and joints, where Morrowind's carry none and
+[ours are synthesized](asset_convert_creature.md#morrowind-synthetic-ragdolls).
+So a CREA on a vanilla mesh `MORROBLIVION_CREATURES` pairs takes that
+Morroblivion creature's model and parts (user, 2026-12-04), except:
+
+- **Where the Morroblivion rig would need a synthesized ragdoll**, Morrowind's
+  stays (`keeps_its_corpse`): the rig must author a ragdoll
+  (`plan_ragdoll_tree`) or dissolve on death (`detect_dissolve`, the ghosts
+  and the ascended sleeper). 22 of Morroblivion's rigs carry 0 or 1 Havok
+  body; measured over the 63 paired meshes on Morroblivion rigs, 38 swap and
+  25 keep Morrowind's: the wolves, the blond and Hircine bears, draugr,
+  horkers, frost giant, raven, udyrfrykte, netches, shalk, kwama forager and
+  queen, the centurions and the fabricants.
+
+- **Where Morroblivion only reuses an Oblivion creature**, Morrowind's stays.
+  The test is authored: the paired skeleton and its `.kf` files must sit in a
+  Morroblivion tree. 16 of the 79 meshes fail it: mudcrab, rust rat, pack rat,
+  scamp, the three goblins, the three atronachs, both slaughterfish, daedroth,
+  hunger, the Bloodmoon boar and the skeleton.
+- **Morrowind's skeleton (`r\skeleton.nif`) becomes Skyrim's skeleton
+  creature** (`SkeletonRace`, its own skin): the rig is virtually identical and
+  much better made. The export writes `VanillaSwap=skeleton`; the importer maps
+  the CREA to that race and builds no race chain for it, and its health offset
+  is solved against `SkeletonRace`'s starting health (20, not the generated
+  races' 50).
+- **A variant Morroblivion dresses exactly like its base** keeps Morrowind's
+  (`SAME_AS_BASE`): the pack guar, collared durzog, larger horker, sphere
+  archer, draugr lord and lich king pair with Morroblivion records whose model,
+  body parts, scale and inventory equal their base creature's (measured), so
+  swapping them would drop the pack, the collar, the size, the bow arm and the
+  look. Morroblivion ships no pack-guar mesh at all.
+- **A Morroblivion record naming no body parts** keeps Morrowind's: all four
+  Morroblivion scribs keep their rigid body inside `skeleton.nif` (43 strips,
+  no NIFZ), which the creature stage does not extract, so the converted project
+  has no body. Morroblivion mode's own scrib has the same hole; the only other
+  creature built that way is the will-o'-wisp.
+- **The unpaired humanoids** (dremora, Almalexia, Vivec, Dagoth Ur, Hircine,
+  Yagrum Bagarn, the Heart, the white guar, the werewolf) keep Morrowind's own
+  creatures for now. Morroblivion's stand-ins for most of them are NPC_
+  records, not creatures.
+
+As for every creature, only the plugin whose own tree ships the vanilla mesh
+converts it ([who converts a creature mesh](#morroblivion-creatures)): its
+export lists the Morroblivion folder in `morroblivion_hybrid_creatures.txt`,
+its creature stage converts that folder under the plugin's own namespace, and
+a dependent inherits the project by folder name. A Morroblivion folder wins a
+leaf-name tie with the plugin's old Morrowind split (`r\guar` against
+`Guar`), and a full creature run of a hybrid export deletes the split folders
+an earlier build left that no record names any more
+(`remove_stale_splits`); before that, Morrowind.esm reconverted 21 of them.
+
+A swapped creature's generated chain (race, skin, body parts, voice, idles,
+movement types, impact and footstep sets) is keyed on its new folder and body,
+so the swap gave those records new FormIDs; no CREA moved. The user accepted
+that drift (2026-12-04). The textures the folder's
+NIFs name are borrowed into `Morroblivion Hybrid Assets` like any other.
+Text-key sounds are the one gap: three Morroblivion creatures (Golden Saint,
+the liches, durzog) name Oblivion.esm sounds in their `.kf` text keys, which a
+hybrid plugin does not have, so those few events stay silent. Their CSDT
+sounds are Morrowind's own, as before.
 
 Any Morrowind-format plugin may use it, masterless ones included: Arktwend
 takes Morroblivion's meshes wherever it names a vanilla mesh it does not ship.
@@ -830,6 +914,74 @@ planes at -25, Dwemer stools turned about 87 degrees, and 1 to 5 unit offsets
 on sacks, urns and pitchers. The corrections the hybrid applies come only from
 the placement audit's applied rows (80% agreement), and the origin shift
 measures mesh bottoms, which cannot place a mesh hung from above.
+
+### <a id="hybrid-shared-assets"></a>Borrowed assets ship in one shared mod
+
+**Code:** `asset_convert/sources/hybrid_assets.py`; the build in `asset_convert/hybrid_build.py`.
+
+The export is a fixed dump, so a hybrid export writes no asset anywhere. It lists each Morroblivion
+file it uses in `morroblivion_hybrid_assets.txt` (`<rel>\t<owner plugin>`, rel under the owner's asset
+root) and each two-handed item to halve in `morroblivion_hybrid_splits.json`; deciding a split writes
+its halves to a temporary folder only. It used to copy them into the plugin's own tree: about 900 meshes
+and, for a root, 4,782 twin texture files, which overwrote any plugin file at the same path, made a
+grass mod's export take minutes, and was reconverted by every hybrid game under its own namespace.
+
+Morroblivion mode never copies either: its dependents name Morroblivion's paths and Morrowind_ob.esm
+converts them once. Hybrid cannot use Morrowind_ob's output, whose archives load only with
+Morrowind_ob.esm active. So each hybrid plugin's Meshes step converts the borrowed files the shared mod
+lacks into `output/Morroblivion Hybrid Assets/`, loose, under the `morroblivion` namespace:
+
+- **Paths route by namespace.** `game_paths.asset_namespace` answers `morroblivion` for a path the
+  plugin's chain borrows (the lists of the plugin and its hybrid masters) and the plugin's namespace
+  otherwise; `prefix_path` (records) and `rewrite_tex_path` (mesh textures, the twins included) use it.
+  A path the plugin ships itself is never borrowed.
+- **Caches are the shared mod's own**, in `export/morrowind_assets/hybrid/`, scanned from its output. A
+  hybrid chain loads them first (`asset_cache_chain`), and each entry also answers under the plugin's
+  namespace (`alias_borrowed`), so the navmesh's collision keys find it unchanged.
+- **Lookups see the owners**: the companion's furniture markers, the import's furniture seats and the
+  door axes read a borrowed mesh from its owner's tree (`owner_roots`).
+- **A split half borrows its source model's textures.** The half has no owner tree to read, so
+  `borrow_assets` lists the textures of each split item's models instead. Without this, the 18 gauntlet
+  textures of Morrowind, Tribunal and Bloodmoon's 20 split items were never copied, and the halves showed
+  Skyrim's missing-texture purple.
+
+An old copy list (no tab) names real copies; the next export deletes each one that is byte-identical
+to its Morroblivion source or is a generated split half, and reports the rest.
+
+### <a id="hybrid-lod-meshes"></a>Morroblivion's hand-made LOD meshes
+
+**Code:** `lod_of`, `kept_lods` in `tes4_export/morroblivion_hybrid.py`; `_kept_lods` in
+`asset_convert/hybrid_build.py`.
+
+Morroblivion ships 97 hand-made `_far.nif` meshes in its Meshes archives, and 1,157 files in
+`Morrowind_ob - Distant Objects.bsa`, which `get_bsa_files` claims after the Meshes archives so its
+copy wins the 45 paths both ship. Hybrid used none of them: it borrowed only the swapped
+mesh and its textures, so the LOD bake decimated every model's own `_far.nif`. Architecture is mostly not
+swapped (collision problems), but its LOD mesh never collides with anything, so every vanilla mesh with
+a record-paired Morroblivion twin takes the twin's LOD:
+
+- **A swapped mesh** borrows its `_lod`/`_far` beside it, into the shared mod under the `morroblivion`
+  namespace (3 for Morrowind.esm: the Dwemer ruins 10, 20 and tower 00).
+- **A kept vanilla mesh** lists the pair in `morroblivion_hybrid_lods.txt` (`<plugin rel>\t<owner>\t<owner
+  rel>`). The plugin's Meshes step converts it into the plugin's OWN output at the vanilla name
+  (`x\ex_vivec_h_01_far.nif`), because the LOD bake reads a model's LOD from the tree holding its full
+  mesh (`_far_owner_dirs`). Only a mesh the plugin ships as vanilla's file, with no LOD of its own,
+  takes one. Each ESM pairs only the meshes its own archives ship ([ownership](#who-owns-a-mesh)):
+  Morrowind.esm 268 (the Hlaalu, Redoran and Vivec buildings, Velothi temples, Dwemer bridges, the Azura
+  statue, rocks, parasols), Bloodmoon.esm 17 (Skaal village, barrows, Karstaag), Tribunal.esm 0.
+- **A pair whose origins differ keeps no hand-made LOD** (`_shifted`): its references stay on the
+  vanilla mesh's frame, so the twin's LOD would draw offset. The bake derives one from the vanilla mesh
+  instead. 10 of Morrowind.esm's 278 pairs: the Daedric ruin and Malacath statue, the dragon statue,
+  the ship, shipwreck and longboat, `ex_redoran_building_02` and the three lava planes.
+- **Every texture a borrowed LOD names is borrowed.** Most name `textures\lowres\...` that
+  Morroblivion does not ship, so the full-res twin is borrowed with it and `full_res_twin` routes the
+  twin through `asset_namespace`, into the shared mod. Not all: 47 of Morrowind.esm's 268 kept LODs name
+  full-res paths, and 7 of those name textures Morroblivion ships only under `lowres\`; those borrow and
+  resolve to the `lowres` copy ([lowres textures](asset_convert_shader.md#lowres-textures)).
+
+The frames match: of the 278 pairs, 270 put the hand-made LOD's render bounds on the vanilla mesh's.
+Those that differ are origin shifts and are skipped above, except `ex_imp_guardtower_02`, whose own
+`_far` sits 120 units below its own full mesh as Morroblivion authored it.
 
 ### <a id="hybrid-companion"></a>The companion plugin: furniture and grass
 
@@ -1533,19 +1685,21 @@ referenced by a Tamriel Data CREA, so the owner always has a project.
 
 In Morroblivion mode the vanilla meshes are Morroblivion's creatures, already
 converted under `Morrowind_ob.esm`. Morroblivion renames its records freely,
-so the record index pairs only 20 of the 58 (and pairs `clannfear_daddy` with
-the Ogrim); `MORROBLIVION_CREATURES` is the authored pairing, vanilla mesh to
+so the record index pairs only 20 of the 58; `MORROBLIVION_CREATURES` is the authored pairing, vanilla mesh to
 Morroblivion CREA EditorID (79 entries, each checked against the archive and
-Morroblivion's export), and the export copies that record's `Model.MODL` and
+Morroblivion's export; `clannfear_daddy.nif` is Morrowind's Ogrim and pairs
+with Morroblivion's own `0Ogrim` rig, not `0Clanfear` as it once did, which
+turned every Ogrim into a clannfear), and the export copies that record's `Model.MODL` and
 `NIFZ` so the leaf-name lookup lands on the inherited project. The same
 naming gap made the patch treat 352 vanilla CREA records as gaps, so it
 converted 82 creatures Morroblivion already ships; `collect_gap_records` now
 skips any creature the table pairs, leaving 19 records on 9 meshes
 (Almalexia, Vivec, Dagoth Ur, Hircine, the Heart, dremora, `skinnpc`) that
-Morroblivion has no creature for. Those are real gaps: the patch extracts
-each one's `x<name>.nif`/`.kf` pair beside the model and runs the creature
-stage, so it owns those projects once and every dependent plugin inherits
-them.
+the table does not pair yet. **Morroblivion has a creature for every vanilla
+creature mesh** (user, 2026-12-04), so these are missing table rows, not
+gaps. Until they are added, the patch extracts each one's
+`x<name>.nif`/`.kf` pair beside the model and runs the creature stage, so it
+owns those projects once and every dependent plugin inherits them.
 
 ### <a id="creature-particle-emitters"></a>The split must upgrade particle emitters before it strips controllers
 
@@ -1968,6 +2122,25 @@ Known weakness: Landmark absorbs 51% of TR's markers as the fallback. Most are
 genuine tombs and shipwrecks -- Morroblivion's largest category was also
 Landmark, 130 of 486 -- but it has not been checked on a map in game.
 
+### <a id="hybrid-map-markers"></a>Hybrid vanilla masters copy Morroblivion's markers
+
+**Code:** `tes4_export/morroblivion_markers.py`
+
+Morroblivion's 486 markers were placed, named and typed by hand over the same
+world and in the same coordinates (Abaelun Mine: ours `(-576, 29024)`, theirs
+`(-98, 29206)`), so a hybrid export of Morrowind.esm, Tribunal.esm or
+Bloodmoon.esm synthesizes none and copies Morroblivion's instead: every
+map-marker REFR in its `WrldMorrowind` (a later Morroblivion export's override
+wins), verbatim -- name, icon, discovery flags (296 ship "can travel", 190
+not), EditorID where authored, position and rotation -- re-parented to the
+plugin's persistent cell and keyed `morroblivionmarker:<Morroblivion FormID>`.
+
+Each plugin takes the markers standing in an exterior cell it adds and no
+master holds, so Morrowind.esm takes Vvardenfell's and Bloodmoon.esm
+Solstheim's. Tribunal adds no exterior land and takes none. Every other plugin
+keeps the synthesized markers in hybrid mode too: Morroblivion has no markers
+for places it does not contain.
+
 ## <a id="sounds"></a>Sounds
 
 `SOUN` carries a filename relative to `Sound\` and three bytes: volume, minimum
@@ -2243,11 +2416,10 @@ mods. Copying the tree wholesale would make every plugin re-ship its neighbours'
 audio.
 
 A plugin therefore ships a file when **it names the file and no master of it
-does**. `SOUN.FNAM` is the only record-side path -- DOOR, LIGH and ACTI name a
-SOUN by ID, which resolves to that SOUN's own file -- so the reference set is
-one scan of `SOUN.txt` per plugin, minus the same scan over each converted
-master. An unconverted master contributes nothing, which keeps a standalone
-plugin self-sufficient.
+does**. An unconverted master contributes nothing, which keeps a standalone
+plugin self-sufficient. This rule now covers every loose file of every game,
+not only Morrowind sounds, and reads the names from the source binary:
+[asset_convert_loose_files.md](asset_convert_loose_files.md).
 
 The `vo` tree is excluded and NOT yet converted: Morrowind has no voice-type
 record, and resolves NPC voice purely by path convention
@@ -2662,6 +2834,29 @@ The height alone is not sufficient — the cell also needs an `XCLL`, which
 these cells have no `AMBI` to supply
 ([why](tes5_import_world.md#every-interior-gets-an-xcll)).
 
+## <a id="hybrid-weathers"></a>Hybrid mode copies Morroblivion's weathers
+
+**Code:** `tes4_export/morroblivion_weather.py`
+
+Authored mode has no weather records, so its regions stand on Skyrim's
+weathers ([below](#region-weather)). A hybrid export of a masterless plugin
+copies Morroblivion's eleven `mw*` weathers and `mwMorrowindClimate` into the
+plugin (FormIDs derived from Morroblivion's EditorIDs), points every region's
+bare TES3 type at the copy and the worldspace's climate at the copied one. A
+dependent's regions find them through the master's EditorID index, as they
+found Morrowind_ob's.
+
+The sky (colors, fog, clouds, HDR) is Morroblivion's, and its cloud, sun and
+glare textures and its precipitation models (with their textures; see
+[precipitation models](tes5_import_weather.md#precipitation-models)) are
+borrowed into the [shared mod](#hybrid-shared-assets). The
+sounds are not: Morroblivion's name Oblivion's SOUN records, which a hybrid game
+does not have. Each weather instead takes the sounds `Morrowind.ini` names for
+its `[Weather ...]` section (`Rain Loop Sound ID=Rain`, `Thunder Sound ID 0..3`,
+`Ambient Loop Sound ID=ashstorm`, ...), the same fallback values OpenMW reads,
+resolved to the plugin's own SOUN records; a sound the plugin does not hold
+(`BM Blizzard` lives in Bloodmoon) is left out.
+
 ## <a id="region-weather"></a>Region weather
 
 **Code:** `tes4_export/morrowind_region.py`
@@ -2855,7 +3050,8 @@ Kept as Morroblivion's, and why:
   blight scripts read and nothing else writes.
 - **Icarian Flight, the ghost ability, Fenrick's Doorjam and the summons:** each
   script does something, and the vanilla effect's Skyrim mapping is only a
-  stand-in. Fortify Acrobatics lands on Stamina and Chameleon on Invisibility.
+  stand-in. Fortify Acrobatics lands on JumpingBonus (as Jump does) with no
+  fall protection, and Chameleon on Invisibility.
 
 `PlayerInMorrowind`, which Recall sets, passes: `mwMorroDefaultQuestScript`
 writes it every frame from the worldspace. The Mark marker and the
@@ -2974,3 +3170,12 @@ a positional read scores those as material "skyrim" and returns nothing.
 LTEX classifies from its EditorID first — the authored `NAME` field, e.g.
 `Sand`, `Road Dirt`, `AI_Grass_Cobbles` — with the texture file name as
 tiebreak for the records whose EditorID is itself a filename.
+
+
+## <a id="ownership-globals"></a>Ownership: owner, faction rank and global
+
+A reference's `ANAM` owner, else its `CNAM` faction, becomes `XOWN.Owner`; a
+faction owner's `INDX` rank becomes `XRNK.Rank`; and the `BNAM` global that
+lifts the ownership while nonzero becomes `XGLB.Global`, the key the TES4
+export uses. Skyrim keeps no global on a REFR, so MorrowindRuntime applies it:
+[morrowind_runtime.md](morrowind_runtime.md#ownership-globals).

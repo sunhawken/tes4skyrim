@@ -27,6 +27,7 @@ The layer rules and the decision procedure are in
 - [Phase 0 — hunt chains and script-forced packages](#phase-0-hunt-chains-and-script-packages)
 - [Phase 0 — hair lengths and race skin tones index the masters](#phase-0-hair-and-skin-index-masters)
 - [Phase 0c — combat music is reachable only through DOBJ BTMS](#phase-0c-dobj-btms)
+- [Morrowind lockpicks become Skyrim's Lockpick or Skeleton Key](#morrowind-lockpicks)
 - [Work the export shows is unneeded is skipped](#skip-what-the-export-does-not-need)
 - [Phase 1 is serial on purpose](#phase-1-is-serial-on-purpose)
 - [A master-dependent plugin may own an entire world](#master-dependent-plugin-owns-a-world)
@@ -39,6 +40,7 @@ The layer rules and the decision procedure are in
 - [Sound-slot records carry TES4 SOUN ids until patched](#sound-slot-patching)
 - [The manifest names the PLUGIN, not the export folder](#manifest-names-the-plugin)
 - [The ESM flag comes from the source header, not the extension](#the-esm-flag-comes-from-the-source-header)
+- [Plugins ship no INI](#plugin-ini-in-memory)
 
 ## <a id="speak-as-needs-a-voiced-standin"></a>Phase 0 — speak-as topics need gates dropped AND a voiced stand-in
 
@@ -516,6 +518,38 @@ The engine reaches combat music **ONLY** through DOBJ's BTMS default object
 never play. The master's DOBJ is overridden, copying every other entry unchanged
 — the same full-array override each official DLC ships.
 
+## <a id="morrowind-lockpicks"></a>Morrowind lockpicks become Skyrim's Lockpick or Skeleton Key
+
+**Code:** `base/equivalents.py` (`set_run_item_substitutions`,
+`morrowind_lockpick_substitutions`), `pipeline.py:_register_run_tables`,
+`dialogue/morrowind_sidecar.py:item_lines`.
+
+Skyrim's lockpicking minigame uses exactly one item, the form DOBJ `LKPK` names
+(Skyrim.esm `Lockpick`, 0x0A). Oblivion's own Lockpick sits at the same FormID,
+so every reference to it is substituted to Skyrim's. Morrowind has several
+lockpick records (LOCK), each with its own quality and uses, which Skyrim
+cannot express, so for now every one is replaced the same way. The exception is
+Morrowind's `skeleton_key`, which goes to Skyrim's Skeleton Key
+(`TG08SkeletonKey`, 0x3A070, DOBJ `SKLK`), as Oblivion's key does
+(`tes3_lockpick_form`). Its id is the only thing that sets it apart: OpenMW has
+no skeleton-key logic, and its LKDT (quality 5.0, 50 uses) is otherwise an
+ordinary pick's. It is the only key in vanilla, Tamriel_Data and TR_Mainland
+(measured: Tamriel_Data and TR_Mainland author one plain pick each).
+
+- The export writes each TES3 tool (LOCK, PROB, REPA) as MISC clutter with
+  `MorrowindTool=<signature>`, the authored marker the importer keys on.
+- At import, every MISC with `MorrowindTool=LOCK` in the plugin **and its
+  masters** (keyed by the FormID this plugin uses) joins the run's item
+  substitutions, so a reference from a container, leveled list, NPC inventory,
+  placed REFR, condition or script property lands on Skyrim's Lockpick. The
+  lockpick's own MISC record is still written, unreferenced, like Oblivion's.
+- The runtime items table maps each lockpick id to that same Skyrim.esm form, so
+  MWScript `AddItem`/`RemoveItem`/`GetItemCount` on a pick use the real lockpick.
+
+The record-conversion worker pool converts only LAND, which names no item, so
+the substitutions are not replayed into workers. A pool that converts
+item-referencing records must replay them.
+
 ## <a id="skip-what-the-export-does-not-need"></a>Work the export shows is unneeded is skipped
 
 **Code:** `pipeline.py` (`_prescan_package_plan`, `_prescan_vendor_trainer`),
@@ -853,9 +887,12 @@ Each exporter writes the real flag:
 **Code:** `tes5_import/runtime_sidecars.py`; the creature fragment in
 `asset_convert/havok/creature_pipeline.py` (`_remove_stale_fragment`).
 
-A plugin's runtime sidecars are its `SKSE/Plugins/MorrowindRuntime/<plugin>/`
-folder and its `<plugin>.<kind>.json` files under `TESRuntime/` and
-`FalloutRuntime/`. Several writers skip a table they have no rows for (guns,
+A plugin's runtime sidecars are its `SKSE/Plugins/LegacyRuntime/<plugin>/`
+folder and its `<plugin>.<kind>.json` files beside it. The same under
+`TESRuntime/`, `FalloutRuntime/` and `MorrowindRuntime/`, where a build before
+the runtimes merged wrote them, are never written again, so the sweep always
+deletes them ([old paths](../reference/tes_runtime_fragments.md#legacy-sidecar-paths)).
+Several writers skip a table they have no rows for (guns,
 body parts, the sound table, copied dialogue), so a table an earlier build
 wrote would otherwise outlive the data it came from and keep driving the
 runtime.
@@ -870,3 +907,11 @@ tables alone by design.
 
 The creature stage owns `CreatureRuntime/animation/<plugin>.json`; a full run
 that registers nothing deletes it; a run limited to named creatures never does.
+
+## <a id="plugin-ini-in-memory"></a>Plugins ship no INI
+
+`pipeline_finalize._drop_plugin_ini` deletes a `<plugin>.ini` an older build wrote beside the plugin (logged
+`DEPRECATED`). Builds from 2026-12-05 to 12-11 wrote one setting `[Archive] sEsmToLoadInMemoryList` to stop a
+Fallout 3 cell-load hang on the headless test instances. USER (12-11): changing a game INI is not a fix; a converted
+plugin must load like any other mod. The hang's cause is open
+([fallout_quest_runs.md](../audits/fallout_quest_runs.md#open)).

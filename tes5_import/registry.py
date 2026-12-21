@@ -17,6 +17,10 @@ TYPE_MAP = {}
 #: TES4 signatures deliberately not converted.
 SKIP_TYPES = set()
 
+#: Types converted outside IMPORT_DISPATCH, by their own phases.
+SPECIAL_TYPES = frozenset({'LTEX', 'SOUN', 'WTHR', 'CELL', 'WRLD', 'REFR',
+                           'ACHR', 'ACRE', 'LAND', 'DIAL', 'INFO', 'RCPE', 'RCCT'})
+
 #: NOT records: runtime data keyed by TES3 string id, never read by the importer.
 RUNTIME_ONLY_TYPES = frozenset({'MWDI', 'MWIN', 'MWSS', 'MWQZ'})
 
@@ -29,8 +33,8 @@ def _init_dispatch() -> None:
     from .record_types.actor_common import (convert_CLAS, convert_FACT)
     from .record_types.common import (convert_GLOB, convert_GMST)
     from .record_types.creature import convert_CREA
-    from .record_types.items import (convert_LVLC, convert_LVLI,
-                                 convert_LVLN, convert_LVSP)
+    from .actors.actor_spells import convert_LVSP
+    from .record_types.items import convert_LVLC, convert_LVLI, convert_LVLN
     from .record_types.npc import (convert_EYES, convert_HAIR, convert_NPC_)
     from .dialogue.converter import (
         convert_DIAL,
@@ -94,9 +98,13 @@ def _init_dispatch() -> None:
         convert_WRLD,
     )
     from .navmesh.from_pgrd import convert_PGRD
+    from .record_types.talking_activator_falloutnv import convert_TACT
+    from .record_types.note_falloutnv import convert_NOTE
 
     IMPORT_DISPATCH.update({sig: (convert_STAT if kind == 'STAT' else convert_ACTI)
                             for sig, kind in FALLOUT_BASE_TYPES.items()})
+    IMPORT_DISPATCH['TACT'] = convert_TACT
+    IMPORT_DISPATCH['NOTE'] = convert_NOTE
     IMPORT_DISPATCH.update({
         'MESG': convert_MESG,
         'PROJ': convert_PROJ,
@@ -175,6 +183,7 @@ def _init_dispatch() -> None:
         'APPA': 'MISC',
         'SBSP': 'STAT',
         'ACRE': 'ACHR',
+        'NOTE': 'BOOK',
     })
 
     SKIP_TYPES.update({

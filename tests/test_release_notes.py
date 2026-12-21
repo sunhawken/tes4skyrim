@@ -64,16 +64,16 @@ def test_every_tracked_path_has_a_rule():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("path,expected", [
-    ("tes5_import/record_types/actors.py", "6. Import"),
-    ("script_convert/converter.py",        "8. Scripts"),
-    ("papyrus_compile.py",                 "8. Scripts"),
-    ("navmesh_pins/Oblivion.esm.json",     "6. Import"),
-    ("asset_convert/nif/nif_converter.py",     "3. Meshes"),
-    ("asset_convert/audio/audio_converter.py",   "7. Sounds"),
+    ("tes5_import/record_types/actors.py", "5. Import"),
+    ("script_convert/converter.py",        "7. Scripts"),
+    ("papyrus_compile.py",                 "7. Scripts"),
+    ("navmesh_pins/Oblivion.esm.json",     "5. Import"),
+    ("asset_convert/nif/nif_converter.py",     "2. Meshes"),
+    ("asset_convert/audio/audio_converter.py",   "6. Sounds"),
     ("asset_convert/lod/lod_gen.py",           "Create LOD"),
-    ("asset_convert/sources/bsa_extract.py",       "2. Extract"),
-    ("asset_convert/spt_reader.py",        "4. SpeedTrees"),
-    ("asset_convert/hkx_convert.py",       "5. Creatures"),
+    ("asset_convert/sources/bsa_extract.py",       "1. Export"),
+    ("asset_convert/spt_reader.py",        "3. SpeedTrees"),
+    ("asset_convert/hkx_convert.py",       "4. Creatures"),
 ])
 def test_stage_paths_are_narrow(path, expected):
     """A stage module selects its own step and not everything."""
@@ -84,7 +84,7 @@ def test_stage_paths_are_narrow(path, expected):
 
 def test_export_also_implies_import():
     """The text cache Export writes is Import's only input."""
-    assert steps("tes4_export/record_types/actors.py")[:2] == ["1. Export", "6. Import"]
+    assert steps("tes4_export/record_types/actors.py")[:2] == ["1. Export", "5. Import"]
 
 
 # ---------------------------------------------------------------------------
@@ -98,7 +98,7 @@ def test_export_also_implies_import():
     "TODO.txt",
     "CLAUDE.md",
     ".github/workflows/tag-on-push.yml",
-    "external/bsarch/bsarch.exe",
+    "external/hkxcmd/hkxcmd.exe",
     "TESConversion.code-workspace",
     "requirements.txt",
     "convert_cli.py",
@@ -112,7 +112,7 @@ def test_non_pipeline_paths_need_no_rerun(path):
 
 
 @pytest.mark.parametrize("path", [
-    "gui.py", "gui.pyw", "core/gui/app.py", "core/gui/panels.py",
+    "gui.py", "gui.pyw", "core/gui/window.py", "core/gui/ui/app.slint",
 ])
 def test_gui_change_is_reported_as_gui_only(path):
     """The GUI lives in core/gui/; a change there re-runs no pipeline step."""
@@ -136,9 +136,11 @@ def test_new_core_module_is_never_unmatched():
 # Packaging is a consequence, never a standalone reason
 # ---------------------------------------------------------------------------
 
-def test_packaging_follows_a_producing_step():
-    """Pack BSAs and Pack Mod Zip follow any per-plugin step."""
-    assert set(rn.PACKAGING_STEPS) <= set(steps("tes5_import/pipeline.py"))
+def test_packing_is_no_step_and_a_packer_change_reruns_a_step_that_packs():
+    """A producing step names only itself; the packer's own files name Import, whose run ends in a pack."""
+    assert steps("tes5_import/pipeline.py") == ["5. Import"]
+    assert steps("asset_convert/sources/bsa_pack.py") == ["5. Import"]
+    assert not any("Pack BSAs" in label for label in rn.STEP_ORDER)
 
 
 def test_patch_skyrim_alone_does_not_drag_in_packaging():
@@ -156,10 +158,10 @@ def test_starter_mod_repackages_itself_only(path):
 
 
 @pytest.mark.parametrize("path", [
-    "tes_runtime/dist/MorrowindRuntime.dll",
+    "tes_runtime/dist/LegacyRuntime.dll",
     "tes_runtime/morrowind/plugin/game_calls.cpp",
     "tes_runtime/morrowind/plugin/ids.h",
-    "tes_runtime/morrowind/build.bat",
+    "tes_runtime/legacy/build.bat",
 ])
 def test_skse_runtime_repackages_itself_only(path):
     """The committed SKSE plugin re-runs only its own packaging action."""
@@ -167,22 +169,22 @@ def test_skse_runtime_repackages_itself_only(path):
 
 
 # ---------------------------------------------------------------------------
-# Shared plumbing legitimately means everything
+# Plumbing, the launcher and READMEs never change what a run wrote
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("path", [
     "core/process_job.py", "core/worker_budget.py", "core/subprocess_flags.py",
-    "output_layout.py",
+    "output_layout.py", "native/src/launcher/launcher.cpp", "tes_runtime/README.md",
+    "TESGameSelect/README.md",
 ])
-def test_shared_plumbing_implies_all_steps(path):
-    """Pool plumbing and the output layout feed every step."""
-    assert steps(path) == rn.STEP_ORDER
+def test_plumbing_launcher_and_readmes_cost_nothing(path):
+    """Worker counts, the output layout, TESRACT's launcher and docs leave output unchanged."""
+    assert steps(path) == []
 
 
 def test_notes_name_what_forced_every_step():
     """Every-step causes are listed so the reader can judge them."""
-    assert rn.all_steps_causes(["docs/a.md", "core/process_job.py"], []) == \
-        ["core/process_job.py"]
+    assert rn.all_steps_causes(["docs/a.md", "convert_pipeline.py"], None) == ["convert_pipeline.py"]
 
 
 # ---------------------------------------------------------------------------
@@ -192,7 +194,7 @@ def test_notes_name_what_forced_every_step():
 @pytest.mark.parametrize("path", ["native/build.py", "native/dist/navmesh.pyd"])
 def test_native_code_implies_the_asset_steps(path):
     """The native extension feeds meshes, creatures and LOD."""
-    assert "3. Meshes" in steps(path)
+    assert "2. Meshes" in steps(path)
 
 
 @pytest.mark.parametrize("path", ["native/dist/README.md", "native/notes.txt"])
@@ -302,14 +304,14 @@ if __name__ == "__main__":
 
 def test_every_phase_function_in_convert_py_is_mapped():
     """A new phase_* needs a PHASE_STEPS entry, or its changes select nothing."""
-    src = (rn.SCRIPT_DIR / "convert.py").read_text(encoding="utf-8")
+    src = (rn.SCRIPT_DIR / rn.PIPELINE_FILE).read_text(encoding="utf-8")
     found = set(re.findall(r"^def (phase_\w+)", src, re.MULTILINE))
     assert found - set(rn.PHASE_STEPS) == set(), "unmapped phase_* function"
 
 
 @pytest.mark.parametrize("old,new,expected", [
     ("return f\n", "return f + 1\n", ["Create LOD"]),
-    ("return x\n", "return x * 2\n", ["6. Import"]),
+    ("return x\n", "return x * 2\n", ["5. Import"]),
     ("return phase_import(OUT)", "return phase_import(OUT + '/x')", []),
     ("return _run_pipeline()", "return _run_pipeline() or 0", []),
     ("import sys\n", "import sys\nimport os\n", []),
@@ -329,22 +331,22 @@ def test_convert_py_loose_code_change_means_every_step(monkeypatch):
 
 def test_convert_py_fallback_selects_all_steps():
     """None from convert_py_steps selects every step."""
-    ordered, unmatched, _ = rn.steps_for_paths(["convert.py"], None)
+    ordered, unmatched, _ = rn.steps_for_paths(["convert_pipeline.py"], None)
     assert not unmatched
     assert ordered == rn.STEP_ORDER
-    assert rn.all_steps_causes(["convert.py"], None) == ["convert.py"]
+    assert rn.all_steps_causes(["convert_pipeline.py"], None) == ["convert_pipeline.py"]
 
 
 def test_convert_py_uses_supplied_attribution():
     """A narrowed convert.py answer selects only its steps."""
-    ordered, _, _ = rn.steps_for_paths(["convert.py"], ["Create LOD"])
+    ordered, _, _ = rn.steps_for_paths(["convert_pipeline.py"], ["Create LOD"])
     assert "Create LOD" in ordered
     assert "1. Export" not in ordered
 
 
 def test_a_convert_py_change_costing_nothing_selects_nothing():
     """An EMPTY answer is real and must not degrade to every step."""
-    ordered, _unmatched, _gui = rn.steps_for_paths(["convert.py"], [])
+    ordered, _unmatched, _gui = rn.steps_for_paths(["convert_pipeline.py"], [])
     assert ordered == []
 
 
@@ -357,3 +359,19 @@ def test_steps_are_emitted_in_gui_order():
     ordered, _, _ = rn.steps_for_paths(
         ["asset_convert/lod/lod_gen.py", "tes4_export/x.py", "script_convert/y.py"])
     assert ordered == [s for s in rn.STEP_ORDER if s in ordered]
+
+
+# ---------------------------------------------------------------------------
+# Reading history for development stamps
+# ---------------------------------------------------------------------------
+
+def test_release_tags_keep_only_releases_oldest_first():
+    """Navmesh-cache tags and other names never count as releases."""
+    assert rn._release_tags(["0.692", "navmesh-cache-0.692+", "0.58", "0.689", "v1"]) == \
+        ["0.58", "0.689", "0.692"]
+
+
+def test_source_at_reads_files_and_misses_cleanly():
+    """The shared cat-file reader returns a file's text, and None for a path a revision lacks."""
+    assert "def build_notes" in rn._source_at("HEAD", "tools/release/release_notes.py")
+    assert rn._source_at("HEAD", "no/such/file.py") is None

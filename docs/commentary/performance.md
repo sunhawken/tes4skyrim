@@ -1,11 +1,12 @@
 # the whole pipeline - performance and parallelism
 
-**Code:** `asset_convert/nif/pyffi_monkey_patch.py`, `tes5_import/base/writer.py`, `asset_convert/ui/book_inam.py`, `asset_convert/nif/nif_geom_array.py`
+**Code:** `asset_convert/nif/nifcore_data.py`, `tes5_import/base/writer.py`, `asset_convert/ui/book_inam.py`, `asset_convert/nif/nifcore.py`
 
 ## Contents
 
 - [Low-core machines: where the time actually goes (measured 2026-08-09)](#low-core-machines-where-time)
 - [Import: each read happens once per run (measured 2026-09-30)](#import-once-per-run)
+- [Memory of a full run (measured 2026-12-14)](#run-memory)
 - [Parallelism rules (learned 2026-07-16)](#parallelism-rules)
 - [FormID determinism — the save-game contract (rewritten 2026-08-17)](#formid-determinism-save-game-contract)
 - [One heavy job at a time](#one-heavy-job-at-a-time)
@@ -165,10 +166,9 @@ and its references shuffle. Measured on `dungeons/chargen/dobrick01.nif`: same
 size, same 10 blocks, same geometry — **26 of 7,433 bytes differ**, all in the
 string table and the indices into it.
 
-**Patch 10** in `pyffi_monkey_patch.py` makes the dedupe insertion-ordered
-(`dict.fromkeys`). It recompiles that one method from PyFFI's own source with
-the single line rewritten, and declines to install (loudly) if the source does
-not match, so it cannot silently drift from the installed PyFFI.
+The native core's writer (`asset_convert/nif/nifcore_data.py`) builds the
+string table in first-use order, so the fix is now built in rather than a patch
+over PyFFI's method (the old Patch 10).
 
 Why it matters beyond tidiness: **no mesh build was reproducible**, a BSA
 differed from the previous one for no reason, and — the reason this surfaced —
@@ -180,91 +180,30 @@ Check it with `python tools/nif/nif_determinism.py` (converts a sample under
 several `PYTHONHASHSEED` values and diffs the hashes; non-zero exit on failure).
 Verified: 65 meshes across 5 seed pairs, 0 differences.
 
-### 3. Mesh conversion is ~100% PyFFI object-model overhead
+### 3. Mesh conversion was ~100% PyFFI object-model overhead
 
-Per-mesh cost scales with file size (~95 ms per 100 KB; median 304 ms, worst
-~9 s for a 2 MB architecture NIF). The profile is almost entirely PyFFI's
-generic XML-driven object model — `struct_.__init__`, `get_basic_attribute`,
-`getattr`, `_get_filtered_attribute_list` — **not** our conversion code. The
-stage already runs one process per core, so the only lever is per-mesh CPU.
+Per-mesh cost scaled with file size (~95 ms per 100 KB) and the profile was
+almost entirely PyFFI's generic XML-driven object model (`struct_.__init__`,
+`get_basic_attribute`, `_get_filtered_attribute_list`), not conversion code.
+Five patches over PyFFI took the mesh stage to 2.40x (logging no-op, numpy
+tangents, single-hop interchangeable copy, native float arrays, numpy-backed
+geometry arrays). All five are gone: the native NIF core replaced PyFFI's object
+model outright. See: docs/commentary/asset_convert_nif_core.md#why
 
-**Patch 9** (`asset_convert/nif/pyffi_monkey_patch.py`): `StructBase._log_struct`
--> no-op. PyFFI calls it for every attribute of every struct on **both** read
-and write, doing a `getattr`, an `isinstance`, a `get_value()` and a six-operand
-`str.format()` before the logger discards the record. Nothing consumes it — the
-pipeline's `_PyFFICapture` handler attaches at WARNING+. Measured 1,517,371
-calls / 4.44 s cumulative on two heavy NIFs. **1.09x, byte-identical**; the
-patch is skipped if DEBUG really is enabled for `pyffi.nif.data.struct`.
+Lessons from that work that still bind any NIF code:
 
-**Patch 11**: `NiTriBasedGeom.update_tangent_space` reimplemented in numpy. It
-became the hottest single function once the logging patch was in (4.34 s
-cumulative of ~11 s across 12 meshes, in only **57 calls**) because it runs a
-per-**triangle** Python loop allocating several `Vector3` objects each, then a
-per-**vertex** Gram-Schmidt loop. The numpy version reproduces the algorithm
-exactly — the same quantised `(vertex, normal)` merge hash (so uv seams still
-share a frame), degenerate-triangle skipping, per-triangle normalization
-*before* accumulation, the `r_sign` factor, the Gram-Schmidt order, and the
-`x cross n` / `y cross n` fallback basis. Anything it cannot handle (no uvs, no
-normals, no triangles, length mismatch) falls through to the original.
-
-**1.39x on its own; 1.85x for the whole mesh stage with Patches 9+11**
-(15.27 s -> 8.25 s on a 24-mesh sample). Used by the main mesh path (via
-`SpellAddTangentSpace`), `lod_far_gen` and `spt_converter`, so all three gain.
-
-Output is *not* byte-identical here, and that is expected: the original
-accumulated in float32 `Vector3`s, this accumulates in float64. Measured
-divergence across sample meshes is **1e-16 to 1e-5 per component** — rounding,
-not a different answer. Toggle with `TESCONV_PYFFI_NO_FAST_TANGENTS=1` to A/B.
-
-**Patch 12**: single-hop `get_interchangeable_tri_shape` / `_tri_strips`.
-PyFFI changes a geometry block's container type with **four** deepcopies routed
-through the common base class:
-
-```python
-shape     = NiTriShape().deepcopy(NiTriBasedGeom().deepcopy(self))
-shapedata = NiTriShapeData().deepcopy(NiTriBasedGeomData().deepcopy(self.data))
-```
-
-The intermediate exists only because `NiTriShapeData` and `NiTriStripsData` are
-**siblings** — `deepcopy` refuses unrelated classes, so a strips→shape copy has
-no legal direct form. But it copies every vertex, normal, uv and color TWICE,
-and both hops select the *same* attribute list (measured: 19 names for the data
-blocks, 29 for the shape blocks — the base-class attributes). The triangle /
-strip fields are never among them; `set_triangles`/`set_strips` supplies those
-immediately after. So the second copy transfers nothing the first did not.
-
-Two changes, both in `pyffi_monkey_patch.py`:
-
-1. **Copy the base attributes once**, straight from source to target. The
-   attribute list is taken from the **SOURCE**, never the freshly-constructed
-   target — `_get_filtered_attribute_list` is condition-dependent, and
-   `has_normals` / `has_vertex_colors` / the uv flags are all False on a new
-   object, so filtering on the target silently drops every normal and color.
-2. **Bulk element copy** for flat scalar element types (`Vector3`, `Color4`,
-   `TexCoord`). `update_size()` builds each element through
-   `StructBase.__init__` — a `set()`, an `_items` list and one holder per
-   component — purely so `deepcopy` can overwrite every component one
-   `getattr`/`get_value`/`set_value` at a time. A 10-mesh sample copies 22,494
-   `Vector3` and 11,237 `Color4` elements this way. The fast path builds each
-   element once and assigns the holders' `_value` fields across. Handles the
-   2-D `uv_sets` array; anything else falls back.
-
-Elements are always NEW objects, never shared with the source — `process_geometry`
-mutates the copy in place (`_set_tangents`, `_clamp_uv_sets`,
-`fix_missing_triangles`) while still reading the original's `extra_data_list`
-and `data.num_vertices`.
-
-**1.21x–1.31x on mesh conversion, byte-identical.** Measured as CPU time
-(`time.process_time`), which is the only stable instrument here — wall-clock on
-this box swings ±20% between identical runs and produced a spurious "0.95x
-regression" on one sample. Verified byte-identical on 60 Oblivion NIFs, 40
-Nehrim NIFs and 30 LOD-inclusive NIFs, plus `tools/nif/nif_determinism.py`.
-`get_interchangeable_tri_shape` went from 2.01 s of 6.47 s (31.1%, the largest
-single item) to below the top-14 cumulative entries; total profiled calls for a
-30-mesh sample dropped 122.4M → 90.6M and `struct_.__init__` 1,176,509 →
-936,657. Toggle with `TESCONV_PYFFI_NO_SINGLE_HOP_COPY=1` to A/B; guarded by
-`tests/test_pyffi_interchangeable_copy.py`, which asserts the result equals
-PyFFI's own two-hop path attribute-for-attribute across five flag combinations.
+- **Measure CPU time** (`time.process_time`); wall-clock on this box swings
+  Â±20% between identical runs.
+- **float64, never float32**, for any vertex math the converter writes back:
+  PyFFI's `Float` (and the native core's) holds a Python float; only the disk
+  format is 32-bit. A float32 store broke 5 of 60 meshes.
+- **Filter attributes on the SOURCE when copying across classes**: a new object
+  has `has_normals`/`has_vertex_colors` False, so filtering on the target drops
+  every normal and color.
+- **Never memoise `_get_filtered_attribute_list` per class**: conditions read
+  instance fields set during the read itself (changed 7 of 30 sample meshes).
+- **A baseline recorded with an optimisation active is worthless**; it invented
+  a phantom "4 of 60 regression" once.
 
 ### 3a. The winding oracle's vertex transform (vectorised 2026-08-24)
 
@@ -281,8 +220,7 @@ for v in data.vertices:
 `self * x.get_matrix_33() + x.get_translation()` — three Python calls and
 several `Vector3` allocations **per vertex**. Measured on a 20-mesh sample it
 was **3.42 s of 18.27 s (18.7%) in 24,887 calls**, and `print_callers` showed
-**all** of them came from this one function: the largest single item left after
-Patch 12.
+**all** of them came from this one function: the largest single item left at the time.
 
 Replaced by `collision._transform_verts`, a bulk numpy affine transform.
 `_visual_tri_soup` went **3.76 s → 0.208 s (18x)** and `Vector3.__mul__`
@@ -312,110 +250,44 @@ including n=4 (16 us vs 135 us, 8x), because the scalar loop pays three Python
 calls and several `Vector3` allocations *per vertex* while the array round trip
 is paid once. `_VECTOR_XFORM_MIN` is therefore 2, not the 24 first guessed.
 
-**1.12x–1.18x on its own; 1.41x for mesh conversion combined with Patch 12**
-(60 NIFs, CPU 21.11 s → 14.95 s).
+**1.12x–1.18x on its own** (60 NIFs).
 
-### 3b. Patch 13 -- native Array.read/write (and why it was NOT 3x)
+### <a id="native-mesh-kernels"></a>3b. Native mesh kernels (2026-12-14)
 
-`Array.read` is **95% of all NIF read time** (2.99 s of 3.17 s over 60 meshes),
-concentrated in three element types: `Vector3` (225,591 elements, 1.259 s),
-`Color4` (81,843, 0.536 s) and `TexCoord` (0.521 s). PyFFI builds one element
-object per item and calls `elem.read()`, which runs a `struct.unpack` per
-**component**.
+**Code:** `native/src/meshkit/` (`_meshkit_native`).
 
-`native/src/nifgeom/geom.cpp` (`_nifgeom_native`) adds `fill_floats` /
-`pack_floats`: the Python side constructs the elements and hands the extension
-the flat list of value holders, which fills or drains them in one call.
-`asset_convert/nif/nif_geom_native.py` patches `Array.read`/`Array.write` for
-element types that are exactly N unconditional float components; everything
-else falls through to PyFFI untouched.
+After the native NIF core, the mesh stage's largest pure-Python costs were
+numeric kernels. Each now runs natively, checked against its reference on the
+real inputs of a 60-mesh Oblivion sample:
 
-**Measured: 1.48x on read+write in isolation, 1.20x on full mesh conversion.**
-
-🛑 **The estimate for this work was 2.5-3x. It delivered 1.20x, and the reason
-is worth recording so the next attempt does not repeat it.**
-
-The pitch said "read+write are 46% of per-mesh time and this captures ~90% of
-that." That was wrong about WHAT the cost is. Profiling after the patch:
-
-```
-struct_.__init__     514,239 calls   2.32 s   <- UNCHANGED by Patch 13
-Float.__init__     1,337,405 calls   0.78 s   <- UNCHANGED by Patch 13
-getattr            7,617,961 calls   1.24 s
-get_basic_attribute 2,148,802 calls  0.65 s
-```
-
-The dominant cost was never the `struct.unpack` -- it is **constructing the
-element objects**, and Patch 13 does not remove a single one of them. Measured
-directly: building 225,591 `Vector3` objects costs **0.70 s** all by itself,
-and that is a hard floor for any design in which the converter keeps receiving
-real `Vector3` objects.
-
-Object-model overhead is still **~44% of mesh conversion (6.33 s of 14.3 s)**
-after all three optimisations. Removing it means arrays *replacing* the element
-objects, not feeding them -- which changes the type every consumer sees and
-means rewriting the ~31 modules that touch `NifFormat`. That is the 3x, and it
-is a different, much larger project than a native serialiser. **Do not estimate
-that work again from the read/write share of the profile.**
-
-### 3c. Patch 14 -- numpy-backed geometry arrays (the 2.4x)
-
-`asset_convert/nif/nif_geom_array.py`.  Patch 13 sped up array I/O and left the
-real cost untouched: PyFFI materialises one element OBJECT per item, and
-constructing 225,591 `Vector3` objects alone costs **0.80 s** per 60 meshes.
-This backs `Vector3`/`Color4`/`TexCoord`/`Vector4` arrays with ONE numpy array
-and returns lightweight `__slots__` views, so that construction disappears.
-
-Consumers are unchanged: a census of all **346 geometry-array references across
-37 files** found **309 (91%) work as-is**, and the remaining ones bind an
-element for later use -- which a view supports, because it holds the array and
-a row index rather than a copy.
-
-**2.40x cumulative** for mesh conversion (60 NIFs, CPU 22.16 s -> 9.22 s),
-byte-identical on 60 Oblivion + 50 Nehrim + 40 Morrowind_ob NIFs, and
-`nif_determinism.py` clean.
-
-🛑 **Three bugs it took a byte-diff to find. Do not re-introduce them.**
-
-1. **float64, never float32.**  PyFFI's `Float` holds a Python float (a
-   double); only the on-disk format is 32-bit.  A float32 backing store
-   truncates every intermediate the converter writes back (skin retargeting,
-   tangent generation), and **broke 5 of 60 meshes**.  Same trap as 3a.
-2. **The view MUST subclass the real element class.**  PyFFI's own
-   `update_tangent_space` does `v_2 - v_1`.  A view without `__sub__` raised
-   TypeError inside `SpellAddTangentSpace`, **whose caller swallows exceptions**
-   (`except Exception: pass`) -- so tangent generation silently stopped after 9
-   of 51 shapes in `explodingrootpod.nif` and shipped zeroed tangents with no
-   error printed anywhere.  Subclassing makes the view behaviourally complete by
-   construction instead of by enumerating operators.
-3. **Install the component properties AFTER `type()` returns.**  `StructBase`
-   re-creates a property for every declared attribute when a subclass is built,
-   overwriting a property passed in the namespace dict with PyFFI's own
-   `partial(set_basic_attribute, name='x')` -- which then reaches for the
-   `_x_value_` holder we deliberately never create.
-
-Also: views carry the element class's `_attrs`, because generic copiers detect
-a compound with `hasattr(x, '_attrs')`.  Without it
-`nif_converter._copy_block_fields` assigned the VIEW OBJECT into a clone,
-aliasing it to the source -- and `_emulate_morphs`' `v.x += d.x` then
-accumulated onto the original vertices across morph targets.
-
-Toggle with `TESCONV_NO_GEOM_ARRAY=1`; guarded by
-`tests/test_nif_geom_array.py` (one test per bug above).
-
-🛑 **A measurement warning that cost more time than any of the bugs.** A
-baseline recorded with a patch ACTIVE is worthless: doing that invented a
-phantom "4 of 60 regression" and sent a whole debugging cycle down a wrong
-path.  Record every `--save-baseline` with **every** optimisation toggled OFF,
-and re-record it whenever the default set changes.
-
-**NOT DONE, and do not retry blindly:** caching `_get_filtered_attribute_list`
-(1.98M calls, the obvious next target). Memoising it per
-`(class, version, user_version)` — even restricted to classes where no attribute
-carries a `cond` — **changed the output of 7 of 30 sample meshes**. The
-filtering is not instance-independent: `arg`/`vercond` can reference instance
-fields, and PyFFI mutates instance state *while* walking the list during read,
-so a later attribute's inclusion can depend on an earlier one's just-read value.
+- **Convex hull volume** (`collision_hulls._hull_volume`, ~30 calls per split
+  node of the clutter decomposition). scipy's qhull creates and deletes a temp
+  file for its messages on every call on Windows, a third of its cost. The
+  quickhull centers the cloud, measures distances from a face vertex with a
+  tolerance of 1e-13 of the centered extent, and returns None for a flat cloud
+  (simplex triple product within its rounding error), as qhull raises. 24,828
+  clouds (4,828 captured, 20,000 adversarial: grids, slabs, cylinders,
+  repeats): same None cases, worst difference 2.7e-7, and on the slabs where
+  the two differ the native volume is the one matching the volume measured
+  with the thin axis stretched (335 of 338). 2.08 s to 0.16 s.
+  🛑 Two traps, both hit in a full build: a face built on a horizon edge must
+  keep that edge's winding (re-orienting it against the interior point flipped
+  near-flat faces, broke the edge map, and the uncaught C++ exception aborted
+  the worker, `0xC0000409` on `madnessarmormold.nif`, which hung the pool); and
+  a plane normal from a near-collinear triangle is too inexact to test a fourth
+  point against. A topology failure now raises RuntimeError and the caller
+  falls back to scipy. The first 4,839-cloud check passed with the winding bug
+  in: only real coplanar-rich mesh clouds triggered it.
+- **DXT3/DXT5 alpha histograms** (`parallax.classify_alpha`). The numpy decode
+  allocated several arrays per texel row; the kernel counts decoded values
+  into 256 bins and every statistic is read from the bins. Identical
+  statistics on 40 textures; 0.59 s to 0.04 s.
+- **Vertex-cache triangle order** (PyFFI's `get_cache_optimized_triangles`,
+  used by `update_skin_partition`). Same scores, cache model and update rules;
+  ties among just-updated triangles go to the lowest index where PyFFI took its
+  set's iteration order, so the order differs while the triangles and the
+  modeled cache-miss ratio (13.17 vs 13.20 over 18 partitions) do not.
+  0.25 s to 0.015 s.
 
 ### 4. Terrain LOD: the Python side is not the bottleneck
 
@@ -569,6 +441,119 @@ properly parallel. Two findings:
   1,301 of those tiles (82%).** Budget accordingly — and do not put a timeout on
   a real LOD build.
 
+## <a id="run-memory"></a>Memory of a full run (measured 2026-12-14)
+
+A cold Oblivion build in one `convert.py` (the GUI's shape: every step in one process) left free
+physical memory at 303 MB during hair baking and 0.5 MB during script conversion on a 32 GB
+machine. Each peak had its own cause.
+
+### <a id="import-in-a-child"></a>The import runs in its own process
+
+**Code:** `core/step_child.py`, `convert._run_steps`.
+
+After the import the main process held ~9 GB, and the sounds, scripts and pack steps ran on top of
+it. The census at that point (`gc.collect()`, then `sys._debugmallocstats()`): **489 MB of live
+Python blocks in 9,079 arenas**, 6.5 GB of them in wholly unused pools. pymalloc returns an arena
+only when its last block is freed; the import allocates 1.17M parsed records and, among them, the
+indexes and plans that outlive it, so nearly every arena keeps a survivor and none is returned.
+Nothing later reads import state from memory: each step already runs alone (`--scripts-only`), so
+a multi-step run executes the import in a child `convert.py` (`CHILD_STEPS`), the same command line
+with `TESCONV_STEP_CHILD=import<TAB><plugin>`. The child runs that one step, relays its output into
+the parent's log, and returns every page when it exits.
+
+### <a id="parse-interning"></a>Parsed records share their keys and short values
+
+**Code:** `tes5_import/base/text_reader.parse_record_block`.
+
+The export parse runs in a pool and pickles each chunk's records back, so every field name of every
+record arrived as its own string: Oblivion's 1,167,016 records took **8.4 GB** in the importing
+process. Interning the keys, and values of up to 16 characters (numbers, flags, FormIDs), shares
+them: **3.4 GB**, and the parse went from 13.3 s to 7.1 s because the pickles shrink with it.
+Interned strings stay mortal on Python 3.14 (3M interned and dropped: 335 MB back to 128 MB, the
+rest being the intern table).
+
+### <a id="shared-layout-records"></a>Placed references share one key layout per shape
+
+**Code:** `tes5_import/base/record.py` (`SharedRecord`), called from `text_reader.parse_file_range`.
+
+After interning, a parsed record's biggest cost is its dict. Oblivion's 1,025,617 REFR records took 454 MB
+of dicts (about 460 bytes each for 12.5 keys), the largest single holder in the import process after
+LAND packing. They have only 128 distinct key orders, so a `SharedRecord` keeps the key-to-index map once
+per order and per record only a list of values: 223 MB for the same records (`temp/land_pack/record_proto.py`).
+A lookup costs ~69 ns against a dict's ~40 ns. It reads, iterates, compares, copies and pickles like the dict
+it came from (a pickle carries the layout's key tuple, shared within a chunk), so no consumer and no cache key
+changes. Types whose records rarely share keys stay dicts: every PGRD has its own layout (8,103 for
+8,228), where a layout per record would cost more than the dict.
+
+### <a id="land-vertex-packing"></a>LAND per-vertex alpha keys are packed at parse time
+
+**Code:** `tes5_import/base/land_vertices.py` (called from `text_reader.parse_file_range`).
+
+The export writes each painted vertex of an alpha layer as two keys, `Layer[i].VT[j].Pos` and
+`Layer[i].VT[j].Opacity`. A sample of 300 Oblivion LAND records averaged 2,524 keys each, 2,399 of
+them these pairs. In the importing process the 31,823 LAND dicts took **2,953 MB**, the largest
+single holder at the start of navmesh (the process was 4.3 GB).
+
+The parse worker folds each layer's pairs into one string, `Layer[i].VT = "pos opacity pos
+opacity ..."`, keeping the exported tokens in `j` order. Every consumer sees the same values:
+`build_land_layers` parses the tokens through `parse_int`/`parse_float`, exactly what
+`get_int`/`get_float` did per key; the override diff compares a layer's fields, and two layers are
+equal as packed strings exactly when their pairs were. Navmesh and its cache key read only `VHGT`,
+which is untouched, so the shared navmesh cache keeps its keys.
+
+### <a id="worker-import-trees"></a>A pool worker imports only what its task needs
+
+**Code:** `tes4_export/morrowind_patch.py` / `morrowind_patch_build.py`, `core/plugin_masters.is_tes3_export`.
+
+On Windows every pool worker is a fresh interpreter that imports its task's module tree, so a module
+that imports more than it uses costs time and memory in every worker of every pool. Measured on one
+process (private bytes, Python 3.14, scipy 1.18.1): importing scipy costs **~75 MB**, 53 MB of it
+from `platform.machine()`, which `numpy.testing` calls at import and Python answers on Windows with a
+WMI query; scipy's bundled `array_api_compat` reaches `numpy.testing` through `from numpy import *`.
+
+The import-stage, NIF and other workers reached scipy only through the patch builder: `morrowind_patch`
+imported `morroblivion_pairs`, which imports the hand-mesh cutter (`hand_pairs` -> `body_slots` ->
+scipy), and plugins, the sidecar and the resting-items plan imported `morrowind_patch` for its names
+and paths. The patch's Export step now lives in `morrowind_patch_build`, and `morrowind_patch` keeps
+only the names, ids and paths. `is_tes3_export` moved beside `export_source` for the same reason:
+`world_morrowind` imported the whole Morrowind sidecar writer for it.
+
+### <a id="no-wmi"></a>No process asks WMI what machine it runs on
+
+**Code:** `core/no_wmi.py`, imported first by `convert.py` and `gui.py` (TESRACT.exe's entry), so every pool worker
+runs it before anything imports `platform`.
+
+Python 3.14's `platform` answers `machine()`, `win32_ver()` and `processor()` on Windows with a WMI query, which
+loads the COM/WMI stack: **52.6 MB private** per process (0.6 MB without it) and ~40 ms. Nothing of ours asks, but
+scipy's bundled `array_api_compat` does `from numpy import *`, which imports `numpy.testing`, which calls
+`platform.machine()` at import. Every NIF and creature worker paid it: a NIF worker's start-up memory went from
+115 MB to 63 MB without it, ~1.6 GB across a 31-worker pool at the build's peak. With `_wmi` unimportable,
+`platform` takes its own fallback (environment variables and `sys.getwindowsversion`); every answer was compared
+on this machine and is identical.
+
+### <a id="thin-entry"></a>`convert.py` is a thin entry point
+
+**Code:** `convert.py` (entry), `convert_pipeline.py` (the pipeline).
+
+`multiprocessing` on Windows starts each pool worker as a fresh interpreter that re-runs the parent's
+main file as `__mp_main__`. When `convert.py` held the pipeline, every worker of every pool imported
+its whole tree first: 832 modules, ~110 MB private and ~0.5 s, whatever the worker's own task was.
+`convert.py` now does at module scope only the process setup every worker already ran
+(`configure_multiprocessing`, `create_pool_job`, 75 modules, 6 MB) and loads `convert_pipeline` in
+`main()`, so a worker carries its own task's tree and nothing else. The frozen exe never re-ran the
+main module in workers (spawn skips it for a frozen program), so this changes source runs only;
+`tools/release/build_exe.py` lists `convert_pipeline` in `RUN_MODULES` because `main()` names it as a
+string.
+
+### <a id="script-worker-memory"></a>Script workers
+
+Each of the 29 script workers unpickles the whole `CrossRefGraph` from its initializer: 45 MB
+pickled, ~250 MB live (a fresh worker: 136 MB of imports, 384 MB after the unpickle). The maps keyed
+by every FormID dominate (`record_type` 17 MB pickled, `record_base` 22 MB, `_placed_index` 11 MB).
+`record_base`'s values are base FormIDs that a million refs repeat, and each arrived from the scan
+pool as its own string, so pickle wrote and every worker rebuilt one string per ref. `_merge_scan`
+interns them: 328 MB per worker, ~1.8 GB less across the pool.
+
 ## Import: each read happens once per run (measured 2026-09-30)
 <a id="import-once-per-run"></a>
 
@@ -600,6 +585,52 @@ byte-identical (ESMs and every sidecar table).
   papyrus.exe, xWMAEncode). Pure-Python record conversion/parsing/formatting
   holds the GIL — threads pin one core AND (when converters allocate companion
   FormIDs) make output nondeterministic. Use ProcessPoolExecutor.
+- <a id="small-file-io-runs-on-threads"></a>**A pass over many small files runs
+  on threads** (`core.worker_budget.io_map`). On Windows the first open of a
+  file just written is slow (consistent with on-access scanning) and overlaps
+  well: reading the 128-byte header of 4,000 fresh 128 KB files took 12.12 s
+  serially and 1.14 s on 16 threads; writes went 1.42 s to 0.48 s, deletes
+  0.59 s to 0.26 s (2026-12-13,
+  [cold build profile](../audits/cold_build_profile_2026-12-13.md)). The cold
+  Oblivion texture passes reopened 20,907 just-copied DDS files one at a time
+  and ran at under one busy core for 147 s. A pass that also parses what it
+  reads holds the GIL, so it takes a process pool instead: the loose-texture
+  closure (`source_view._texture_closure`) reads every mesh source and
+  regex-scans it for texture paths, 27 s on one thread in the cold Oblivion
+  build; on Oblivion's 14,301 loose files it measured 61.8 s serial and 3.1 s
+  pooled (second run, warm file cache), same owned set.
+- <a id="initargs-pickled-once"></a>**A pool with large initializer arguments
+  pickles them once** (`core.spawn_guard.init_once_pool`). `ProcessPoolExecutor`
+  pickles `initargs` into every worker's start-up data, and on Windows the parent
+  starts workers one after another, each write waiting until that worker has
+  booted far enough to read it. The cold Oblivion build spent 59 s there
+  (scripts 34.3 s, LAND 18.3 s, book art 6.2 s): 20.2 s pickling the same
+  payload 29 times and 38.1 s blocked in the pipe write. With the payload in
+  one file, each worker gets only its path and loads the file itself, in
+  parallel with the others.
+- <a id="head-fit-native-clearance"></a>**Hair head fit: signed clearance is
+  native** (`native/src/headfit/clearance.cpp`, `_headfit_native`). The cold
+  Oblivion build spent 2,698 CPU-s in `_fit_core`, 2,441 of them in the
+  triangle pass's `_signed_clearance` (45 samples per triangle, up to 10
+  rounds): ~15 numpy temporaries of (points, 8, 3) per solve, the gather, and
+  every head triangle's normal recomputed per 4,096-point chunk. The k-d tree
+  query stays in scipy, so the candidates are unchanged; the kernel does the
+  closest point, distance, argmin and sign in one pass. It repeats numpy's
+  operation order: numpy 2.5's `einsum` over three terms sums
+  `(x0*y0 + x2*y2) + x1*y1` (two SIMD lanes, then their sum; matched 100% of
+  random cases, the in-order sum 70%), `norm` sums in order, and `clip` and
+  `argmin` keep their NaN rules. Checked bit for bit on 2,721,319 points from
+  real bakes: 0 distances and 0 nearest triangles differ. The kernel is now
+  the definition, so a numpy upgrade cannot move the hair.
+  `core.native_ext.load_native` loads it; `tes5_import/navmesh/native_loader.py`
+  keeps its own copy because any byte change to a top-level navmesh file
+  invalidates every user's shared navmesh cache.
+- <a id="largest-jobs-first"></a>**A pool takes its largest jobs first**
+  (`source_files.largest_first`, by stored source size). Queued in path order,
+  the cold Oblivion NIF batch reached `oblivion\` architecture last and ran its
+  final ~60 s on 7-14 of 32 cores; creatures ended the same way on horse and
+  grummite. A pool whose results are merged unordered (`imap_unordered`, or a
+  per-job output file) can take any order without changing its output.
 - **Worker state replay pattern**: converter functions depend on module globals
   set in Phase 0 (formid offset, cell locations, WORLD_NAMES, furniture origin
   shifts, mesh bounds). Process pools must replay them via an initializer — see
@@ -651,6 +682,70 @@ byte-identical (ESMs and every sidecar table).
   spawner bypasses the stub only when the executable IS `sys.executable`, by
   launching `sys._base_executable` with `__PYVENV_LAUNCHER__` set, so
   `subprocess_flags._worker_executable` does the same for the console-less one.
+- <a id="stall-capture"></a>**A stalled build is evidence; capture it before anything stops it.**
+  A Fallout 3 `--import-only` sat 40 minutes at "Converting 40256 LAND records across 29
+  processes..." holding the heavy-job lock, so every queued build waited; it was killed
+  before anything recorded why. `tools/validate/stall_capture.py <log> <match>` watches a
+  build's log and, once it stops growing (`--quiet`, 300 s), writes free commit, the log
+  tail, and every process of the build's tree with its CPU, memory and `py-spy dump`
+  stack, then exits without killing anything.
+  What that stall left behind: the lock holder was the step supervisor (2.45 s of CPU, no
+  live child), and the supervisor read its step child's output until the PIPE closed,
+  never checking the child itself (`process_job._pump`). A child that dies while its own
+  children (pool workers) still hold the inherited pipe leaves that read waiting as long
+  as they live: measured 40.1 s for a grandchild sleeping 40 s, forever for a stuck one.
+  `_pump` now also ends `EXIT_DRAIN` (2 s) of silence after the child exits, logs that
+  the pipe was still open, and returns the child's exit code, so the step fails instead
+  of hanging (`tests/test_process_job_orphan_pipe.py`). Why the import child itself died
+  during its LAND pool is not known: it was killed before anything was captured.
+- <a id="spawn-guard"></a>**A worker that dies at start fails its pool; the spawn never waits on it.**
+  A Morrowind `--meshes-only` sat 17 minutes in "Generating book inventory-art meshes" (2026-12-04):
+  `py-spy` showed the main thread in `ProcessPoolExecutor.map` → `popen_spawn_win32.Popen.__init__`
+  → `reduction.dump`, no child process alive, CPU flat, 17 GB physical free, and no crash in the
+  event log. CPython's Windows spawn keeps its own copy of the pipe's read end open (the child
+  duplicates it), so a worker that dies before reading its preparation data leaves that write
+  blocked forever. `core/spawn_guard.py`, installed by `configure_multiprocessing`, watches the
+  worker's process handle during each spawn write; when the worker exits, `CancelSynchronousIo`
+  aborts the write and the spawn raises `WorkerDiedAtStart` with the worker's exit code, which
+  breaks the pool and fails the build (`tests/test_spawn_guard.py` reproduces the hang unguarded).
+  Why that worker died is not known: `pythonw` workers have no stderr, and it died before running
+  any converter code. The error's exit code is the evidence the next occurrence will carry.
+  The first guard watched only `reduction.dump`. A Fallout 3 `--scripts-only` still sat 24 minutes
+  (2026-12-04) with 8 workers up and the 9th's spawn blocked: native stack `WriteFile` under
+  `popen_spawn_win32.py:73`, the `with` that closes the pipe. A cancelled write leaves its bytes in
+  the `BufferedWriter`, and the close retries them unwatched. Measured with a dead worker: a 2 KB
+  payload fits the pipe's own buffer and fails cleanly (`BrokenProcessPool`) even unguarded; 6 KB
+  and 20 KB hung under the old guard. The guard now pickles into memory and writes straight to the
+  raw pipe, so nothing is ever buffered for the close (`tests/test_spawn_guard.py`, 6 KB and 4 MB).
+- <a id="memory-gate"></a>**Pools size to free commit, and feed tasks through a memory gate.**
+  The real failure is commit exhaustion (WinError 1450, see
+  [blas-threads-commit](#blas-threads-commit)), not physical RAM: Windows pages long
+  before RAM is the limit, and "available physical" dips on a merely busy machine
+  (Morrowind's meshes left 588 MB physical free with no failure). So
+  `worker_budget.memory_workers(workers, mb)` caps a pool at what free commit
+  (`ullAvailPageFile`: commit limit minus committed), less `RESERVE_MB` (2 GB), holds at
+  that step's measured commit per worker; `MemoryGate` hands a pool its next task only
+  while free commit is above the reserve, or nothing is running, so a machine that runs
+  short does fewer at once and never stops. It is the one exception to "never limit
+  workers": the count still defaults to the cores, and only commit that is actually
+  short lowers it. It always says so: one `  Memory: N of M workers (commit free X GB)`
+  line when the cap lowers a pool, `  Memory: holding tasks (...)` when the gate first
+  holds, and a held-seconds summary when the pool is fed; a healthy machine prints
+  nothing. Per-worker figures come from `temp/profile/runs/*.cpu.tsv` (run PRIVATE MB
+  is commit) as `(private - largest process) / (processes - 2)`, the maximum over rows
+  inside the meshes / creatures section with 8 or more processes, at 29 workers:
+  meshes 231-262 MB (Tribunal, Nehrim, FNV; Morrowind 390, Bloodmoon 283),
+  creatures 145-175 MB. `MESH_WORKER_MB` is 260 (gated) and `CREATURE_WORKER_MB` 170.
+  **The cap is measured again, never fixed for the run** (`memory_batches`): at full
+  size every task goes to one pool; while commit caps it, the pool runs only
+  `REGROW_TASKS_PER_WORKER` (20) tasks per worker, then commit is measured again and a
+  new pool of the new size takes the next batch. Sized once at start, a Fallout 3
+  meshes run that began while other sessions' builds and a test game held the commit
+  (0.9 GB free) stayed at 1 of 29 workers for all 10,649 meshes, still 74% done
+  after 25 minutes; with the test game closed, commit free was back at 17 GB. The 31 GB / 61 GB-commit-limit
+  dev machine has 28 GB commit free idle, so 29 mesh workers (7.5 GB) never trip it.
+  Navmesh and sound workers stay small (about 10 MB each), but ElsweyrAnequina's
+  import parent held 12.6 GB for Oblivion.esm's export.
 
 ## FormID determinism — the save-game contract (rewritten 2026-08-17)
 <a id="formid-determinism-save-game-contract"></a>
@@ -799,7 +894,8 @@ failing. It prints the holder, recorded in `logs/heavy_job.txt`, at once and
 again every 5 minutes. The holder writes that file as
 `{pid, label, work, queued, started}` and deletes it on exit.
 `python -m tools.misc.build_queue` shows the running build and the whole queue
-live.
+live. Another project calls `use_queue(mutex, holder file, env var)` first to get a
+queue of its own (OBRConversion's Unreal jobs), never waiting on this one.
 
 - **Strict arrival order.** Every job leaves a ticket in
   `logs/heavy_queue/<pid>.json` naming its work (plugins, steps, `--only` and

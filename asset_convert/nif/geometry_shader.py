@@ -14,6 +14,8 @@ import struct
 
 from asset_convert.nif.shaders import (ALPHA_BLEND_ENABLED, ALPHA_DST_ONE,
                                        ALPHA_DST_SHIFT, APPLY_HILIGHT2,
+                                       BLEND_BITS, CUTOUT_THRESHOLD, SOURCE_ALPHA_BLEND,
+                                       TEST_FUNC_BITS, TEST_GREATER,
                                        DEFAULT_DIFFUSE_TEXTURE,
                                        DEFAULT_GLOSSINESS,
                                        default_normal_texture,
@@ -23,8 +25,9 @@ from asset_convert.nif.shaders import (ALPHA_BLEND_ENABLED, ALPHA_DST_ONE,
                                        apply_parallax,
                                        attach_tex_transform_ctrls,
                                        collect_shader_inputs, collect_uv_ctrls,
-                                       has_spec_mask, plan_flipbook_atlas,
+                                       has_spec_mask, is_cutout_mask, MORROWIND_SOURCE, plan_flipbook_atlas,
                                        resolve_texture, resolve_normal_for)
+from asset_convert.collision.collision_original import current_mesh
 from asset_convert.nif.morroblivion_textures import ALPHA_TEST_ENABLE, substitute, twin_cutoff
 from asset_convert.nif.nif_flags import NIF_FLAGS
 from asset_convert.nif.tex_paths import (path_bytes, path_text,
@@ -34,9 +37,7 @@ from asset_convert.nif.tri_reconstruct import (UnreconstructibleGeometry,
                                                clear_match_groups,
                                                fix_missing_triangles)
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +312,37 @@ def _build_sky_shader(ts, tex_set, diffuse_path, sky_type, stats):
 
 
 # ---------------------------------------------------------------------------
+# Water shader
+# ---------------------------------------------------------------------------
+
+def _build_water_shader(ts, stats):
+    """Give FO3/FNV WaterShaderProperty geometry Skyrim's water shader; return the shape.
+
+    The surface's look comes from the placing record's WATR, so the shader
+    carries only the values every vanilla Water*.nif plane writes.
+    See: docs/commentary/asset_convert_shader.md#placeable-water
+    """
+    water = NifFormat.BSWaterShaderProperty()
+    water.shader_flags_1.slsf_1_z_buffer_test = 1
+    water.shader_flags_2.slsf_2_z_buffer_write = 1
+    if getattr(ts.data, 'has_vertex_colors', False):
+        water.shader_flags_1.slsf_1_vertex_alpha = 1
+        water.shader_flags_2.slsf_2_vertex_colors = 1
+    water.uv_scale.u = 1.0
+    water.uv_scale.v = 1.0
+    wsf = water.water_shader_flags
+    wsf.swsf_1_enabled = 1
+    wsf.swsf_1_highlight_layer_toggle = 1
+    wsf.swsf_1_water_toggle = 1
+    water.water_direction = 0
+    ts.bs_properties[0] = water
+    ts.bs_properties[1] = None
+    if stats is not None:
+        stats['water_shaders'] = stats.get('water_shaders', 0) + 1
+    return ts
+
+
+# ---------------------------------------------------------------------------
 # Effect shader
 # ---------------------------------------------------------------------------
 
@@ -415,8 +447,9 @@ def _build_effect_shader(ts, tex_set, si, flip_ctrl, diffuse_path,
 
     pyffi defaults UV scale to (0,0), which collapses every UV onto the
     texture's top-left texel and renders the quad invisible; vanilla is offset
-    (0,0), scale (1,1).
+    (0,0), scale (1,1). Depth write is on exactly when no NiAlphaProperty blends it.
     See: docs/commentary/asset_convert_shader.md#flipbook-to-atlas
+    See: docs/commentary/asset_convert_shader.md#opaque-fx-writes-depth
     """
     frames = _flip_frames(flip_ctrl, fix_textures)
     atlas = plan_flipbook_atlas(frames, stats) if len(frames) >= 2 else None
@@ -430,7 +463,7 @@ def _build_effect_shader(ts, tex_set, si, flip_ctrl, diffuse_path,
     esf1.slsf_1_own_emit = 1
     esf1.slsf_1_z_buffer_test = 1
     esf2 = eff_shader.shader_flags_2
-    esf2.slsf_2_z_buffer_write = 0
+    esf2.slsf_2_z_buffer_write = int(si.alpha_prop is None)
     if has_double_sided:
         esf2.slsf_2_double_sided = 1
     if getattr(ts.data, 'has_vertex_colors', False):
@@ -438,7 +471,7 @@ def _build_effect_shader(ts, tex_set, si, flip_ctrl, diffuse_path,
         esf1.slsf_1_vertex_alpha = 1
     eff_shader.source_texture = effective_path
     eff_shader.texture_clamp_mode = 3
-    apply_static_uv(eff_shader, si.base_map)
+    apply_static_uv(eff_shader, si.base_map, si.clamp_mode)
 
     authored = _effect_emissive(eff_shader, si)
     if apply_fx_soft_effect(eff_shader, si.alpha_prop,
@@ -484,14 +517,14 @@ def _set_emissive(shader, sf1, r, g, b, animated):
     shader.emissive_multiple = 1.0
 
 
-def _make_refractive(shader, sf1):
-    """Convert the lighting preset into a refraction distortion surface.
+def _make_refractive(shader, sf1, strength=None):
+    """Convert the lighting preset into a refraction distortion surface, at the authored strength if any.
 
     See: docs/commentary/asset_convert_shader.md#refraction-surfaces
     """
     sf1.slsf_1_refraction = 1
     sf1.slsf_1_fire_refraction = 1
-    shader.refraction_strength = REFRACTION_STRENGTH
+    shader.refraction_strength = REFRACTION_STRENGTH if strength is None else strength
 
 
 def _build_lighting_shader(ts, tex_set, si, has_double_sided):
@@ -518,10 +551,10 @@ def _build_lighting_shader(ts, tex_set, si, has_double_sided):
     if ts.data.has_vertex_colors:
         sf2.slsf_2_vertex_colors = 1
     if si.is_refraction:
-        _make_refractive(shader, sf1)
+        _make_refractive(shader, sf1, si.refraction_strength)
 
     shader.texture_clamp_mode = 3
-    apply_static_uv(shader, si.base_map)
+    apply_static_uv(shader, si.base_map, si.clamp_mode)
     shader.texture_set = tex_set
 
     _set_emissive(shader, sf1, si.emissive_r, si.emissive_g, si.emissive_b,
@@ -533,9 +566,12 @@ def _build_lighting_shader(ts, tex_set, si, has_double_sided):
 def _apply_glow_or_parallax(ts, shader, tex_set, si, stats):
     """Bind the glow map, else the parallax height map; they are exclusive.
 
+    Only an Oblivion-made diffuse (any non-Morrowind source, or a Morroblivion twin) derives a `_g` glow map.
+
     See: docs/commentary/asset_convert_shader.md#glow-shader
     """
-    if not apply_glow(shader, tex_set, si.glow_path, stats):
+    derive = stats is None or not stats.get(MORROWIND_SOURCE) or substitute(si.diffuse_path) is not None
+    if not apply_glow(shader, tex_set, si.glow_path, stats, derive):
         apply_parallax(ts, shader, tex_set, si.tex_apply_mode, stats)
     elif si.tex_apply_mode == APPLY_HILIGHT2 and stats is not None:
         stats['parallax_skipped_glow'] = \
@@ -558,21 +594,44 @@ def _record_overlay(tex_set, tex_apply_mode, stats, norm_tex_ref):
         stats.setdefault('overlay_diffuses', set()).add(key)
 
 
+def _tested(alpha_prop, flags, threshold, stats, stat):
+    """A new NiAlphaProperty: `alpha_prop`'s controller with `flags` and `threshold`; counts `stat`."""
+    tested = NifFormat.NiAlphaProperty()
+    tested.flags = flags
+    tested.threshold = threshold
+    tested.controller = alpha_prop.controller
+    if stats is not None:
+        stats[stat] = stats.get(stat, 0) + 1
+    return tested
+
+
 def _twin_alpha(alpha_prop, diffuse_path, stats):
     """A blend-only `alpha_prop` given the alpha test Morroblivion authored with this diffuse's twin.
 
     See: docs/commentary/asset_convert_texture.md#twin-alpha-cutoff
     """
-    cutoff = twin_cutoff(diffuse_path)
+    cutoff = twin_cutoff(diffuse_path, current_mesh())
     if cutoff is None or alpha_prop is None or int(alpha_prop.flags) & ALPHA_TEST_ENABLE:
         return alpha_prop
     bits, threshold = cutoff
-    tested = NifFormat.NiAlphaProperty()
-    tested.flags = int(alpha_prop.flags) | bits
-    tested.threshold = threshold
-    if stats is not None:
-        stats['mw_twin_alpha_test'] = stats.get('mw_twin_alpha_test', 0) + 1
-    return tested
+    return _tested(alpha_prop, int(alpha_prop.flags) | bits, threshold, stats, 'mw_twin_alpha_test')
+
+
+def cut_mask_cards(alpha_prop, shader, is_mask, stats):
+    """A lit shape blending a cut-out mask (`is_mask()`) without an effective test, given vanilla's plant cut.
+
+    It becomes test-only GREATER `CUTOUT_THRESHOLD`; any other alpha stays as authored.
+    See: docs/commentary/asset_convert_shader.md#blend-only-depth
+    """
+    if alpha_prop is None or not isinstance(shader, NifFormat.BSLightingShaderProperty):
+        return alpha_prop
+    flags = int(alpha_prop.flags)
+    if flags & BLEND_BITS != SOURCE_ALPHA_BLEND or flags & TEST_FUNC_BITS not in (0, TEST_GREATER):
+        return alpha_prop
+    if flags & ALPHA_TEST_ENABLE and int(alpha_prop.threshold) > 0 or not is_mask():
+        return alpha_prop
+    cut = (flags & ~ALPHA_BLEND_ENABLED) | ALPHA_TEST_ENABLE | TEST_GREATER
+    return _tested(alpha_prop, cut, CUTOUT_THRESHOLD, stats, 'mask_blend_cut')
 
 
 def _carry_alpha(ts, tex_set, si, stats):
@@ -580,7 +639,9 @@ def _carry_alpha(ts, tex_set, si, stats):
 
     See: docs/commentary/asset_convert_shader.md#hilight2-alpha-dropped
     """
-    alpha_prop = _twin_alpha(si.alpha_prop, si.diffuse_path, stats)
+    diffuse = tex_set.textures[0] if tex_set.textures else None
+    alpha_prop = cut_mask_cards(_twin_alpha(si.alpha_prop, si.diffuse_path, stats), ts.bs_properties[0],
+                                lambda: is_cutout_mask(path_text(diffuse) if diffuse else '', stats), stats)
     if alpha_prop is None:
         return
     if si.tex_apply_mode == APPLY_HILIGHT2 and (int(alpha_prop.flags) & 0x0001):
@@ -588,18 +649,17 @@ def _carry_alpha(ts, tex_set, si, stats):
             stats.get('hilight2_alpha_dropped', 0) + 1
         return
     ts.bs_properties[1] = alpha_prop
-    diffuse = tex_set.textures[0] if tex_set.textures else None
     if diffuse and stats is not None:
         stats.setdefault('_alpha_opacity_diffuse', set()).add(
             path_text(diffuse).replace('/', '\\').lower())
 
 
 def _mark_skinned(ts):
-    """Set slsf_1_skinned when the shape carries a skin instance."""
+    """Set slsf_1_skinned when the shape carries a skin instance, as all 77 vanilla skinned effect shapes do."""
     if getattr(ts, 'skin_instance', None) is None:
         return
     active = ts.bs_properties[0]
-    if isinstance(active, NifFormat.BSLightingShaderProperty):
+    if isinstance(active, (NifFormat.BSLightingShaderProperty, NifFormat.BSEffectShaderProperty)):
         active.shader_flags_1.slsf_1_skinned = 1
 
 
@@ -628,6 +688,8 @@ def process_geometry(strips_or_shape, fix_textures, stats=None, sky_type=None,
     has_spec_mask(tex_set.textures[1], stats)
     if sky_type is not None:
         return _build_sky_shader(ts, tex_set, si.diffuse_path, sky_type, stats)
+    if si.is_water:
+        return _build_water_shader(ts, stats)
 
     shader = _build_lighting_shader(ts, tex_set, si, si.has_double_sided)
     is_static_fx = (si.flip_ctrl is None and si.diffuse_path

@@ -61,6 +61,9 @@ from pathlib import Path
 import numpy as np
 from asset_convert import paths
 from asset_convert.character.mesh_rays import ray_hits
+from asset_convert.character.race_packs import RACE_PACKS
+from core.native_ext import load_native
+from asset_convert.nif.nifcore import NifFormat
 
 try:
     from scipy.spatial import cKDTree
@@ -69,9 +72,6 @@ except ImportError:
     _SCIPY = False
 
 _GEN_DIR = paths.GENERATED
-
-#: The Oblivion head the shipped field was built from (relative to characters\\).
-OB_HEAD_MESH = Path('imperial') / 'headhuman.nif'
 
 # HAIR IS BAKED PER RACE GROUP (2026-08-24).  A races.tri on a type-3 (Hair)
 # HDPT was tried and the ENGINE DOES NOT APPLY IT (vanilla never ships one on
@@ -390,47 +390,18 @@ def _project_exact(P, V, T, tree, k=None):
 
 
 def _signed_clearance(P, V, T, tree, k=None, want_normals=False):
-    """Signed distance of each P to surface (V,T) (+ blended normal).
+    """Signed distance of each P to surface (V,T), and with `want_normals` the nearest triangle's normal.
 
-    CHUNKED: the closest-point solve expands to ~15 intermediate (P,K,3)
-    arrays at once, so querying a whole mesh's triangle-sample grid in one
-    call peaked at 118 MB for a 1.7k-vert style -- times 29 pool workers,
-    that is what raised MemoryError mid-build (2026-08-25).  Peak is now
-    bounded by _CLEAR_CHUNK regardless of how many points are asked for.
+    The `k` triangles nearest by centroid (`tree`) are the candidates; the
+    native kernel takes the first nearest of them and its normal's side.
+    See: docs/commentary/performance.md#head-fit-native-clearance
     """
-    P = np.asarray(P, dtype=np.float64)
-    if len(P) > _CLEAR_CHUNK:
-        outs = []
-        nrms = [] if want_normals else None
-        for i in range(0, len(P), _CLEAR_CHUNK):
-            r = _signed_clearance(P[i:i + _CLEAR_CHUNK], V, T, tree, k=k,
-                                  want_normals=want_normals)
-            if want_normals:
-                outs.append(r[0])
-                nrms.append(r[1])
-            else:
-                outs.append(r)
-        if want_normals:
-            return np.concatenate(outs), np.concatenate(nrms)
-        return np.concatenate(outs)
+    P = np.ascontiguousarray(P, dtype=np.float64)
     k = min(k or PROJECT_K, len(T))
     _, tri = tree.query(P, k=k)
-    if k == 1:
-        tri = tri[:, None]
     tn = _tri_normals(V, T)
-    a, b, c = V[T[tri, 0]], V[T[tri, 1]], V[T[tri, 2]]
-    cp = _closest_point_on_triangles(P[:, None, :], a, b, c)
-    d = np.linalg.norm(P[:, None, :] - cp, axis=2)
-    best = np.argmin(d, axis=1)
-    r = np.arange(len(P))
-    off = P - cp[r, best]
-    dist = np.linalg.norm(off, axis=1)
-    sgn = np.where(np.einsum('pi,pi->p', off, tn[tri[r, best]]) >= 0,
-                   1.0, -1.0)
-    if not want_normals:
-        return sgn * dist
-    n = tn[tri[r, best]]
-    return sgn * dist, n
+    dist, best = load_native('_headfit_native').signed_clearance(P, V, T, tri.reshape(len(P), k), tn)
+    return (dist, tn[best]) if want_normals else dist
 
 
 def _unit_out(V, origin):
@@ -618,29 +589,6 @@ SK_EAR_BOXES = {
     'khajiit': (4.0, 1.5, 99.0, 9.0, 99.0),
 }
 
-# RACE PACKS.  Oblivion authors race-specific heads (headkhajiit/headargonian/
-# headorc), and Skyrim ships its own khajiit and argonian head meshes while
-# every other race chargen-morphs the shared malehead/femalehead (censused
-# over all 766 vanilla HDPTs — wood elf, high elf, orc all share it).  A hair
-# authored for one of these races (they are race-restricted records, routed by
-# the same EDID tokens as the HDPT RNAM lists) is fitted by ITS OWN pair's
-# displacement field.
-# race -> (OB head rel, SK mesh name per gender or None for the shared human
-#          head, SK ear-box key or None)
-_RACE_PACKS = {
-    'khajiit': (('khajiit', 'headkhajiit.nif'),
-                {'male': 'maleheadkhajiit.nif',
-                 'female': 'femaleheadkhajiit.nif'}, 'khajiit'),
-    'argonian': (('argonian', 'headargonian.nif'),
-                 {'male': 'maleheadargonian.nif',
-                  'female': 'femaleheadargonian.nif'}, None),
-    # NO orc pack: Skyrim orcs use the shared human head, and the OB orc
-    # SCALP differs from the human one by only 0.36 mean (the orc-specific
-    # differences are brow and jaw, where hair never sits) — orc hair fits
-    # through the human pair.
-}
-
-
 def _visible_exterior(v_local, tris):
     """Vert mask: radially visible from outside the head (exterior surface).
 
@@ -765,19 +713,6 @@ def _flatten_ears_with_tris(sk_v, sk_t, box_key, o_sk, limit=None):
     return sk_v, m
 
 
-def fit_race_for_hair(edid: str):
-    """The race pack a hair record should be fitted with, or None (human).
-
-    Matches on the EditorID the same way the HDPT RNAM routing does —
-    Oblivion names every race-specific hair for its race.
-    """
-    low = (edid or '').lower()
-    for race in _RACE_PACKS:
-        if race in low:
-            return race
-    return None
-
-
 # BEAST HEAD GEAR NEEDS ITS OWN MESH (2026-08-27).  Hair is authored per race
 # and so carries its race in the EDID (fit_race_for_hair above), but a HOOD or
 # HELMET is ONE Oblivion record worn by every race — there is no token to read.
@@ -828,9 +763,6 @@ def beast_races_available(female: bool) -> tuple:
 def _load_unskinned(char_dir, rel):
     """(verts_face_local, tris) of an unskinned OB face-part mesh, or None."""
     from asset_convert.character.wrap_mesh import read_nif, geom_triangles
-    from asset_convert.nif.pyffi_monkey_patch import apply_patches
-    apply_patches()
-    from pyffi.formats.nif import NifFormat
     path = Path(char_dir).joinpath(*rel)
     if not path.exists():
         return None
@@ -864,8 +796,9 @@ def _load_unskinned(char_dir, rel):
     return np.vstack(v_parts), np.vstack(t_parts)
 
 
-def _neck_surfaces(gender):
-    """(ob_neck_v, ob_neck_t, sk_neck_v, sk_neck_t) in WORLD coords, or None.
+def _neck_surfaces(gender, destination=None):
+    """(ob_neck_v, ob_neck_t, sk_neck_v, sk_neck_t) in WORLD coords, or None; the target neck is
+    `destination`'s body (Skyrim's by default).
 
     The OB head mesh ends at local z -3.5 on the BACK of the neck, so hair
     hanging below it had nothing to conform to and kept the occiput's
@@ -878,7 +811,7 @@ def _neck_surfaces(gender):
         g = load_ob_group(gender)
         if 'body' not in g:
             return None
-        sk = load_sk_surface(gender, 'body', 0)
+        sk = (destination.surfaces if destination else load_sk_surface)(gender, 'body', 0)
         if sk is None:
             return None
 
@@ -969,7 +902,7 @@ def relaxed_deltas(src_v, src_t, flat, sk_t, o_ob, o_sk):
     return field_tris, dv
 
 
-def _neck_extended(head_v0, head_tris, sk_surface, gender):
+def _neck_extended(head_v0, head_tris, sk_surface, gender, destination=None):
     """(src_v, src_t, sk_v, sk_t, n_head_sk): both surfaces plus the neck column.
 
     See _neck_surfaces for why the neck is appended; without it both are the
@@ -977,7 +910,7 @@ def _neck_extended(head_v0, head_tris, sk_surface, gender):
     """
     sk_v = np.asarray(sk_surface[0], dtype=np.float64)
     sk_t = np.asarray(sk_surface[1], dtype=np.int64)
-    neck = _neck_surfaces(gender)
+    neck = _neck_surfaces(gender, destination)
     if neck is None:
         return head_v0, head_tris, sk_v.copy(), sk_t, len(sk_v)
     onv, ont, snv, snt = neck
@@ -986,7 +919,7 @@ def _neck_extended(head_v0, head_tris, sk_surface, gender):
 
 
 def build_arrays(head_v0, head_tris, sk_surface, char_dir,
-                 o_ob, o_sk, gender='male') -> dict:
+                 o_ob, o_sk, gender='male', destination=None) -> dict:
     """The hf_* arrays body_wrap_build.build_field stores in the field npz.
 
     head_v0 / head_tris   OB head group, authored T-pose, WORLD coords
@@ -995,14 +928,18 @@ def build_arrays(head_v0, head_tris, sk_surface, char_dir,
     o_ob / o_sk           head-space origins (Bip01 Head / NPC Head world)
     gender                which npz this is ('male'/'female'), selecting the
                           gendered Skyrim mesh in each race pack
+    destination           the retarget destination whose head this is (None:
+                          Skyrim's); race-group morphs and race packs only
+                          where it takes Skyrim's head data
     """
     head_v0 = np.asarray(head_v0, dtype=np.float64)
     head_tris = np.asarray(head_tris, dtype=np.int64)
     o_ob = np.asarray(o_ob, dtype=np.float64)
     o_sk = np.asarray(o_sk, dtype=np.float64)
     src_v, src_t, sk_full_ext, sk_t, n_head_sk = _neck_extended(
-        head_v0, head_tris, sk_surface, gender)
-    group_deltas = _group_head_deltas(gender, n_head_sk, len(sk_full_ext))
+        head_v0, head_tris, sk_surface, gender, destination)
+    skyrim = destination is None or destination.skyrim_heads
+    group_deltas = _group_head_deltas(gender, n_head_sk, len(sk_full_ext)) if skyrim else {}
 
     def _build_one(morph_delta):
         """(field tris, dv, ear-capped target) for one base or group-morphed head."""
@@ -1029,7 +966,7 @@ def build_arrays(head_v0, head_tris, sk_surface, char_dir,
         out[f'hf_g_{gname}_dv'] = gdv.astype(np.float32)
         out[f'hf_g_{gname}_sk_v'] = gflat.astype(np.float32)
         out[f'hf_g_{gname}_skf_v'] = (sk_full_ext + delta).astype(np.float32)
-    for race in _RACE_PACKS:
+    for race in RACE_PACKS if skyrim else ():
         out.update(_build_race_pack(race, char_dir, gender, o_ob, o_sk) or {})
     return out
 
@@ -1083,7 +1020,7 @@ def _build_race_pack(race, char_dir, gender, o_ob, o_sk):
     the runtime then falls back to the human field.
     """
     from asset_convert.character.body_wrap_build import head_uv_geometry
-    head_rel, sk_names, ear_box = _RACE_PACKS[race]
+    head_rel, sk_names, ear_box = RACE_PACKS[race]
     o_ob = np.asarray(o_ob, dtype=np.float64)
     o_sk = np.asarray(o_sk, dtype=np.float64)
 
@@ -1175,7 +1112,7 @@ class _HeadFit:
         self.races = {}
         self.races_sk = {}      # race -> (sk_v local, sk_t), for validation
         self.races_full = {}    # race -> (REAL eared head, sk_t): clip floor
-        for race in _RACE_PACKS:
+        for race in RACE_PACKS:
             if f'hfr_{race}_dv' not in z:
                 continue
             self.races[race] = _SurfPack(
@@ -1194,13 +1131,19 @@ class _HeadFit:
 _CACHE: dict = {}
 
 
-def _get(female: bool):
-    key = bool(female)
+def field_of(destination, female: bool):
+    """The field npz holding the head fit onto `destination`'s head; None for Skyrim's (the default)."""
+    return None if destination is None else destination.fields(female, False)
+
+
+def _get(female: bool, field=None):
+    """The head fit in wrap field npz `field` (None: Skyrim's for the gender), or None."""
+    path = Path(field) if field else _GEN_DIR / f'body_wrap_{"female" if female else "male"}.npz'
+    key = bool(female) if field is None else str(path)
     if key in _CACHE:
         return _CACHE[key]
     fit = None
     if _SCIPY:
-        path = _GEN_DIR / f'body_wrap_{"female" if female else "male"}.npz'
         if path.exists():
             try:
                 with np.load(path) as z:
@@ -1212,8 +1155,8 @@ def _get(female: bool):
     return fit
 
 
-def fit_available(female: bool) -> bool:
-    return _get(female) is not None
+def fit_available(female: bool, field=None) -> bool:
+    return _get(female, field) is not None
 
 
 def _target_surfaces(fit, race, group):
@@ -1228,15 +1171,22 @@ def _target_surfaces(fit, race, group):
     return fit.sk_v, real, fit.sk_t
 
 
+def _nose_tip(v):
+    """The front-most (+y) head-local vertex within half a unit of the center line."""
+    mid = v[np.abs(v[:, 0]) < 0.5]
+    return mid[np.argmax(mid[:, 1])]
+
+
 def register_source_pack(female: bool, key: str, src_v, src_t, race=None,
                          group=None):
     """Fit from another source head; returns the `race` key to fit with, or None.
 
     `src_v`/`src_t` are that head in its own face space; the target is the
-    Skyrim head `race`/`group` selects.  Built once per process, then fitted
+    Skyrim head `race`/`group` selects.  The source is first raised or lowered
+    so its nose tip meets the target's.  Built once per process, then fitted
     through exactly like a beast race pack.
 
-    See: docs/commentary/asset_convert_armor.md#hair-source-head
+    See: docs/commentary/asset_convert_armor.md#source-head-nose-shift
     """
     fit = _get(female)
     if fit is None:
@@ -1244,23 +1194,24 @@ def register_source_pack(female: bool, key: str, src_v, src_t, race=None,
     if key not in fit.races:
         flat, real, tris = _target_surfaces(fit, race, group)
         src_w = np.asarray(src_v, dtype=np.float64) + fit.o_ob
-        field_tris, dv = relaxed_deltas(src_w, np.asarray(src_t, dtype=np.int64),
+        shift = np.array([0.0, 0.0, _nose_tip(flat)[2] - _nose_tip(src_w - fit.o_ob)[2]])
+        field_tris, dv = relaxed_deltas(src_w + shift, np.asarray(src_t, dtype=np.int64),
                                         flat + fit.o_sk, tris, fit.o_ob, fit.o_sk)
-        fit.races[key] = _SurfPack(src_w, field_tris, dv, fit.o_ob)
+        fit.races[key] = _SurfPack(src_w, field_tris, dv + shift, fit.o_ob)
         fit.races_sk[key] = (flat, tris)
         fit.races_full[key] = (real, tris)
     return key
 
 
-def field_deltas(P, female: bool, race=None):
+def field_deltas(P, female: bool, race=None, field=None):
     """Per-vertex field deltas for head-LOCAL points P, or None.
 
     Each point samples the displacement field at its closest point on the
     OB scalp — the same mapping fit_head_gear applies.  Used by the skinned
     head-gear path so a skinned helmet's head-weighted verts move by exactly
-    what a rigid helmet would move.
+    what a rigid helmet would move. `field`: as `_get`.
     """
-    fit = _get(female)
+    fit = _get(female, field)
     if fit is None:
         return None
     pack = fit.races.get(race, fit.human)
@@ -1271,26 +1222,27 @@ def field_deltas(P, female: bool, race=None):
 
 
 def fit_head_gear(shapes, female: bool, race=None, group=None,
-                  cover_ears=False, hug=False):
+                  cover_ears=False, hug=False, field=None):
     """Fit head gear from OB face space into SK head space.
 
     `shapes` is a list of (verts (N,3), tris (M,3)) in authored face-space
     coordinates.  Fitting is a pure per-vertex function of position
     (coincident seam twins and cross-shape seams sample identical deltas by
     construction), so shapes need no joint solve.  `race` selects a beast
-    race pack (see _RACE_PACKS); `group` selects a race-GROUP target head
+    race pack (see RACE_PACKS); `group` selects a race-GROUP target head
     ('elves' / 'orc', see GROUP_MORPHS) — None fits the base head all five
     human races and Dremora wear.  `hug` (hair only) compresses the authored
     near-skin standoff toward the vanilla hug — helmets keep their authored
     clearance exactly.  Returns a list of fitted vert arrays (SK head space)
-    or None when no fit data exists.
+    or None when no fit data exists.  `field` names another destination's
+    head fit (see `field_of`; None: Skyrim's).
     """
     return _fit_core(shapes, female, race, group, cover_ears=cover_ears,
-                     hug=hug)
+                     hug=hug, field=field)
 
 
-def _fit_core(shapes, female, race, group, cover_ears=False, hug=False):
-    fit = _get(female)
+def _fit_core(shapes, female, race, group, cover_ears=False, hug=False, field=None):
+    fit = _get(female, field)
     if fit is None or not shapes:
         return None
     pack = fit.races.get(race, fit.human)
@@ -1575,64 +1527,73 @@ def _fit_core(shapes, female, race, group, cover_ears=False, hug=False):
                 gc = _smooth(gc, idx_e, ptr_e, 2)
                 out = out + gc[wg_e]
 
-            # TRIANGLE PASS.  A per-VERTEX allowance was a stand-in for what is
-            # really a per-TRIANGLE property, and the two requirements
-            # (honour the authored depth vs. keep triangles off the skin)
-            # cannot both be met through one vertex offset -- every tuning
-            # traded the front-hairline gap against crown show-through.
-            # Measure each triangle's own deepest interior point and lift
-            # only the triangles that actually fail, spreading the lift to
-            # their three corners.  Vertices whose triangles are all fine
-            # keep exactly the authored depth, so the hairline stays put.
-            tree_r = cKDTree(det_v[det_t].mean(axis=1))
-            lift_tot = np.zeros(len(out))     # cumulative, see TRI_TOTAL_CAP
-            TT = np.vstack(tris_all)
-            keep_t = cand[TT].all(axis=1)
-            TT = TT[keep_t]
-            if len(TT):
-                bw = _TRI_SAMPLES
-                for _ in range(TRI_PASS_ITERS):
-                    Pt = (out[TT[:, 0]][:, None, :] * bw[None, :, 0, None]
-                          + out[TT[:, 1]][:, None, :] * bw[None, :, 1, None]
-                          + out[TT[:, 2]][:, None, :] * bw[None, :, 2, None])
-                    ct = _signed_clearance(Pt.reshape(-1, 3), det_v,
-                                           det_t, tree_r)
-                    ct = ct.reshape(len(TT), -1).min(axis=1)
-                    need = np.clip(TRI_CLEAR_MIN - ct, 0.0, FLOOR_CAP)
-                    if need.max() < 0.005:
-                        break
-                    # AVERAGE the demand over a vertex's triangles, do not
-                    # take the MAXIMUM: with max, one bad triangle yanked a
-                    # single vertex far out of its neighbourhood -- 105
-                    # spikes up to +3.15 on style04, visible as hair
-                    # shooting off the head (in-game 2026-08-25).  A shared
-                    # dip is fixed by lifting the whole neighbourhood a
-                    # little, which averaging does and max does not.  The
-                    # per-vertex total is capped for the same reason.
-                    lift_s = np.zeros(len(out))
-                    lift_n = np.zeros(len(out))
-                    for cix in range(3):
-                        np.add.at(lift_s, TT[:, cix], need)
-                        np.add.at(lift_n, TT[:, cix], 1.0)
-                    lift = np.where(lift_n > 0, lift_s / np.maximum(lift_n, 1),
-                                    0.0)
-                    lift = np.minimum(lift, TRI_LIFT_CAP)
-                    # ...and bound the TOTAL, exactly as the vertex floor
-                    # does.  Per-iteration capping alone let 10 rounds stack
-                    # to 4.0: measured on shipped woodelfmalespiky, verts
-                    # moved 3.29 out to |x| 8.2 (the skull is ~6 wide) --
-                    # hair spiking sideways off elf heads (in-game
-                    # 2026-08-25).
-                    lift = np.minimum(lift,
-                                      np.maximum(TRI_TOTAL_CAP - lift_tot,
-                                                 0.0))
-                    lift_tot += lift
-                    _cf, nrm = _signed_clearance(out, cover_v, cover_t,
-                                                 tree_f, want_normals=True)
-                    corr = lift[:, None] * nrm
-                    gsum = np.zeros((n_ge, 3))
-                    np.add.at(gsum, wg_e, corr)
-                    gl = _smooth(gsum / gcnt[:, None], idx_e, ptr_e, 3)
-                    out = out + gl[wg_e]
+            tris = np.vstack(tris_all)
+            tris = tris[cand[tris].all(axis=1)]
+            if len(tris):
+                out = _triangle_pass(out, tris, (det_v, det_t), (cover_v, cover_t, tree_f),
+                                     (wg_e, n_ge, gcnt, idx_e, ptr_e))
 
     return [out[offs[i]:offs[i + 1]] for i in range(len(shapes))]
+
+
+def _moved(out, prev, tris):
+    """Per triangle, whether any corner's bits differ between `out` and `prev` (all, when `prev` is None)."""
+    if prev is None:
+        return np.ones(len(tris), dtype=bool)
+    changed = (np.ascontiguousarray(out).view(np.int64) != np.ascontiguousarray(prev).view(np.int64)).any(axis=1)
+    return changed[tris].any(axis=1)
+
+
+def _tri_clearance(out, tris, det_v, det_t, centroids):
+    """Each triangle's least signed clearance over its `_TRI_SAMPLES` points, as `_signed_clearance` measures them.
+
+    See: docs/commentary/performance.md#head-fit-native-clearance
+    """
+    return load_native('_headfit_native').tri_clearance(
+        np.ascontiguousarray(out, dtype=np.float64), tris, _TRI_SAMPLES, det_v, det_t, centroids,
+        _tri_normals(det_v, det_t), min(PROJECT_K, len(det_t)))
+
+
+def _tri_lift(need, tris, n, lift_tot):
+    """Per-vertex lift: the mean `need` of its triangles, capped per round and by what `lift_tot` leaves."""
+    lift_s = np.zeros(n)
+    lift_n = np.zeros(n)
+    for cix in range(3):
+        np.add.at(lift_s, tris[:, cix], need)
+        np.add.at(lift_n, tris[:, cix], 1.0)
+    lift = np.where(lift_n > 0, lift_s / np.maximum(lift_n, 1), 0.0)
+    lift = np.minimum(lift, TRI_LIFT_CAP)
+    return np.minimum(lift, np.maximum(TRI_TOTAL_CAP - lift_tot, 0.0))
+
+
+def _triangle_pass(out, tris, det, cover, weld):
+    """`out` with the triangles whose deepest sample clears the head by under TRI_CLEAR_MIN lifted off it.
+
+    `det` is the head measured against (v, t), `cover` the earless skull
+    moved along (v, t, tree), `weld` the welded-vertex graph
+    (map, groups, counts, adjacency idx, ptr).  A triangle whose corners did
+    not move keeps last round's clearance.
+    See: docs/commentary/asset_convert_armor.md#hair-triangle-pass
+    """
+    det_v, det_t = det
+    cover_v, cover_t, tree_f = cover
+    wg_e, n_ge, gcnt, idx_e, ptr_e = weld
+    centroids = np.ascontiguousarray(det_v[det_t].mean(axis=1))
+    lift_tot = np.zeros(len(out))
+    ct = np.zeros(len(tris))
+    prev = None
+    for _ in range(TRI_PASS_ITERS):
+        redo = _moved(out, prev, tris)
+        if redo.any():
+            ct[redo] = _tri_clearance(out, tris[redo], det_v, det_t, centroids)
+        need = np.clip(TRI_CLEAR_MIN - ct, 0.0, FLOOR_CAP)
+        if need.max() < 0.005:
+            break
+        lift = _tri_lift(need, tris, len(out), lift_tot)
+        lift_tot += lift
+        _cf, nrm = _signed_clearance(out, cover_v, cover_t, tree_f, want_normals=True)
+        gsum = np.zeros((n_ge, 3))
+        np.add.at(gsum, wg_e, lift[:, None] * nrm)
+        prev = out
+        out = out + _smooth(gsum / gcnt[:, None], idx_e, ptr_e, 3)[wg_e]
+    return out

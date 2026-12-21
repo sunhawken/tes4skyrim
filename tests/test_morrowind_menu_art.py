@@ -8,25 +8,28 @@ See: docs/commentary/morrowind_runtime.md#the-real-menu
 
 import os
 import subprocess
-import zipfile
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from asset_convert.ui import morrowind_font as mwfont
-from asset_convert.ui.menu_art import (ICONS_MORROWIND, ICONS_OBLIVION, STYLE_MORROWIND,
+from asset_convert.ui.menu_art import (ICONS_FALLOUT, ICONS_MORROWIND, ICONS_OBLIVION, STYLE_MORROWIND,
                                        STYLE_SKYRIM, NoIcons, art_sources, resolve)
 from asset_convert.ui import menu_art
 from asset_convert.ui.skyrim_menu_art import SkyrimArt
+from asset_convert.ui.menu_art_fallout import FalloutArt
+from asset_convert.ui.oblivion_menu_art import OblivionArt
 from asset_convert.ui.morrowind_menu_art import (BORDER, BOX_BORDER,
-                                                 HEAD_HEIGHT, MorrowindArt,
+                                                 HEAD_HEIGHT, MissingArtError, MorrowindArt,
                                                  compose_bar, compose_box,
                                                  compose_button, compose_frame,
                                                  compose_head, compose_stat_bar)
 from tools.generators import gen_morrowind_chargen_swf as chargen_swf
 from tools.generators import gen_morrowind_stats_swf as stats_swf
 from tools.generators import menu_preview
-from tools.generators.gen_morrowind_menu_swf import STYLE_MARKER, dialogue_window
+from tools.generators.gen_morrowind_menu_swf import (
+    SPRITE_MODAL, STYLE_MARKERS, dialogue_window, persuasion_window)
 from tools.release import package_runtime_dll as pkg
 
 #: Where the pipeline keeps its exports, and so the source registry.
@@ -94,7 +97,7 @@ def test_the_built_menu_is_never_tracked():
         pytest.skip('not a git checkout')
     assert got.stdout.split() == [], (
         f'{got.stdout.split()} is tracked -- the menu is composed from the '
-        f'player\'s own install when TESRuntime.zip is packaged')
+        f'player\'s own install when TESRuntime is packaged')
 
 
 def _menu_paths() -> list:
@@ -115,10 +118,10 @@ def test_the_build_folder_holds_only_the_movies():
 
 
 def _packaged(tmp_path, choice: tuple = (None, None)) -> list:
-    """TESRuntime packaged into `tmp_path` in menu `style`: its members."""
+    """TESRuntime packaged into `tmp_path` in menu `style`: the files of its mod folder, /-separated."""
     assert pkg.package(tmp_path, export_root=tmp_path / 'export', choice=choice) == 0
-    with zipfile.ZipFile(tmp_path / 'Finished Mods' / 'TESRuntime.zip') as zf:
-        return zf.namelist()
+    folder = tmp_path / 'TESRuntime'
+    return [p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file()]
 
 
 def test_packaging_without_an_install_ships_the_skyrim_style(tmp_path):
@@ -127,34 +130,32 @@ def test_packaging_without_an_install_ships_the_skyrim_style(tmp_path):
     See: docs/commentary/morrowind_runtime.md#menu-styles
     """
     names = _packaged(tmp_path)
-    assert 'SKSE/Plugins/TESRuntime.dll' in names
+    assert 'SKSE/Plugins/LegacyRuntime.dll' in names
     assert all(arc.as_posix() in names for arc in _menu_paths())
 
 
 def test_a_forced_morrowind_style_without_an_install_skips_the_menus(tmp_path):
     """Morrowind's look asked for with no install: everything else still packages."""
     names = _packaged(tmp_path, (STYLE_MORROWIND, None))
-    assert 'SKSE/Plugins/TESRuntime.dll' in names
+    assert 'SKSE/Plugins/LegacyRuntime.dll' in names
     assert not any(arc.as_posix() in names for arc in _menu_paths())
 
 
 def test_packaging_adds_every_composed_menu(tmp_path, monkeypatch):
     """With an install, the dialogue, stats and level-up movies go straight in."""
     fake = [(arc, arc.name.encode()) for arc in _menu_paths()]
-    monkeypatch.setattr(pkg, 'morrowind_menus', lambda _root, _choice: fake)
+    monkeypatch.setattr(pkg, 'morrowind_menus', lambda _root, _choice, _chargen=None: fake)
     monkeypatch.setattr(pkg, 'resolve', lambda _root, *_choice: (STYLE_SKYRIM, None))
     names = _packaged(tmp_path)
-    with zipfile.ZipFile(tmp_path / 'Finished Mods' / 'TESRuntime.zip') as zf:
-        for arc, data in fake:
-            assert arc.as_posix() in names and zf.read(arc.as_posix()) == data
+    for arc, data in fake:
+        assert arc.as_posix() in names and (tmp_path / 'TESRuntime' / arc).read_bytes() == data
 
 
 def test_the_character_sheet_ships_turned_on(tmp_path):
-    """TESRuntime.zip carries MorrowindRuntime.ini: the sheet and its skill cap on, on C."""
-    arc = 'SKSE/Plugins/MorrowindRuntime/MorrowindRuntime.ini'
+    """The TESRuntime mod carries LegacyRuntime.ini: the sheet and its skill cap on, on C."""
+    arc = 'SKSE/Plugins/LegacyRuntime/LegacyRuntime.ini'
     assert arc in _packaged(tmp_path)
-    with zipfile.ZipFile(tmp_path / 'Finished Mods' / 'TESRuntime.zip') as zf:
-        lines = zf.read(arc).decode('ascii').splitlines()
+    lines = (tmp_path / 'TESRuntime' / arc).read_text(encoding='ascii').splitlines()
     assert '[CharacterSheet]' in lines and 'Hotkey=67' in lines
     assert 'Enabled=1' in lines and 'SkillCap=1' in lines
 
@@ -279,20 +280,74 @@ def test_both_styles_offer_the_same_parts():
     assert set(MorrowindArt.colors) == set(SkyrimArt.colors)
 
 
-def test_skyrim_style_builds_every_menu_without_an_install():
-    """No game art at all: every movie still builds, marked for the plugin's palette."""
-    art = SkyrimArt(NoIcons())
-    for build in (dialogue_window, stats_swf.stats_window, stats_swf.levelup_dialog,
+@pytest.mark.parametrize('art', [SkyrimArt(NoIcons()), FalloutArt('green', NoIcons()),
+                                 FalloutArt('amber', NoIcons()), FalloutArt('white', NoIcons())],
+                         ids=lambda art: art.style)
+def test_drawn_styles_build_every_menu_without_an_install(art):
+    """No game art at all: every movie still builds in a drawn look, marked for the plugin's palette."""
+    marker = STYLE_MARKERS[art.style].encode()
+    for build in (dialogue_window, persuasion_window, stats_swf.stats_window, stats_swf.levelup_dialog,
                   chargen_swf.class_window, chargen_swf.birth_window):
         movie = build(art)
         assert movie.serialize(compress=True)[:3] == b'CWS'
-        assert any(tag.code == 26 and STYLE_MARKER.encode() in tag.data for tag in movie.tags)
+        assert any(tag.code == 26 and marker in tag.data for tag in movie.tags)
 
 
-def _with_art(monkeypatch, morrowind: bool, oblivion: bool) -> None:
+#: The real Oblivion textures' sizes, for the synthetic stand-ins.
+OB_SIZES = {'shared_paper_no_tabs': (512, 512), 'all_shared_border_horizontal': (1024, 32),
+            'all_shared_border_vertical': (16, 1024), 'shared_border_horizontal_1': (1024, 8),
+            'shared_border_vertical_1': (8, 1024), 'shared_button_long_off': (256, 64),
+            'all_general_scrollbar': (64, 128), 'all_fill_bars': (512, 256)}
+
+
+class _SyntheticOblivion(OblivionArt):
+    """Oblivion's look over made-up textures of the real ones' sizes, so no game art is needed."""
+
+    def _texture(self, name: str, crop=None):
+        """A flat brown texture of `name`'s real size, cropped like the real one."""
+        image = Image.new('RGBA', OB_SIZES[name], (120, 80, 40, 255))
+        return image.crop(crop or image.getbbox())
+
+
+def test_oblivion_builds_every_menu_and_offers_every_part():
+    """Oblivion's look has every member Morrowind's has and builds every movie, marked for its palette.
+
+    See: docs/commentary/morrowind_runtime.md#menu-styles
+    """
+    art = _SyntheticOblivion(None, NoIcons())
+    assert {n for n in dir(MorrowindArt) if n.startswith('compose_')} <= set(dir(art))
+    assert set(art.colors) == set(MorrowindArt.colors)
+    marker = STYLE_MARKERS[art.style].encode()
+    for build in (dialogue_window, persuasion_window, stats_swf.stats_window, stats_swf.levelup_dialog,
+                  chargen_swf.class_window, chargen_swf.birth_window):
+        assert any(tag.code == 26 and marker in tag.data for tag in build(art).tags)
+
+
+def test_oblivion_without_an_install_says_so():
+    """No Oblivion install: the first texture raises MissingArtError naming Oblivion."""
+    with pytest.raises(MissingArtError, match='Oblivion'):
+        OblivionArt(None, NoIcons()).compose_button(80, 24)
+
+
+def _places(movie, name: str) -> bool:
+    """Whether the movie places an instance called `name` on its stage."""
+    return any(tag.code == 26 and name.encode() + b'\0' in tag.data for tag in movie.tags)
+
+
+def test_the_persuasion_modal_is_its_own_movie():
+    """The list modal lives in the persuasion movie only, so either game's dialogue can host it.
+
+    See: docs/commentary/morrowind_runtime.md#persuasion-in-skyrims-dialogue
+    """
+    art = SkyrimArt(NoIcons())
+    assert _places(persuasion_window(art), SPRITE_MODAL)
+    assert not _places(dialogue_window(art), SPRITE_MODAL)
+
+
+def _with_art(monkeypatch, morrowind: bool, oblivion: bool, fallout: bool = False) -> None:
     """Pretend the registered installs hold only the named games' menu art."""
     monkeypatch.setattr(menu_art, 'available', lambda _root: {
-        ICONS_MORROWIND: morrowind, ICONS_OBLIVION: oblivion})
+        ICONS_MORROWIND: morrowind, ICONS_OBLIVION: oblivion, ICONS_FALLOUT: fallout})
 
 
 def test_unset_choices_follow_the_installed_art(monkeypatch):
@@ -304,6 +359,8 @@ def test_unset_choices_follow_the_installed_art(monkeypatch):
     assert resolve(EXPORT_ROOT) == (STYLE_MORROWIND, ICONS_MORROWIND)
     _with_art(monkeypatch, False, True)
     assert resolve(EXPORT_ROOT) == (STYLE_SKYRIM, ICONS_OBLIVION)
+    _with_art(monkeypatch, False, False, True)
+    assert resolve(EXPORT_ROOT) == (STYLE_SKYRIM, ICONS_FALLOUT)
     _with_art(monkeypatch, False, False)
     assert resolve(EXPORT_ROOT) == (STYLE_SKYRIM, None)
 

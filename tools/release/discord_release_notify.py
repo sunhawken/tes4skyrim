@@ -120,6 +120,8 @@ def post(webhook_url: str, payload: dict, timeout: int = 20) -> None:
 
 
 def main() -> int:
+    """CLI: post the notes file's announcement (or print it with --dry-run); a rejected post prints Discord's
+    HTTP error body, which names the cause (e.g. an over-long embed)."""
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -153,8 +155,6 @@ def main() -> int:
     try:
         post(webhook_url, payload)
     except urllib.error.HTTPError as exc:
-        # Read the body: Discord explains a 400 ("embeds.0.description: Must be
-        # 4096 or fewer in length"), and without it the failure is unactionable.
         detail = exc.read().decode("utf-8", "replace")[:500]
         print(f"ERROR: Discord rejected the post: HTTP {exc.code} {detail}",
               file=sys.stderr)

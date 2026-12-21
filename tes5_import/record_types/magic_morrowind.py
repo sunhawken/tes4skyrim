@@ -31,7 +31,7 @@ from .magic import (A_ABSORB, A_BOUND_WEAPON, A_CALM, A_CLOAK,
                     A_VALUE_MODIFIER, AV_CARRY_WEIGHT,
                     AV_DAMAGE_RESIST,
                     AV_DETECT_LIFE_RANGE, AV_HEALTH,
-                    AV_INVISIBILITY, AV_MAGICKA, AV_MAGICKA_RATE,
+                    AV_INVISIBILITY, AV_JUMPING_BONUS, AV_MAGICKA, AV_MAGICKA_RATE,
                     AV_MELEE_DAMAGE, AV_NIGHT_EYE, AV_NONE, AV_PARALYSIS,
                     AV_POISON_RESIST, AV_RESIST_DISEASE, AV_RESIST_FIRE,
                     AV_RESIST_FROST, AV_RESIST_MAGIC, AV_RESIST_SHOCK,
@@ -39,7 +39,6 @@ from .magic import (A_ABSORB, A_BOUND_WEAPON, A_CALM, A_CLOAK,
                     AV_WATER_WALKING, DERIVE_AV)
 
 #: Actor values Skyrim has but the Oblivion tables never needed.
-AV_JUMPING_BONUS = 62
 AV_ABSORB_CHANCE = 83
 AV_BLINDNESS = 84
 AV_MOVEMENT_NOISE = 92
@@ -191,6 +190,13 @@ MW_CURES = (69, 70, 71, 100)
 #: Every NATIVE_NONE effect MorrowindRuntime carries: add one via morrowind_runtime.md#adding-a-runtime-effect.
 MW_RUNTIME_EFFECTS = frozenset(MW_TELEPORTS + MW_CURES
                                + (MW_SWIFT_SWIM, MW_LEVITATE, MW_SLOW_FALL, MW_SANCTUARY))
+
+#: Jump: kept on JumpingBonus, and listed for MorrowindRuntime, which raises the jump height by it.
+MW_JUMP = 9
+
+#: Drain and Fortify Skill on Acrobatics (TES3 skill 20, TES4 actor value 26): listed for the jump height too.
+MW_ACROBATICS_EFFECTS = (21, 83)
+MW_ACROBATICS, TES4_ACROBATICS = 20, 26
 
 #: Drain, Damage, Restore, Fortify, Absorb Attribute: script effects MorrowindRuntime sums per attribute.
 MW_ATTRIBUTE_EFFECTS = frozenset((17, 22, 74, 79, 85))

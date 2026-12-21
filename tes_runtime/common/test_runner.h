@@ -2,7 +2,7 @@
 // testing. The one step loop every runtime shares: the case grammar, the steps,
 // the results file and the harness handshake. Each runtime hands over its game
 // side as a TestBackend (MorrowindRuntime: plugin/test_backend.cpp; TESRuntime:
-// tes/test_game.cpp), so a `.mwtest` and a `.tes4test` are the same language.
+// legacy/test_game.cpp), so a `.mwtest` and a `.tes4test` are the same language.
 //
 // Off unless `<envPrefix>CASES` names a case file. Once the player is in the
 // world, every TickTestRunner call gives the runner one step. One JSON line per
@@ -26,7 +26,7 @@ struct TestStep {
     enum class Kind {
         kRun, kWait, kExpect, kTalk, kAsk, kChoose, kBye, kButton, kActivate, kUntil, kPick, kClose,
         kTake, kConsole, kPersuade, kSleep, kWalk, kFollow, kDefend, kPunch, kRest, kSteer, kApproach,
-        kPace, kHear, kUnsaid, kSaid, kUnlisted
+        kPace, kHear, kUnsaid, kSaid, kUnlisted, kSneak, kPress
     };
     Kind kind = Kind::kRun;
     std::string text;   // the script, condition, reference or topic
@@ -116,6 +116,11 @@ struct TestBackend {
     std::string (*cell)() = nullptr;
     // `pace <speed>`: a --fast game's speed from here on; 0 is the default.
     void (*setPace)(float speed) = nullptr;
+    // `sneak`: the player crouches, as a player does to stay unseen. Null (the default): "no sneak hook".
+    void (*sneak)() = nullptr;
+    // `press <ticks> <control>`: the control (a controlmap user event: Forward, Jump...) down this tick, or let go
+    // (`down` false); false when the game has no such control. Null (the default): "no press hook".
+    bool (*press)(const std::string& control, bool down) = nullptr;
     // `defend` and `follow`: the player kills whatever attacks it.
     void (*killPlayerAttackers)() = nullptr;
     // `defend <ally>`: the same, and whatever attacks `ally` too (the player fights beside it).
@@ -144,8 +149,9 @@ struct TestBackend {
 
 void SetTestBackend(const TestBackend& backend);
 
-// Whether TES_TEST_CASES names a case file: the runner has work in this game.
-bool TestCasesRequested();
+// Whether <prefix>CASES names a case file: the runner has work in this game
+// for the backend whose envPrefix that is.
+bool TestCasesRequested(const char* prefix = "TES_TEST_");
 
 // The cases in a case file:
 //   case <name> / actor <id> / run, then script lines / wait <ticks> /
@@ -155,14 +161,16 @@ bool TestCasesRequested();
 //   sign> / close <menu> / take <ref> / console <Skyrim console command> /
 //   persuade <admire|intimidate|taunt|bribe10|bribe100|bribe1000> [until <condition>] /
 //   sleep <hours> / walk <x y z | ref> / steer <x y z> [walk] /
-//   follow <npc> (keeps the player on the NPC's trail; a bare `follow` stops) /
+//   follow <npc> [distance] (keeps the player on the NPC's trail, `distance` back if given; a bare
+//   `follow` stops) /
 //   defend (the player kills whatever attacks it, as `follow` also does, for
 //   the rest of the case) / punch <n> <npc> (up to n bare-fisted punches; a
 //   greeting ends it) / rest <max> <bed | -> <condition> / approach <npc> (the
 //   player is put in front of the NPC, wherever it stands, when out of reach --
 //   NPCs move; never with a follower along) / pace <speed> (a --fast game is
 //   steered to <speed>x real time for the rest of the case) /
-//   hear <ticks> <speaker | any> [text] / end.
+//   hear <ticks> <speaker | any> [text] / press <ticks> <control>[+<control>] (held that many ticks, as keys
+//   held down: Forward, Back, Strafe Left, Strafe Right, Jump) / end.
 //   `#` starts a comment line. Steps run in file order, and an action not
 //   followed by a `wait` settles for 2 ticks (`bye` for 30). `until` fails the
 //   case when its condition does not hold within the ticks; `hear` when the

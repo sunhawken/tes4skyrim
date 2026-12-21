@@ -2,8 +2,8 @@
 
 The SSE "Skyrim - Meshes*.bsa" archives are the only guaranteed source of
 vanilla Skyrim meshes on an SSE-only install, and they ship SSE-optimized
-NIFs (BSTriShape / SSE NiSkinPartition).  pyffi_monkey_patch Patch 8 makes
-pyffi READ those blocks; this module rebuilds them into ordinary LE blocks
+NIFs (BSTriShape / SSE NiSkinPartition).  The read-only SSE layouts in
+``nif_behavior_patches`` read those blocks; this module rebuilds them into ordinary LE blocks
 (NiTriShape + NiTriShapeData + NiSkinData weights) so the rest of the
 pipeline — skin splicing, partition regeneration, LE writing — works
 unchanged.  Output is always written LE (User Version 2 = 83), which the SSE
@@ -19,9 +19,8 @@ import io
 
 import numpy as np
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
+from asset_convert.sources import source_files
 
 _LE_UV2 = 83
 _SSE_UV2 = 100
@@ -33,7 +32,7 @@ def read_nif(source):
     if isinstance(source, (bytes, bytearray)):
         data.read(io.BytesIO(source))
     else:
-        with open(source, 'rb') as f:
+        with source_files.open_binary(source) as f:
             data.read(f)
     sse_to_le(data)
     return data

@@ -74,7 +74,7 @@
   **Morrowind lane 2/2 (runs 20, 21). Morroblivion lane 2/2 (runs 16, 19). Arktwend lane 0/2 -- ACCEPTED by the
   user 11-12 at 190/191 x3 (runs 41-43; the one fail = sohn_home, the test's own long player walk).**
 - Lanes (one instance each, env INSTANCES): (morrowind -> bloodmoon -> tribunal) | (arktwend) | (morroblivion).
-  Morroblivion = how Tamriel Rebuilt starts (morroblivion_main --new-game 3, quiz, tr_telvanni, tr_necrom).
+  Morroblivion = how Tamriel Rebuilt starts (morroblivion_main --new-game 2, quiz, tr_telvanni, tr_necrom).
 - Lane resume: RESUME=folder:case. A fix counts at 3/3 from the checkpoint (repeat_case.py); fail history ~10.
 - Every lane watched by a Monitor on watch_lane.py; test_instance ends a run whose runtime log is quiet 180 s
   ("GAME HUNG", takes a hang dump via crash_capture.snapshot). crash_capture --watch stays attached on both
@@ -281,6 +281,21 @@ arktwend_side 6/6 in every Arktwend run since 13.
   collision_sanity check; 102 meshes rebuilt.
 
 ---------------------------------------------------------------------------------------------------------
+## Unstrafed caster parks with a charged spell (Dagoth Ur) -- FIXED 12-18 on the instance; user's game untested
+- After the fix: 38 releases and 0 parks over 5 combat cycles. iState is 32 (Magic) in state 3. Proof:
+  temp/dagoth_ur_melee/proof. Regressions: MW atronach_flame 26 spell hits, Oblivion wraith 28 hits.
+- Test pitfall: a park at close range came from corpses in the line of fire (path check 0x7f7300, scamp). The trial
+  script now disables its creatures and the bystanders instead of killing them.
+- Status: user report from plain Morrowind.esm. Reproduced on instance 1 (Facility Cavern, startcombat). The left
+  caster stays in state 3 with IsCasting and bAnimationDriven set; no cast, no melee.
+- Proven cause: zero MOVT strafe columns plus the cast pin. The aim check predicts heading along the combat path
+  (180 degrees off), so StartCast never fires. A live patch of the cached strafe speeds released him at once.
+  [caster-strafe-speeds](../commentary/asset_convert_creature.md#caster-strafe-speeds).
+- Fix: a `<base>Magic` MOVT strafing at the forward speeds, with iState on it while IsCasting. It applies to casters
+  without strafe clips: 24 Morrowind folders, 2 in Oblivion, 5 in Nehrim.
+- Refuted (1 test each): right-hand dual cast (LeftHand-only race slots), weapon draw, bMLh_Ready, magic-node angle,
+  IDLE tree, clip timing, and forcing the path check 0x7f7300.
+
 # QUESTS -- MORROWIND LANE (DONE: clean runs 20, 21)
 - ingame 187/187; daedric 24/24 (da_boethiah_build indoors; rest cap fixed a 40-min hang; 11-13 `rest 25x24` --
   ShrineBoethiah counts Day changes > 20, ~30 min of 1-h sleeps -> ~1 min); temple 70/70;

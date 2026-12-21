@@ -89,7 +89,6 @@ import hashlib
 import json
 import math
 import os
-import pickle
 import struct
 import logging
 
@@ -98,6 +97,7 @@ from ..base.navmesh_pins import (apply_hand_edits, build_pins, cell_key, digest,
                                  hand_edits_for)
 from ..base.text_reader import get_int, get_float, get_str, get_formid
 from . import native_loader
+from .geom_cache import cached_build, geom_cache_path, geom_cache_store
 from .lookup_grid import build_navmesh_grid
 from .spawn_nodes import add_spawn_nodes
 from .world import (MAX_PLACEMENT, base_fid, cell_water_z, finite_placement,
@@ -789,30 +789,6 @@ def geom_hash(tag, points, edges, refr_recs, base_model_by_fid, doors,
     return h.hexdigest()
 
 
-#: Most builds one cell's cache file keeps (its newest at the top level, the rest under 'more').
-GEOM_CACHE_BUILDS = 24
-
-
-def _entry_geometry(entry):
-    """(verts, tris, ledges) lists from one stored build."""
-    return ([tuple(v) for v in entry['verts'].tolist()], [tuple(t) for t in entry['tris'].tolist()],
-            [tuple(l) for l in entry.get('ledges', ())])
-
-
-def geom_cache_load(path, want_hash):
-    """(verts, tris, ledges, open lattice or None) of the file's build stored under `want_hash`, or None
-    on any miss/problem.
-    See: docs/commentary/tes5_import_navmesh.md#one-file-every-build
-    """
-    try:
-        with open(path, 'rb') as fh:
-            stored = pickle.load(fh)
-        entry = stored if stored.get('hash') == want_hash else stored.get('more', {}).get(want_hash)
-        return None if entry is None else (*_entry_geometry(entry), entry.get('open'))
-    except Exception:
-        return None
-
-
 def geom_quantize(verts):
     """Verts as the cache stores them: float32, so fresh and cached compare equal.
 
@@ -1005,66 +981,6 @@ def cell_geom_key(rec, land_rec, cell_rec, refr_recs, base_model_by_fid,
                      water_z=open_water_z(cell_rec, is_exterior), flood=((),) if is_exterior else ())
 
 
-def geom_cache_path(geom_cache, cell_fid, pgrd_fid):
-    """Path of one cell's entry in the navmesh geometry cache."""
-    return os.path.join(geom_cache[0], '%08X_%08X.pkl' % (cell_fid, pgrd_fid))
-
-
-def cached_geometry(geom_cache, cell_fid, pgrd_fid):
-    """The stored (verts, tris, ledges) for one cell, ignoring its hash, or None.
-
-    Reads the payload WITHOUT checking the tag-bearing hash, which is what makes
-    an adopt/verify pass able to compare geometry across a tag change.
-    """
-    if not geom_cache:
-        return None
-    try:
-        with open(geom_cache_path(geom_cache, cell_fid, pgrd_fid), 'rb') as fh:
-            return _entry_geometry(pickle.load(fh))
-    except Exception:
-        return None
-
-
-def _older_builds(path, geom_key, tag) -> dict:
-    """{hash: build} the file at `path` already holds besides `geom_key` under cache tag `tag`, newest
-    last, capped; none when it was written under another tag."""
-    try:
-        with open(path, 'rb') as fh:
-            stored = pickle.load(fh)
-    except Exception:
-        return {}
-    if stored.get('tag') != tag:
-        return {}
-    more = dict(stored.get('more') or {})
-    top = stored.get('hash')
-    if top:
-        more.pop(top, None)
-        more[top] = {k: stored[k] for k in ('verts', 'tris', 'ledges', 'open') if k in stored}
-    more.pop(geom_key, None)
-    return dict(list(more.items())[-(GEOM_CACHE_BUILDS - 1):])
-
-
-def geom_cache_store(path, geom_key, verts, tris, ledges=(), tag='', opened=None):
-    """Write one build of a cell (and its open lattice, `opened`) to its cache file under its hash,
-    keeping the cell's other builds made under the same cache `tag`.
-    See: docs/commentary/tes5_import_navmesh.md#one-file-every-build
-    """
-    import numpy as np
-    try:
-        blob = {'hash': geom_key, 'tag': tag, 'verts': np.asarray(verts, dtype=np.float32),
-                'tris': np.asarray(tris, dtype=np.int32), 'ledges': [tuple(l) for l in (ledges or ())],
-                'open': opened}
-        more = _older_builds(path, geom_key, tag)
-        if more:
-            blob['more'] = more
-        tmp = path + '.tmp%d' % os.getpid()
-        with open(tmp, 'wb') as fh:
-            pickle.dump(blob, fh, pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp, path)
-    except Exception:
-        pass                      # a failed cache write must never fail the cell
-
-
 def _cell_frame(rec, cell_rec):
     """(cell_fid, wrld_fid, grid_x, grid_y, water_z) for one PGRD's cell.
 
@@ -1101,13 +1017,15 @@ def _cell_geometry(rec, cell_fid, points, edges, origin_x, origin_y,
     water_z = open_water_z(cell_rec, is_exterior)
     first = hashlib.sha1(repr((points, edges)).encode()).hexdigest() if opens is not None else None
     if geom_cache is not None and flood_out is None:
-        geom_key = geom_hash(geom_cache[1], points, edges, refr_recs,
-                             base_model_by_fid, doors,
+        def key_for(tag):
+            """This build's cache hash under cache `tag`."""
+            return geom_hash(tag, points, edges, refr_recs, base_model_by_fid, doors,
                              land_rec if is_exterior else None,
                              origin_x, origin_y, pin_digest=pin_digest, water_z=water_z, flood=flood)
+        geom_key = key_for(geom_cache[1])
         cache_path = geom_cache_path(geom_cache, cell_fid,
                                      get_formid(rec, 'FormID'))
-        cached = geom_cache_load(cache_path, geom_key)
+        cached = cached_build(cache_path, geom_cache, key_for)
         if cached is not None:
             verts3d, tris, ledges, opened = cached
             if opens is not None:

@@ -106,7 +106,7 @@ Measured on the 2026-11-19 imports (`tools/dialog/voice_audit.py`, before -> aft
 - **Identity (GetIsID) injection must not narrow an already-scoped INFO (2026-07-11)**: the GetIsID OR-chain injected into conditionless conversation INFOs must be skipped when the INFO already states its own audience — `has_audience_condition()` = any of GetInCell(67)/GetIsClass(68)/GetIsRace(69)/GetInFaction(71)/GetIsID(72)/GetFactionRank(73). (GetIsSex(70) does NOT count — male/female is not an audience.) Bolting a sibling-derived GetIsID chain onto a `GetInCell(Anvil)`-gated city topic stripped it from most Anvil NPCs.
 - **Voice prefix must use the EDID actually written to the record (2026-07-11)**: the engine builds the voice path from the DIAL record's OWN EditorID, so the voicemap must be keyed on the post-split EditorID (`GREETING_<quest>`), not the pre-split `GREETING`. Passing the original EDID made every greeting silent (files named `ms47_greeting_…` while the engine looked for `ms47_greeting_0101f426_…`). Verify with: recompute `voice_file_prefix(questEDID, dialEDID)` from the built ESM for every INFO and diff against `<esm>.voicemap.txt` — must be 0 mismatches.
 - **NPC→VTYP mapping**: Built from NPC_+CREA records using TES4_RACE_FID_TO_EDID → VOICE_TYPE_MAP[(race_edid, gender)]. 3396 NPCs mapped to 27 voice types. ALL speakable NPCs (including CREA→NPC_) MUST have VTCK.
-- **TES4-only condition functions dropped**: GetDisposition(76), GetVampire(40), IsYielding(104), IsPlayerInJail(171), GetPCInfamy(251) — these would always fail in TES5 and block valid dialogue.
+- **TES4-only condition functions dropped**: GetDisposition(76), GetVampire(40), IsYielding(104), GetPCInfamy(251) — these would always fail in TES5 and block valid dialogue. IsPlayerInJail(171) is not dropped: it becomes the player's GetDaysInJail against 0 ([conditions](tes5_import_conditions.md#is-player-in-jail)).
 - **Legacy variable reads TRANSLATED, not preserved (2026-07-15)**: TES4 `GetScriptVariable(53)` / `GetQuestVariable(79)` still exist at those indices in TES5 but read the DEAD legacy VM — vanilla Skyrim uses them ZERO times; a condition emitted against them can never pass (this is what broke Owyn's Battle-Raiment check: refusal line `GetScriptVariable(ICArenaMatchGateRef, WearingArmor)==0` "passed" while every `==1` accept line never did, and Kud-Ei's recommendation greetings `GetQuestVariable(MG03Illusion, 1)`). The live equivalents are `GetVMScriptVariable(630)` / `GetVMQuestVariable(629)` whose variable NAME travels in a **CIS2 subrecord right after the CTDA** as `::<name>_var` (the auto-property backing variable). `convert_ctda_list_with_strings` translates BOTH (var-index→name via `build_script_var_map`, which indexes refs AND QUSTs); `convert_INFO` and `quest_dialog_ctdas` now use it (packages already did). 53/79 are in `_FUNC_DROP` so any path that cannot emit CIS2 drops rather than emits a never-true condition. The CIS2 name must be built with `_safe_property_name` so converter renames (reserved words, `temp`→`Temp`) still match. Function 79 is GetQuestVariable (NOT GetIsPlayerBirthsign — that's function 224).
 - **Papyrus `Conditional` flags are REQUIRED for the whole ::var_var system (2026-07-15)**: GetVMScriptVariable/GetVMQuestVariable (and CK cond-var lookups) only see variables compiled with the CONDITIONAL user flag, which needs `Conditional` on BOTH the ScriptName line and the `Auto` property (value types only). `script_convert/converter.py` now emits both on every converted script with Int/Float/Bool variables (incl. the ObjectReference→Int usage-based retype path). Without this the CK warns "Unable to find variable ::X_var on any VM scripts for form ..." (the packageVAR class of CK_WARNINGS) and every translated var condition is dead. Verified: external/papyrus-compiler supports the keyword; pex dump shows the `conditional` user flag on object + `::X_var`.
 - **RACE condition params must be translated to Skyrim races (2026-07-15)**: RACE is never imported, so the generic remap left `GetIsRace(69)`/`GetPCIsRace(130)` (ptRace at the SAME index in both games) pointing at nonexistent forms — 2,650 INFO conditions dangling = the CK's "Unable to find Function Info TESForm (010224FD)..." warning class (0x224FD = Nord RACE) and race-flavored lines that never fire. `convert_ctda` now maps the param via TES4_RACE_FID_TO_EDID + RACE_MAP (the same map convert_NPC_ uses for RNAM, so GetIsRace(speaker) keeps matching converted actors); unmappable race → condition dropped.
@@ -294,8 +294,11 @@ have been on that channel. Do not attempt to fix this by writing GMSTs.
 condition: of its 5,287 HELO INFOs, **267 test `IsInDialogueWithPlayer == 1`** (11 test `== 0`; census
 temp/run59/helo_census.py), so they play only when the speaker is in dialogue with the player -- activation or a
 force-greet. Every INFO the converter takes from a TES4 `GREETING` topic now gets that condition
-(`converter.in_dialogue_gate`, `groups._group_bark_infos` marks them, `_convert_topic_infos` adds it); `HELLO` lines,
-Oblivion's real ambient channel, are untouched. Found by Baurus repeating his stage-86 greeting "We've failed..."
+(`converter.in_dialogue_gate`, `groups._group_bark_infos` marks them, `_convert_topic_infos` adds it). `HELLO` lines,
+Oblivion's and Fallout's real ambient channel, get the opposite, `IsInDialogueWithPlayer == 0` (2026-12-04): sharing
+the Hello channel, a bark could otherwise OPEN a conversation, which the source games never do -- Fallout 3's Gob
+answered activation with his bark "S'matter? Never seen a Ghoul before?" instead of his first-meeting greeting
+(fallout_quest_runs.md fo3-62). Lines changed: Oblivion 1,893, Fallout 3 2,338, New Vegas 1,074. Found by Baurus repeating his stage-86 greeting "We've failed..."
 seven times aloud (a choice greeting has reset 0 since 39e), while the harness waited for him to stop speaking.
 Test: `test_a_greeting_line_plays_only_when_talked_to`. What follows is the original analysis.
 
@@ -703,6 +706,7 @@ never dropped a line (29t), so the trace changes the timing it would have shown.
 The same runs found the lifted stage advance guarded `GetStage() < N` where the quest already
 stood past N ([script_convert.md](script_convert.md#stage-advances-survive)).
 
+
 ---
 
 ## The NPC-to-NPC conversation scheduler
@@ -1109,6 +1113,9 @@ dialogue, not a general minigame. Converting them produces topics that can never
 fire. This is the one family where dropping is clearly right — and it is cheap,
 being 0.7% of INFOs.
 
+The wheel is replaced by Morrowind's persuasion, which every converted game uses:
+[morrowind_runtime.md](morrowind_runtime.md#persuasion-in-skyrims-dialogue).
+
 ## 4. Reply-only topics — 1,955 topics
 <a id="4-reply-only-topics-1955"></a>
 
@@ -1398,7 +1405,14 @@ not degraded -- get the traceback before theorising.
 - **The REFR is a CLONE of the emitter's own**, with `NAME` repointed at the new
   TACT. That carries cell, position and rotation across without re-deriving any
   of it; `_CLONE_DROP_PREFIXES` strips what must not be inherited (teleports,
-  ownership, locks, enable-parents, scale, counts). Flag 1024 is Persistent.
+  ownership, locks, enable-parents, scale, counts, and a carrier's own `Papyrus.*`
+  script keys and `ScriptMoved`: a clone of Redguard's START scene carrier ran the
+  scene's script a second time). Flag 1024 is Persistent.
+- **An export may declare its call sites on the topic** (`SpeakAs[k]=emitter|voice|in_head`
+  on the DIAL, `_declared_sites`) when no TES4 script text holds them: Redguard's
+  translated Papyrus says Cyrus's lines that way, its emitter being the carrier
+  whose script says the line. The script's property names the scene as
+  `SpeakAs:<emitter>|<voice>|<topic>` (`object_scripts._authored_form`).
 - **An actor with no voice type is skipped.** There is no folder to read voice
   files from, so the speaker would be as silent as the marker it replaces.
 - **Order matters:** it appends REFRs to `by_type`, so it must run BEFORE the
@@ -1721,6 +1735,57 @@ makes the target reachable regardless of its added state, and once taken it stay
 known. Speaking a line of topic T already requires T unlocked, so self-reveals
 are meaningless and would only bloat the fragment count.
 
+### <a id="fallout-top-level-topics"></a>Fallout Top-level topics are listed by their own conditions
+
+Fallout 3 and New Vegas do not use Oblivion's AddTopic model for most topics: DIAL DATA has a second
+byte, Flags (xEdit `wbDefinitionsFO3.pas`: bit 0 Rumors, bit 1 Top-level), and a Top-level topic is in
+the menu whenever one of its lines' conditions passes. Fallout3.esm: 844 of 4,285 Type-0 topics and 2 of
+1,070 Conversation topics are Top-level. The exporter dropped the byte, so the import treated them as
+Oblivion topics: a Top-level topic that is also some line's choice (MegTownFatherChoice "I'm looking for
+my father ...") became a choice-only branch, and one in an AddTopic list got an unlock gate. Run
+fo3 r1: Jericho said his greeting and no Dialogue Menu opened, because he had no top-level topic at all.
+
+The exporter now writes `DATA.Flags` for a two-byte DIAL DATA (Oblivion's is one byte, so its export is
+unchanged). `is_authored_top_level` puts such a topic in the plan's `listed` set (with script AddTopic
+targets): never gated, never unreachable, always a top-level branch. Measured on Fallout3.esm: 0 FormIDs
+moved, 0 records added, 13 unlock globals gone, 677 DLBRs changed. In game (fo3 r3): Walter's menu now lists
+the Megaton topics ("What do you do around here?" ...), which it did not before.
+
+### <a id="a-line-unlocks-at-its-start"></a>Unlocks stay in OnEnd (moving them to OnBegin was reverted)
+
+**REVERTED, 11-28.** The move below changed 5,809 INFO fragments. It broke the
+verified main quest: mq05_phintias stopped in mq_final5 because the answer to "I
+need volumes 3 and 4." listed "Gwinas" while its three responses still played.
+The next topic, clicked mid-line, was lost, so stage 60 never came. A line's
+reveals stay in its OnEnd fragment, each `TES4Polyfill.AddTopic` in turn.
+
+**REMOVED, 11-30: setting the gates first in OnEnd** (5,812 INFO fragments). It did
+not cure the case it was built for; the variable write the topic tests did
+(script_convert.md#choice-gate-writes-run-at-begin). Without it se02_jayred_lead passed
+6 of 6, mq05_phintias .. mq05_gwinas 3 of 3, and a new-game main quest 94 of 95
+(the one stop is not a topic). What it had measured, on instance 3
+(temp/si/jayred, se02_jayred_lead from its checkpoint, Jayred's fragment traced on
+the instance only):
+
+- plain: the unlock landed 0.27, 0.94 and 0.32 s after OnEnd began, and the case
+  passed 3 of 3;
+- the same fragment with 2 s added before its unlocks: they landed 2.5, 3.6 and
+  2.6 s after, and the case failed 3 of 3, with the full run's topic list.
+
+So Skyrim fills the list once, shortly after the line, and an unlock that misses
+it is gone until the next conversation. The time went on the unlocks themselves:
+each `TES4Polyfill.AddTopic` sets its global and then sends a mod event, three in
+a row for Jayred.
+
+What the reverted change did: a line's own reveals (`TES4Polyfill.AddTopic` on
+its unlock globals) ran in its OnBegin fragment, not OnEnd. Skyrim builds the open conversation's topic list as
+the line ends, before a late OnEnd runs. With the unlocks in OnEnd, the topic a
+line adds was missing until the next conversation. Oblivion lists it at once.
+Seen at SE02: Jayred's Gatekeeper answer (INFO 0008E4C8) adds "Gardens of Flesh
+and Bone". In full run full1 the topic was not listed after both lines were
+heard, although its global read 1 a moment later. Run 51a showed the same race
+for choice-tested writes (script_convert.md#choice-gate-writes-run-at-begin).
+
 ### Bark-revealed topics are not gated
 
 A GREETING/HELLO revealer fires the moment the player contacts the NPC, so in
@@ -1853,6 +1918,63 @@ the "reveals unlock globals?" and "opens a service menu?" questions that
 `info_needs_fragment` otherwise looks up in its maps, so they are handed over as
 single-entry maps rather than recomputed.
 
+## <a id="scripted-greetings"></a>A script's `Say Greeting` says its speaker's quest's greeting
+
+**Code:** `tes5_import/dialogue/scripted_greetings.py`, `script_convert/say_greeting.py`,
+`TES4Polyfill.SayGreeting`, `pipeline_finalize._patch_late_bindings`
+
+`Say Greeting` / `SayTo <target> Greeting` speaks the speaker's best GREETING line from any quest. Converted,
+GREETING is one topic per quest ([bark split](#bark-topic-ids)), and the scripts' `GREETING` property bound the
+source topic's FormID, which is ONE quest's share: FO3's MQ05 intercoms (`MQ05IntercomPumpRef.SayTo Player
+Greeting`, speaker base `MQ05Intercom01`) said from quest 010A0C29's 5 lines, never MQ05's "Great work on the
+pumps" (0001E859, GetIsID the intercom, MQ05 30), and MQ05 stopped at 30 (fo3 r55). The lines' talked-to gate
+(`IsInDialogueWithPlayer == 1`, [problem 1](#problem-1-greeting-lines-are)) would have refused them as well.
+
+Now the call says `TES4Greeting_<Quest>`: the GREETING topic of the quest owning the speaker's GetIsID lines,
+the calling script's own quest when it owns some, else the highest-priority one (`GreetingIndex.quest_for`).
+That topic exists only after Phase 5, so the property holds the quest's own FormID until
+`patch_scripted_greetings` rebinds it in the written records. The speaker's lines take `IsInDialogueWithPlayer
+== 1 OR TES4ScriptedGreeting == 1`, and `SayGreeting` holds that global at 1 for half a second around its Say.
+FO3 callers: MQ05 x3 (intercoms, all MQ05), MS01QuestScript x8 (the Megaton kids, MS01 / MS01Fin /
+DialogueBigtown, MS01 its own); import: 4 rebinds, +1 GLOB, 84 INFOs gated, 0 FormIDs moved. FNV: 25 rebinds,
+placed refs in CELL groups included (Lucky 38 elevator ACHRs). Limit: only the plugin's own lines are indexed (a
+master's speaker is not).
+
+A line only talking activators say gets no talked-to gate at all (`greeting_gate`). Measured on the kept fo3 r64
+game: activating MQ05Intercom1 at MQ05 65 opened the Dialogue Menu on its top-level topics with no greeting
+said, while `IsInDialogueWithPlayer` read 1 once the menu was open and every other condition of its stage-65
+line (0007C250, sets 70) passed; with `TES4ScriptedGreeting` set to 1 the same activation said the line and set
+70. The engine picks an activator's greeting before the activator counts as in dialogue, and an activator never
+barks a hello, so the gate only refused it.
+
+## <a id="goodbye-after-a-menu-less-greeting"></a>A greeting with no menu ends in its quest's Goodbye line
+
+**Code:** `tes5_import/dialogue/goodbye_fallback.py`, `groups._build_bark_pass`, `script_convert/pipeline._info_fragment_psc`
+
+Oblivion, Fallout 3 and New Vegas always opened the dialogue menu, so leaving any
+conversation spoke a GOODBYE line and ran its result. Skyrim opens the Dialogue
+Menu only when the speaker has a topic to offer; with none, the greeting is
+spoken alone and no Goodbye (GBYE) line follows. Fallout 3's CG03 stalls on
+this: at stage 6 Dad force-greets ("Go on, now. You've got a G.O.A.T. to take.",
+GREETING 0001CE21) with no topics, and stage 10 is set only by his GOODBYE line
+"Take care, son..." (0001CE14 / 0001CE9E, `SetStage CG03 10`), so a player is stuck.
+
+The port: a GREETING line of a quest whose GOODBYE lines run a result gets a
+`Topic` property `TES4Goodbye_<quest>` bound to that quest's GBYE topic, and its
+OnEnd fragment says that topic when no Dialogue Menu is open (a greeting inside
+an open menu leaves the Goodbye to the engine, which says it on exit). A greeting
+flagged Goodbye ends the conversation itself and gets none. The plan entry rides
+in `info_reveals`, so the importer and the script stage agree on which lines get
+a fragment ([one decision function](#info-fragment-emission)). The bark pass
+assigns every bark topic's FormID before emitting any group, so a greeting can
+name a Goodbye topic emitted after it.
+
+Census (lines gaining the fallback): Fallout 3 165 greetings in 9 quests (CG02,
+CG03, CG04, MQ07, MQ09, MS01, MS14, MS15, DialogueRepublicDave); New Vegas 118
+in 7; Oblivion 145 in 10 (Generic, SEConversations, MS14, MQ04, Charactergen,
+MS38, MQ16, TG03Elven, TG10Boots, MS91); Nehrim 0. Not covered: a force greet on
+a non-GREETING topic, and a Goodbye line of a different quest than the greeting's.
+
 ## <a id="barter-training-services"></a>Barter and training services
 
 **Code:** `tes5_import/record_types/actor_common.py` (`create_trainer_records`,
@@ -1936,6 +2058,43 @@ player cannot answer).
 
 Choices into a zero-INFO topic are dropped as well. Those topics are never
 emitted (`EMPTY_DIAL_FIDS`) and Oblivion never showed them either.
+
+<a id="unemitted-topic-choices"></a>
+**A plugin with masters also drops choices into topics it never emits**
+(`UNEMITTED_DIAL_FIDS`, filled by `groups.register_unemitted_topics` before the
+nested overrides convert): its own topics `should_skip_dial` drops, and topics a
+converted master owns but never emitted (`MasterIndex.owns` and not in the
+index; an override of one has no base, so this plugin cannot emit it either).
+Most of a dependent plugin's new INFOs sit under a MASTER's topic and convert in
+the nested pass, which the groups-only `_strip_dead_tclt` never reaches. The say
+map is filled from the whole plugin first, or `is_npc_to_npc_conversation`
+fails safe and keeps every Type-1 topic. A dangling TCLT loops the engine's load
+forever ([why](tes5_import_override.md#unresolvable-list-entry-loops)): Better
+Cities Resources.esm had 445 on 80 INFOs (Oblivion's `TRANSITION`,
+`AnswerNegative` family and its own NPC-to-NPC `BANSkingradNPCRumourResponse`),
+0 after. Masterless plugins are unchanged. Test:
+`tests/test_dialog.py::TestINFO::test_tclt_drops_choices_into_topics_the_master_never_emitted`.
+
+<a id="fallout-greeting-choices"></a>
+**Fallout greetings keep their choices.** A Fallout line's choices replace the topic list, as a Skyrim TCLT
+does (Moira Brown's first greeting lists only her three replies, in FO3 and converted). So a Fallout source
+promotes no greeting choice (`_scan_bark_choice_links` is given no INFOs): the choice stays a TCLT on the
+greeting and its topic a Normal branch. Promoted, a choice inherited the greeting's timing gate, which the
+greeting's own Begin script can close at once: Sarah Lyons's MQ01 greeting (000228A0, `GetStage MQ01 < 60`, Begin
+`setstage MQ01 60`) listed none of her three replies (headless fo3 r10-r13).
+
+That alone was not enough (r14: the TCLT was on her line, the menu still showed only her top-level topics).
+Skyrim rechecks the said line's own conditions when it lists the line's choices, and Sarah's Begin script had
+already made `GetStage MQ01 < 60` false. A scratch copy of the plugin with only that one condition loosened
+listed the replies (fo3 r16), so the write now waits for the line's End
+([own-gate writes](script_convert.md#own-gate-writes-wait-for-the-end)).
+
+Reverted: a Fallout greeting with choices also made the quest's Blocking lead topic for its force greets (as
+a Follow Up does), on the theory that a Hello line said by a force greet drops its choices. The theory was
+wrong. A Hello force greet keeps its choices: Amata's CG02 party greeting and Lucas Simms's MS11 welcome both
+list theirs. And the lead topic broke CG02. Amata's and Butch's force greets opened a conversation in which no
+line was ever spoken (fo3 v1/v3). The same plugin, with only their packages pointed back at the Hello topic,
+spoke them (v2). The code was removed.
 
 **A bark keeps a choice only into a topic with no top-level branch**
 (`_menu_topic_fids` in `groups.py`). A Skyrim TCLT *replaces* the topic list:
@@ -2038,3 +2197,363 @@ first spoken, and 9 of these lines in Oblivion.esm give items (keys, SE39LLRewar
 notes `TES4_firstSay` (the global still 0) before moving the global, and the result (both its Begin
 part and its End part) runs only when it is set (`script_convert/pipeline.py` `_first_say_only`). A
 line that is part of a polled conversation (it has a sequence gate) is left as it was.
+
+## <a id="fallout-prompts"></a>FO3/FNV prompts: the player's line is the INFO's RNAM
+
+**Code:** `falloutnv._emit_info_deltas` (export), `converter._info_prompt` (import).
+
+A FO3/FNV INFO carries RNAM, the Prompt (xEdit `wbStringKC(RNAM, 'Prompt')`):
+the line the player picks, shown in place of the topic's own text. The GECK
+leaves a topic's FULL at its EditorID when its responses carry prompts, so
+1,736 of Fallout 3's 6,381 topics have FULL equal to their EditorID. Until
+2026-11-29 the export never read RNAM, and the dialogue menu showed those
+EditorIDs (Michael Masters's greeting in Warrington Station offered
+`WarringtonGreetingChoiceGood`). Skyrim's INFO has the same field, written
+after the conditions and before the speaker, so the prompt converts as is.
+
+## <a id="fallout-follow-ups"></a>FO3/FNV Follow Up lines continue unasked
+
+**Code:** `tes5_import/dialogue/follow_ups_falloutnv.py`, `converter.convert_INFO` (`follow_up`),
+`groups._emit_bark_group`, `packages/converter.patch_forcegreet_topics`; export `dialog_misc.export_INFO`
+(`FollowUp[i]`)
+
+A FO3/FNV INFO's Follow Up list (TCFU, xEdit "Follow Up", INFO FormIDs) names the lines its speaker
+goes on with, the first whose conditions pass, with no player choice. The exporter never wrote it,
+so a chain stopped after its first line: New Vegas's Doc Mitchell said "Here. These are yours." and
+the conversation closed, although his Pip-Boy line, the vault suit line (one INFO per sex, with the
+three answers) and "talk to Sunny Smiles" (whose End script lets the player out and starts the timer
+that ends VCG01) all follow up from it (nv-18). Skyrim links topics, not INFOs, and continues a line
+unasked with ENAM Invisible Continue (0x40) and one TCLT. As the ThyMrMan fork does, each INFO with
+follow-ups gets a hidden CUST topic `TES4FollowUp_<source INFO>` (owned by the follow-ups' quest,
+its own non-top-level branch) holding shared copies (DNAM) of exactly its follow-ups, in order,
+without Say Once; each copy keeps its target's conditions, fragment and own follow-up link.
+
+A Hello line cannot continue (the fork measured Doc stop after the greeting), and a force greet
+opens Hello. So a quest greeting with a line that has follow-ups is also copied, EVERY line in its
+order, into a Blocking topic `<greeting>_Lead` (said instead of Hello), and a force greet of that
+quest whose package runs on an NPC those lines name (GetIsID) opens the Lead topic. Copying only the
+leading lines was wrong (nv-18): Doc's farewell then outranked his earlier psych-test greeting at
+stage 80, since a Blocking topic beats the greeting the original order would pick. The fork's wider
+layout (greetings with choices also Blocking, resume topics for a chain left mid-line) is not
+ported; it reworks Oblivion's greetings too, which pass today.
+
+## <a id="fallout-package-topics"></a>FO3/FNV package topics count as script-spoken
+
+**Code:** `tes5_import/packages/scripts_falloutnv.package_texts`, read by
+`dialogue/say_topics.collect_script_texts` and `script_convert/pipeline.scan_say_topics`
+
+A Type-1 (Conversation) topic no script speaks is dropped as NPC-to-NPC chatter
+(`is_npc_to_npc_conversation`). FO3/FNV packages speak topics too: a section's Topic, and a Dialogue
+package's PKDD topic. Fallout 3's tutorial plays most of its talk that way (CG02IntercomConv,
+CG03DadConversation, CG04InterrogationScene ...), and every one of those topics was missing from the
+output. As the ThyMrMan fork does, each package contributes its section scripts plus a `Say <topic>`
+per section topic and a `SayTo <target> <topic>` for its Dialogue topic to the call-site scans.
+Census (temp census, export/): Fallout 3 has 96 Dialogue packages with a topic, 92 of them on
+Type-1 topics; New Vegas 150, 15.
+
+### <a id="package-spoken-topics-keep-their-target"></a>Package-spoken topics keep their target tests
+
+**Code:** `say_topics.build_say_topic_dispositions` (`PACKAGE_TARGET`).
+
+The Say-topic dispositions exist because a Papyrus `Say` has no listener, so a
+script-spoken topic's RunOn=Target tests are retargeted or dropped. A Dialogue
+package's `SayTo <target> <topic>` is different: it becomes Skyrim's Say package
+(or a scene), whose Target input IS the listener. Letting those lines vote made
+HELLO in Fallout 3 a mixed-target, engine-fired topic, which drops identity
+tests on the target: Butch's "So what do you think we should call our gang?"
+(INFO 0005AD38, GetIsID CG02WallyMack run on the target) lost its listener and
+Butch said it to anyone, every few seconds through the whole CG02 party (test
+runs 18 and 19). Package Dialogue topics now only mark a topic spoken (it
+survives the NPC-to-NPC drop); script call sites alone decide how its target
+tests convert, and a topic no script speaks keeps them as authored. Package
+section scripts (OnBegin/OnEnd `Say`, no listener) still vote.
+
+## <a id="fallout-conversation-scenes"></a>Fallout conversation packages play as scenes
+
+Ported from the ThyMrMan fork (commit 85b0baf0a, its Fallout 3 tutorial play-test); the measurements
+below are the fork's, from its play-tests.
+
+**Code:** `tes5_import/dialogue/conversation_scenes_falloutnv.py` (plan, walk,
+build), `packages/conversations_falloutnv.py` (the package side),
+`dialogue/scenes.py` (the SCEN packer, shared with speak-as),
+`script_convert/static_scripts/TES4_ConversationStart.psc`.
+
+A FO3/FNV Dialogue package set to Conversation walks its actor to the target
+and runs an NPC-to-NPC conversation (GECK wiki, Dialogue Package): the
+package's topic, then each line's Choice topic, speakers alternating by the
+line's NextSpeaker, until no line follows. The package stays current until the
+conversation ends (Must Complete). It had been converted to Skyrim's Say
+template, which travels to its location, says one topic and ends: CG02's
+intercom conversation (Dad "Jonas?" sets 36, Jonas through the intercom "Hey
+doc", Dad's Goodbye "Thanks. I'll send him right down." sets 38) never ran and
+the tutorial stopped at stage 35. A Say package also stands a seated actor up,
+which is why Butch leaves his chair (his chat packages have no topic, so they
+are not planned here).
+
+- **Planned before packages convert** (`plan_conversations`): a Conversation
+  package aimed at a reference other than the player, with its own topic (not
+  GREETING/HELLO), no source scripts, owned by a quest through the package
+  plan, with one runner and a target that gets an alias. The chain is walked
+  statically; a line's speaker is checked against the role's identities (the
+  speaker's base; the target's base plus every actor a talking activator base
+  speaks as). A step keeps only the lines linked from the previous topic when
+  it has any (GECK Conversation Tab: a Goodbye info names the topic it follows
+  in Link From); without that, CG02's last step took 36 generic Goodbye lines
+  and Dad's generic goodbye beat "I'll send him right down". A chain that
+  branches (two Choice topics) or loops is not planned. A step's topic is keyed
+  on the package, the previous topic, the topic and the role, since a chain
+  can return to its first topic (MQ05, CG03). Of the candidates (a topic set),
+  Fallout3.esm plans 9 and skips 30 (no linear chain), 23 (no quest cast) and
+  13 (the package has scripts); FalloutNV.esm skips 32 (no cast) and 1.
+- **The package** becomes HoldPosition where the speaker stands, without Must
+  Complete, and its OnBegin fragment (`TES4_ConversationStart`, the scene as
+  its one property) starts the scene unless it is already playing.
+- **The scene** (on the package's quest, casting the speaker's and target's
+  aliases) follows vanilla's FreeformKarthwastenAScene: phase 0 runs a Travel
+  package to within the package's activate distance of the target, so the
+  lines wait for arrival as the source did; the same package spans the
+  dialogue phases to keep the speaker there (289 vanilla scenes run a package
+  across their dialogue phases); one phase per line, the speaker head-tracking
+  the other alias. Actor behavior 0x1A pauses the scene if the player talks to
+  one of them.
+- **Each step's lines** are shared copies in a Scene topic of the quest, so the
+  voice and the line's result fragment (the stage sets) carry over. Listener
+  tests (a run-on-target GetIsID or talking-as IsInList) are dropped: a scene
+  line is said to no one. A line a talking activator says names the actor it
+  speaks as for Speaker (`ANAM`), the speak-as rule for a non-actor in a scene.
+- **The originals pass while their scene plays**
+  (`conversations_falloutnv.while_scene_plays`). A shared copy plays only
+  while its original passes ([greeting choices](#greeting-choices-block)).
+  In game the intercom scene said "Jonas?" (its original, in the
+  Say-driven `CG02IntercomConv`, had no listener test) and Jonas's "Hey doc",
+  then ended with no line at step 3: the originals of "Thanks. I'll send him
+  right down." sit in the shared GOODBYE topic and still asked `GetIsID(target)
+  == CG02Jonas OR IsInList(target, TES4TalkingAs_CG02Jonas)`, which no scene
+  target meets. Stage 38 never came, Dad's package restarted the scene, and
+  "Jonas?" looped every ~7 s. Each listener OR group on a line a planned scene
+  copies now also ends `OR IsScenePlaying(<that scene>) == 1`, so the original
+  stays shut to the player's own talks with Dad but passes during the scene.
+  That alone did not play step 3 (two runs, same loop), while the other 66
+  scene lines, whose originals sit in `CUST` topics, played. Vanilla holds
+  every scene line's original in a Shared Info topic (727 of 727 shared lines
+  in Skyrim.esm's 9,204 scene INFOs; 5 carry Goodbye, 8 test the target). So
+  a non-greeting bark group (here CG02's GOODBYE) holding a line a scene copies
+  is laid out as greetings are (`greeting_choices.scene_held`): the originals
+  stay in an `IDAT` topic keeping the group's FormID and EditorID, and the
+  group's lines are said from shared copies in `<group>_Said`.
+- <a id="scene-originals-are-shared-info"></a>**A player topic a scene copies
+  is held the same way** (`conversation_held`). The "other 66 lines played"
+  reading above was wrong: measured live (2026-11-27, FO3 CG03), the engine
+  resolves an INFO's DNAM (`TESTopicInfo` +0x28, set on vanilla copies) only
+  when the original sits in a Shared Info topic. Every copy of a `CUST`
+  original had +0x28 null, so its DialogueItem had no response and the scene's
+  dialogue action (`BGSSceneActionDialogue` update 0x3a48d0 -> line start
+  0x6d71e0) ended at once with nothing said; CG03's Tunnel Snakes scene ran all
+  four lines in under 0.4 s and restarted three times a second, and stage 25
+  never came. CG02's step-3 copies (originals held in `IDAT`) resolve. The
+  engine's line pick (0x3e8280) did return the copy, and line conditions,
+  reach, head-tracking and face-target were all ruled out by A/B. Now the
+  originals move to an `IDAT` topic that takes the topic's EditorID (voice
+  paths unchanged), and the player topic keeps its FormID, branch and choice
+  links, renamed `<EditorID>_Said`, said from shared copies. No FormID moves:
+  the originals keep theirs; the Shared Info DIAL and the copies are new.
+- **A played conversation is not replayed** (`conversation_guard`). With step
+  3 playing, stage 38 was set, and then Dad said "Jonas?" and his goodbye every
+  ~4 s until the player spoke to him. The source package only asks
+  `GetStage CG02 >= 35`; in FO3 his higher `CG02DadTellPlayerTimeToGo`
+  (`>= 36`) outranked it for good, but converted that is a force greet, which
+  Skyrim retires once its talk starts, so the conversation package won again
+  and restarted the scene. A scene-played package now also asks
+  `GetStageDone == 0` for the stages its last stage-setting step sets
+  (CG02 38).
+
+- <a id="conversation-scene-ends-after-its-last-line"></a>**A conversation scene ends
+  after its last line.** A phase ends when every action ending in it is done, and a
+  package action is done only when its package reaches Done (CK wiki, Scenes). The
+  speaker's stand package (travel to the listener, or sit in the place) ran from
+  phase 1 to the last line's phase, so the scene could end only once that package
+  finished. In FO3 CG03 (2026-11-27) all four Tunnel Snakes lines played, Butch
+  walked off to class, Amata's "within 50 of Butch" travel never finished, and the
+  scene held her for good: at stage 55 she stood in the classroom doorway, ignored
+  `evp`, `resetai`, a free desk and a direct activation of it, so the G.O.A.T. (60,
+  every pupil seated) never started; stopping the package host quest freed her. A
+  Fallout conversation package completes when its talk ends, so the stand action
+  now ends in one extra closing phase whose completion test already holds
+  (`scenes.released`, `GetDistance(listener) >= 0` on the speaker): the speaker is
+  held through every line and released right after the last.
+- <a id="conversation-listener-holds"></a>**An actor listener is held too.** In Fallout
+  both people in a conversation are in dialogue until it ends, so neither runs a
+  package; a Skyrim scene actor with only dialogue actions keeps running its own.
+  In FO3 MQ06 (fo3 m6_7, 2026-12-05) Elder Lyons's `MQ06ElderTalktoLi` started
+  (LiConv 1), which ended Li's escort (`LiConv == 0`); her next package walked her
+  into the lab and the talk stopped after its first line. The target now gets a
+  HoldPosition package where it stands (`HOLD_HERE`, vanilla's
+  DefaultHoldPositionCurrentLoc64 shape) from the first line through the closing
+  phase, as FreeformKarthwastenAScene gives each of its actors a stand package. Only
+  a placed actor (ACHR/ACRE) is held: a talking activator target runs no package.
+- <a id="conversation-waits-for-the-player"></a>**A conversation with a trigger place waits
+  for the player.** A Dialogue package's PLD2 is where the player must be for it to
+  fire ([placed player conversation](tes5_import_package.md#placed-player-conversation)).
+  `MQ06ElderTalktoLi` names `MQ05ElderLyonsMarker`, radius 500, so Lyons questions Li
+  in the courtyard while the player watches. Its scene started as soon as Li walked
+  through the Citadel gate ahead of the player (LiConv 1 in the fo3 m6_8 checkpoint,
+  the player still outside). Phase 0 now also asks `GetDistance(PLD2 place) <= radius`
+  run on the player (`scenes.player_near`), beside the speaker reaching the target.
+- <a id="conversation-package-scripts"></a>**A conversation package's scripts run from its
+  scene.** A Fallout conversation package's OnEnd runs when the conversation ends. The
+  13 FO3 conversations whose packages have scripts were not planned at all ("has
+  scripts"), so the package fell back to saying its topic once: `MQ06ElderTalktoLi`
+  (OnEnd `Set DoctorLiRef.CitadelForceGreet to 1`) said Lyons's first line (LiConv 1)
+  and stopped, and Li's "I... I need to rest" (MQ06 10) never came. Converted, the
+  package drops Must Complete and its conditions fail once the first line counts
+  (`LiConv == 0`), so a package OnEnd would fire after line one. The sections now go to
+  the scene: `TES4_SF__<package>` (`script_convert.package_fragments.scene_psc`, extends
+  Scene) runs OnBegin from the scene's OnBegin and OnEnd (with a folded OnChange) from
+  its OnEnd, the speaker (`TES4Speaker`) their subject; the package keeps
+  `TES4_ConversationStart`.
+
+### <a id="counted-loops"></a>A conversation topic that links to itself steps a counter 
+
+FO3's `CG03DadTalktoJonas` says topic `CG03DadConversation`, whose seven
+lines all link back to it; each asks `GetQuestVariable(CG03, dadjonasVAR) ==
+n` and adds 1 to it (Dad "Morning, Jonas." at 0, Jonas "Morning, Doc. How's
+things?" at 1, ... Dad "Sounds good" at 6). The walk took that for a loop,
+planned nothing, and the package fell back to `Say`: in the 2026-09-30
+play-test Dad said "Morning, Jonas." once, as the player opened his office
+door, and the talk stopped. The walk now follows such a topic as a counter
+(`_on_count`, reading the gate with `script_convert.conversation_sequence.equality_gate`):
+its first step starts at the lowest gated value, each repeat of the topic
+adds one, a step keeps only the lines gated on the current value, and the
+chain ends when none is. A counted step's topic key adds the value, so the
+seven steps get seven topics while earlier scenes keep their FormIDs.
+
+### <a id="conversation-runner"></a>A package's GetIsReference test names its runner
+
+A conversation package lives on a base actor's list, so every placement of the
+base runs it, and the plan needs exactly one runner. FO3 places ColonelAutumn
+twice (`ColonelAutumnRef`, `MQ05ColonelAutumnRef`); his MQ05 interrogation
+packages (`MQ05AutumnInterrogateDad`, `...Dad2`) were skipped as "no cast"
+and fell back to Autumn saying the topic alone: in game (fo3 r66) he said the
+two opening lines (ConvVar 0, 1), Dad never answered (ConvVar 2), and the
+Enclave scene, Dad's death and the rest of MQ05 never came. Both packages name
+their runner themselves, `GetIsReference MQ05ColonelAutumnRef == 1` run on
+the subject, so `_cast` keeps only the placements such a test names.
+
+With the scene built (fo3 r67), the talk ran through Janice's execution to
+Dad's "Colonel, I assure you ..." (ConvVar 10) and stopped: that line is a
+Goodbye with no Choice, so the counted walk ended there and the package's
+counter guard became `ConvVar < 11`. In FO3 the conversation package stays
+current (AutumnTrigger 5) and opens its topic again, and the counter goes on
+to lines 11-14, the last of which, ConvVar 15, starts Dad's death timer. A
+counted step with no next topic now restarts the same topic, the package's
+speaker first; the walk ends when no line is gated on the next value.
+
+A scene's cast aliases are also filled by its start fragment when empty
+(`TES4_ConversationStart.TES4Cast`, from the alias IDs and references the
+package VMAD names): a quest running in a save made before its scene existed
+never fills the new aliases, and the 2026-09-30 play-test on an older save
+skipped Jonas's intercom line for that reason.
+
+### <a id="conversation-place"></a>A conversation with a place waits there for its listener 
+
+A FO3/FNV conversation package that names a placed reference as its location
+holds its speaker there until the listener comes within the package's
+distance. CG03's `CG03DadTalktoJonas` names Dad's chair, distance 800; the
+scene's first phase walked Dad to Jonas, who was out greeting the player, so
+Dad left his office and talked to nobody (2026-10-01 play-test). The scene's
+speaker package now sits in the place when it is furniture (else travels
+there), and phase 0 ends on `GetDistance(<listener>) <= distance` run on the
+speaker's alias, as vanilla's `CWSiegeDefenderStartingScene` ends its first
+phase on a quest-alias GetDistance. A counted conversation's package also asks
+its counter to be below the value after its last line
+(`conversations_falloutnv.count_guard`), so a spent talk stops restarting its
+scene: Dad's restarted every half second after his talk with Jonas.
+
+### <a id="fallout-run-on-target"></a>A Fallout condition's Run On field marks the listener
+
+The walk picks each line's speaker from its GetIsID chains, skipping the
+tests run on the target (the listener). TES4 marks those with a flag bit in
+the type byte; FO3/FNV keep a separate Run On dword at offset 20 and leave the
+flag clear. `conditions._condition_tests` read only the flag, so in
+`CG02IntercomConv` "Jonas?" (GetIsID CG02Dad on the subject AND GetIsID
+CG02Jonas run on the target) asked for a speaker who is both, an empty set, and
+the conversation fell out as "no chain": no scene, and Dad never called Jonas
+over the intercom. The reader now also takes Run On = Target from a 28-byte
+condition. The same reader feeds the origin gate (`needs_origin_gate`) and the
+voice gate (`has_speaker_audience`), which also stop counting a listener test
+as the speaker's audience in Fallout plugins; Oblivion's 24-byte conditions
+are unchanged.
+
+## <a id="fallout-talking-activators"></a>Fallout talking activators
+
+Ported from the ThyMrMan fork (commit 85b0baf0a); the measurements are the fork's.
+
+**Code:** `tes5_import/record_types/talking_activator_falloutnv.py`,
+`tes5_import/dialogue/talking_as_falloutnv.py` and `talking_lists_falloutnv.py`, `speak_as.scan_talker_calls`,
+`script_convert` `settalkingactivatoractor` and `_talker_says`,
+`TES4Polyfill.SetTalkingActivatorActor`.
+
+FO3/FNV intercoms, loudspeakers, radios and Harold's tree are TACTs (49 in
+Fallout3.esm, 87 in FalloutNV.esm). They were exported without their voice type
+(`VNAM`), looping sound (`SNAM`) or FNV radio template (`INAM`), and imported as
+plain voiceless ACTIs, so none could speak. The quest audit's census counted 26
+quest-advancing FO3 lines lost that way: CG02 (Jonas on the diner intercom),
+MQ05 (Dad's broadcast), MQ09 (Autumn's and Eden's intercoms), MQ11 (Li at
+Purity control), the Citadel's Liberty Prime voice, and Harold.
+
+- **The record.** A Skyrim TACT in vanilla's order (`EDID VMAD OBND FULL MODL
+  PNAM SNAM FNAM VNAM`), keeping model and script. `VNAM` is the source voice
+  type's written VTYP (`FALLOUT_VTYP_BY_SOURCE`); `SNAM` goes through the
+  sound-descriptor patch. Only Random Anim Start survives of the record flags.
+  Every voiced TACT is also entered in `npc_to_vtyp`, so its own lines
+  (`GetIsID(<TACT>)`) get its voice gate and voice folder like any speaker's.
+- **Its own lines** are said the vanilla way (Skyrim.esm's Augur, `001093D0`):
+  the line keeps `GetIsID(<TACT>)`, and its Speaker (`ANAM`) is an unplaced
+  voice NPC carrying the TACT's voice (`TES4VoiceOf_<TACT>`, as vanilla's
+  `MG04Augur` has `VTCK` = the Augur's `VNAM`). A script `ref.Say`/`SayTo` on a
+  placed TACT is spoken by a one-action speak-as scene whose alias is that
+  placement, because a plain `Say` on a non-actor never retires its line
+  ([speak-as](#speaker-activator-construction)). These topics are NOT speak-as
+  topics: MQ09's `MQ09AutumnPresConv` is said by the intercom and by Colonel
+  Autumn, and a speak-as topic drops every speaker GetIsID.
+- **Speaking as an actor** (`[talker.]SetTalkingActivatorActor <actor>`): the
+  source engine lets the TACT pass the actor's GetIsID. Skyrim keeps
+  `IsTalkingActivatorActor` as a condition and `SetTalkingActivatorActor` as a
+  console command only, so Papyrus cannot set it. Instead each actor a talker
+  speaks as gets a FLST holding its own base (`TES4TalkingAs_<actor>`, all in
+  `TES4TalkingAsLists`); the polyfill takes the talker's base out of every list
+  and puts it in the one holding the actor's base, and every `GetIsID(<actor>)
+  == 1` on a line is OR'd with `IsInList(<that list>)`, keeping its run-on
+  (Dad's lines said TO Jonas pass when the intercom is Jonas). `IsInList` tests
+  the reference's BASE (CK wiki), so every placement of a talker base speaks as
+  the actor at once. 7 pairs in FO3, 12 in FNV, one actor per talker except
+  Tenpenny's intercom and House's control panel.
+- **Voice for a talker speaking as an actor.** The talker's own voice type joins
+  the actor's lines' `GetIsVoiceType` gate, and the voice map gains a third
+  field, the lent folders: each take from one of the line's own folders is also
+  copied to the talker's (`audio_converter.voice_entry`). About 500 FO3 and
+  1,100 FNV lines are copied.
+- **Scripts.** `object_scripts.SCRIPTABLE_TYPES` lacked TACT, so no talking
+  activator carried its script (CG02's quest property `CG02DinerIntercomREF`,
+  typed as the intercom's script, logged "is not the right type" on every
+  load). And `script_convert` promoted a script to `Actor` on a bare
+  Actor-only call even when a known host is not an actor (`assemble._hosted_off_actors`):
+  the MQ09 intercom script's bare `Look Player` (it rides on a TACT and a
+  creature) and `FFER05LootBoxSCRIPT` were logged "Unable to bind ... base
+  types do not match". 8 scripts changed (3 FO3, 5 FNV, 0 Oblivion).
+- **Not covered:** a talker named only by a variable, and an actor argument
+  that is not a placed reference, stay unpaired. NPC-to-talker conversations
+  (CG02's Dialogue package) are [scenes](#fallout-conversation-scenes).
+
+### <a id="conversation-floor-marker"></a>A conversation with a placed object stands at a floor marker
+
+**Code:** `tes5_import/dialogue/conversation_floor_falloutnv.py` (`FloorMarkers.mint`), used by `_stand_package`.
+
+A conversation package whose target is a placed non-actor (an intercom on a wall) and that has no place of its own
+used to aim the scene's Stand package (Travel) at the target reference itself. When the speaker is off-screen as
+the package starts, Skyrim puts it straight on the package location: Sarah Lyons landed on the wall-mounted
+`MQ11IntercomRef` (z 8306, floor 8203), had no path from there and looped MovementBlocked with the scene in
+phase 0. The Stand package is now aimed at a minted persistent XMarker (`<package EDID>Floor`) on the point of the
+cell's authored navmesh nearest the target. Its radius keeps the authored reach: `sqrt(reach^2 - d^2)`, `d` the
+distance from the target to that point, so a point inside it is within `reach` of the target. No navmesh in the
+cell, or no XMarker base in the plugin: the old location stays.

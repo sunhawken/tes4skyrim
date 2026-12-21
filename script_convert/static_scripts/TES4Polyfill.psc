@@ -197,6 +197,17 @@ EndFunction
 ; TES4: GetPos X → Papyrus: GetPositionX()
 ; ==========================================================================
 
+; TES4 SetScale's argument as Oblivion.exe applies it: clamped to 0.5..2.0.
+; See docs/commentary/script_convert.md#setscale-is-clamped
+Float Function OblivionScale(Float afScale) Global
+  If afScale < 0.5
+    Return 0.5
+  ElseIf afScale > 2.0
+    Return 2.0
+  EndIf
+  Return afScale
+EndFunction
+
 Float Function GetPos(ObjectReference akRef, String axis) Global
   If axis == "X" || axis == "x"
     Return akRef.GetPositionX()
@@ -461,6 +472,12 @@ Bool Function ForceCombatNow(Actor akAttacker, Actor akTarget, Faction akAttacke
   If akAttacker.GetActorValue("Aggression") < 1.0
     akAttacker.SetActorValue("Aggression", 1)
   EndIf
+  ; A copy of the player (TES4 CreateFullActorCopy) is never hostile to the player
+  ; by faction or relationship rank; only frenzy lets it fight them.
+  ; See docs/commentary/script_convert.md#a-copy-of-the-player-is-not-the-player
+  If akTarget == player && akAttacker.GetActorBase() == player.GetActorBase()
+    akAttacker.SetActorValue("Aggression", 3)
+  EndIf
   If !abAdd && akAttacker.IsInCombat() && akAttacker.GetCombatTarget() != akTarget
     StandDown(akAttacker)
   EndIf
@@ -627,7 +644,7 @@ Function ModDisposition(Actor akActor, Int aiDelta, Faction akDisposition, Facti
   If akActor == None || akDisposition == None || aiDelta == 0
     Return
   EndIf
-  akActor.SetFactionRank(akDisposition, ClampRank(GetDisposition(akActor, akDisposition) + aiDelta))
+  SetRank(akActor, akDisposition, ClampRank(GetDisposition(akActor, akDisposition) + aiDelta))
   ApplyAttackRule(akActor, aiDelta < 0, akDisposition, akAggression, akHostile)
 EndFunction
 
@@ -641,7 +658,7 @@ Function SetAggression(Actor akActor, Float afTier, Int aiRaw, Faction akDisposi
     Return
   EndIf
   Int before = akActor.GetFactionRank(akAggression)
-  akActor.SetFactionRank(akAggression, ClampRank(aiRaw))
+  SetRank(akActor, akAggression, ClampRank(aiRaw))
   If aiRaw != before
     ApplyAttackRule(akActor, aiRaw > before, akDisposition, akAggression, akHostile)
   EndIf
@@ -669,8 +686,8 @@ Function SetConfidence(Actor akActor, Float afValue, Faction akFaction, Faction 
   EndIf
   raw = ClampRank(raw)
   Int margin = ClampRank(akActor.GetFactionRank(akMargin) + raw - (GetConfidence(akActor, akFaction) as Int))
-  akActor.SetFactionRank(akFaction, raw)
-  akActor.SetFactionRank(akMargin, margin)
+  SetRank(akActor, akFaction, raw)
+  SetRank(akActor, akMargin, margin)
   If akFlee != None && akScale != None && margin >= 0 && margin < akScale.GetValue()
     akActor.AddSpell(akFlee, False)
   EndIf
@@ -804,8 +821,21 @@ Function SetFactionRank(Actor akActor, Faction akFaction, Int aiRank) Global
   If aiRank < 0
     akActor.RemoveFromFaction(akFaction)
   Else
-    akActor.SetFactionRank(akFaction, aiRank)
+    SetRank(akActor, akFaction, aiRank)
   EndIf
+EndFunction
+
+; Papyrus SetFactionRank leaves a rank the actor's base record lists unchanged
+; until the reference has its own entry; RemoveFromFaction makes that entry.
+; See docs/commentary/morrowind_runtime.md#a-base-listed-faction-rank
+Function SetRank(Actor akActor, Faction akFaction, Int aiRank) Global
+  If akActor == None || akFaction == None
+    Return
+  EndIf
+  If akActor != Game.GetPlayer()
+    akActor.RemoveFromFaction(akFaction)
+  EndIf
+  akActor.SetFactionRank(akFaction, aiRank)
 EndFunction
 
 ; ==========================================================================
@@ -979,6 +1009,46 @@ Function FillPoolSlot(Quest akPool, Int aiFirst, Int aiCount, Actor akActor) Glo
   akActor.EvaluatePackage()
 EndFunction
 
+; FO3/FNV `UseWeapon <weapon> <source> <target>`: a slot of `akPool` (TES4UseWeapons) is
+; three aliases from aiFirst + 3 * i: the shooter, whose UseWeapon package stands at the
+; spot alias and fires at the target alias.  The package's OnEnd fragment
+; (TES4_ForceGreetDone) empties the shooter's alias.  With every slot busy, the first
+; is taken over.  See docs/commentary/script_convert.md#useweapon-is-a-package
+Function UseWeapon(Quest akPool, Int aiFirst, Int aiCount, Actor akShooter, Form akWeapon, ObjectReference akSpot, ObjectReference akTarget) Global
+  If !akPool || !akShooter || !akTarget
+    Return
+  EndIf
+  If !akPool.IsRunning()
+    akPool.Start()
+  EndIf
+  Int slot = -1
+  Int i = 0
+  While i < aiCount
+    ObjectReference held = (akPool.GetAlias(aiFirst + 3 * i) as ReferenceAlias).GetReference()
+    If held == akShooter
+      slot = aiFirst + 3 * i
+      i = aiCount
+    ElseIf !held && slot < 0
+      slot = aiFirst + 3 * i
+    EndIf
+    i += 1
+  EndWhile
+  If slot < 0
+    slot = aiFirst
+  EndIf
+  If !akSpot
+    akSpot = akShooter
+  EndIf
+  (akPool.GetAlias(slot + 1) as ReferenceAlias).ForceRefTo(akSpot)
+  (akPool.GetAlias(slot + 2) as ReferenceAlias).ForceRefTo(akTarget)
+  Weapon gun = akWeapon as Weapon
+  If gun && akShooter.GetItemCount(gun) > 0
+    akShooter.EquipItem(gun, False, True)
+  EndIf
+  (akPool.GetAlias(slot) as ReferenceAlias).ForceRefTo(akShooter)
+  akShooter.EvaluatePackage()
+EndFunction
+
 ; ==========================================================================
 ; Container
 ; ==========================================================================
@@ -990,6 +1060,32 @@ EndFunction
 ; its parent cell is None.  That is the same test, and it is exact.
 Bool Function IsInContainer(ObjectReference akRef) Global
   Return akRef.GetParentCell() == None
+EndFunction
+
+; GetLocked: 0 open, 1 locked, 2 a terminal the player cannot open (FNV
+; Script_GetLockedConditionFunction). A lock's own 2 is a lock broken by
+; forcing, which Skyrim has none of.
+; See: docs/commentary/script_convert.md#a-bool-against-another-number
+Int Function GetLocked(ObjectReference akRef) Global
+  If akRef == None
+    Return 0
+  EndIf
+  TES4_Terminal terminal = akRef as TES4_Terminal
+  If terminal
+    Return terminal.TES4GetLocked()
+  EndIf
+  Return akRef.IsLocked() as Int
+EndFunction
+
+; GetMapMarkerVisible: 0 hidden, 1 visible, 2 visible and a fast-travel target
+; (FNV Script_GetMapMarkerVisibleConditionFunction).
+Int Function GetMapMarkerVisible(ObjectReference akMarker) Global
+  If akMarker == None || !akMarker.IsMapMarkerVisible()
+    Return 0
+  ElseIf akMarker.CanFastTravelToMarker()
+    Return 2
+  EndIf
+  Return 1
 EndFunction
 
 ; ==========================================================================
@@ -1082,17 +1178,34 @@ Function SetRestrained(Actor akActor, Bool abRestrained, FormList akRestrained) 
   EndIf
 EndFunction
 
+; TES4 `evp` picked at once; Skyrim's flags the next AI update.  Used only where
+; the same block then changes a variable the actor's packages test: waits until
+; the package changes (at most 30 frames, at least 2).
+; See docs/commentary/script_convert.md#evp-picks-before-the-script-goes-on
+Function EvaluateNow(Actor akActor) Global
+  If akActor == None
+    Return
+  EndIf
+  Package before = akActor.GetCurrentPackage()
+  akActor.EvaluatePackage()
+  Int frames = 0
+  While frames < 2 || (frames < 30 && akActor.GetCurrentPackage() == before)
+    Utility.WaitMenuMode(0.0)
+    frames += 1
+  EndWhile
+EndFunction
+
 ; TES4 `setrestrained 0` then `addscriptpackage P` on one actor ran in one frame,
 ; so the freed actor's first package was P.  Its AI is held off while both
 ; change: armed while restrained, P ended at once and disarmed itself; freed
 ; first, it walked off on its list package (MQ09's first ghost, run 60a).
 ; See docs/commentary/script_convert.md#setrestrained-is-restrained
-Function ReleaseIntoPackage(Actor akActor, Package akPackage, FormList akPackages, FormList akArmed, FormList akRestrained) Global
+Function ReleaseIntoPackage(Actor akActor, Package akPackage, FormList akPackages, FormList akArmed, Quest akPool, FormList akRestrained) Global
   If akActor == None
     Return
   EndIf
   akActor.EnableAI(False)
-  AddScriptPackage(akActor, akPackage, akPackages, akArmed)
+  AddScriptPackage(akActor, akPackage, akPackages, akArmed, akPool)
   SetRestrained(akActor, False, akRestrained)
   akActor.EnableAI(True)
   akActor.EvaluatePackage()
@@ -1137,6 +1250,34 @@ EndFunction
 Function RestoreFallDamage(Actor akActor, Spell akFallSpell) Global
   If akActor && akFallSpell
     akActor.DispelSpell(akFallSpell)
+  EndIf
+EndFunction
+
+; TES4 GetItemCount creates a reference's inventory before counting, so a
+; container nothing has touched yet counts its base items; Skyrim reads 0 there.
+; An untouched inventory (SKSE lists an item the count says is absent) is
+; created once by adding and removing one lockpick.
+; See docs/commentary/script_convert.md#getitemcount-untouched-inventory
+Int Function GetItemCount(ObjectReference akRef, Form akItem) Global
+  If !akRef
+    Return 0
+  EndIf
+  Int n = akRef.GetItemCount(akItem)
+  If n == 0 && akRef.GetNumItems() > 0 && akRef.GetItemCount(akRef.GetNthForm(0)) == 0
+    Form token = Game.GetForm(0x0000000A)
+    akRef.AddItem(token, 1, True)
+    akRef.RemoveItem(token, 1, True)
+    n = akRef.GetItemCount(akItem)
+  EndIf
+  Return n
+EndFunction
+
+; TES4 EquipItem: equips only an item the actor carries (Oblivion does nothing
+; otherwise); Skyrim's EquipItem adds a missing item first.
+; See docs/commentary/script_convert.md#equipitem-never-adds
+Function EquipOwned(Actor akActor, Form akItem, Bool abLock = False, Bool abSilent = False) Global
+  If akActor && akItem && akActor.GetItemCount(akItem) > 0
+    akActor.EquipItem(akItem, abLock, abSilent)
   EndIf
 EndFunction
 
@@ -1435,9 +1576,12 @@ EndFunction
 ; list from this call until it completes, is removed, or another is added.
 ; A forced package no actor lists is gated on a faction of its own; akPackages
 ; and akArmed pair each such package with its faction by index.  A package
-; that is not in the list is only re-checked.
-; See docs/commentary/tes5_import_package.md#package-hosts
-Function AddScriptPackage(ObjectReference akRef, Package akPackage, FormList akPackages, FormList akArmed) Global
+; that is not in the list is only re-checked.  akPool holds 2 empty aliases
+; per listed package (at its index x 2, hosts.POOL_SLOTS); the actor
+; takes one, so the package reaches an actor no alias names (a reference the
+; script chose at runtime, as SE05's torture target).
+; See docs/commentary/tes5_import_package.md#script-packages-on-a-runtime-actor
+Function AddScriptPackage(ObjectReference akRef, Package akPackage, FormList akPackages, FormList akArmed, Quest akPool = None) Global
   Actor who = akRef as Actor
   If who == None
     Return
@@ -1449,6 +1593,10 @@ Function AddScriptPackage(ObjectReference akRef, Package akPackage, FormList akP
   EndIf
   If at >= 0
     who.AddToFaction(akArmed.GetAt(at) as Faction)
+    If akPool
+      FillPoolSlot(akPool, at * 2, 2, who)
+      Return
+    EndIf
   EndIf
   who.EvaluatePackage()
 EndFunction
@@ -1558,8 +1706,8 @@ EndFunction
 ; line's overhead into a per-speaker running average (Variable04) and a
 ; global one on the player.
 ; How long SayLine waits for the engine's OnBegin fragment before declaring
-; the line dropped.  This BOUNDS how long a SayLine call can block, so the
-; say-timer pre-charge the converter emits must outlast it -- converter.py
+; the line dropped.  With SAY_HOLD it BOUNDS how long a SayLine call can block,
+; so the say-timer hold the converter emits must outlast both -- converter.py
 ; keeps SAY_START_WAIT in step.  Nominal: the engine begins a line it accepts
 ; within ~0.15-0.26s (measured), and each iteration is a VM turn, so under
 ; load the real wait stretches with everything else.
@@ -1590,6 +1738,15 @@ EndFunction
 
 Float Function SAY_START_WAIT() Global
   Return 1.5
+EndFunction
+
+; How long SayLine waits for its own speaker to be free (a line of its own, a
+; conversation with the player).  With SAY_START_WAIT it bounds how long a
+; SayLine call can block, which the converter's say-timer hold must outlast:
+; converter.py keeps SAY_HOLD in step.
+; See docs/commentary/script_convert.md#a-say-holds-its-timer
+Float Function SAY_HOLD() Global
+  Return 600.0
 EndFunction
 
 ; How long to wait for the engine to BEGIN a line before treating it as
@@ -1719,7 +1876,7 @@ Float Function SayLine(ObjectReference akSpeaker, Topic akTopic, Float afFallbac
   ; and so one unrelated ambient line cannot hold up a whole conversation.
   Float otherCap = SAY_ACCEPT_WAIT()
   Float waited = 0.0
-  While waited < 600.0 && (a.IsInDialogueWithPlayer() || _IsSpeaking(a) \
+  While waited < SAY_HOLD() && (a.IsInDialogueWithPlayer() || _IsSpeaking(a) \
                            || (waited < otherCap && _OtherLineInProgress()))
     Utility.Wait(0.05)
     waited += 0.05
@@ -1730,6 +1887,12 @@ Float Function SayLine(ObjectReference akSpeaker, Topic akTopic, Float afFallbac
   a.SetActorValue("Variable09", 0.0)
   Float t0 = Utility.GetCurrentRealTime()
   _SayTrace("SAY", 0.0)
+  ; A line starts in REAL time (its voice file is read first), and the wait
+  ; below counts game time: a sped-up test run gave up on lines that were about
+  ; to play.  The runtime runs such a game at real speed between these two
+  ; events; in normal play they do nothing.
+  ; See: docs/commentary/headless_testing.md#a-line-starts-in-real-time
+  a.SendModEvent("TES4LineAsked")
   a.Say(akTopic)
   ; The engine begins a line it ACCEPTS within 0.15-0.31s (measured
   ; 2026-08-16, n=76: med 0.15, max 0.31).  Anything still silent well past
@@ -1754,6 +1917,7 @@ Float Function SayLine(ObjectReference akSpeaker, Topic akTopic, Float afFallbac
     Utility.Wait(0.05)
     t += 0.05
   EndWhile
+  a.SendModEvent("TES4LineSettled")
   Float len = a.GetActorValue("Variable09")
   a.SetActorValue("Variable07", 0.0)
   If len <= 0.0
@@ -1768,6 +1932,39 @@ Float Function SayLine(ObjectReference akSpeaker, Topic akTopic, Float afFallbac
   ; same-actor re-Say ever needed; _IsSpeaking's grace window enforces that
   ; case directly.
   Return len
+EndFunction
+
+; How many more times SayUntilBegun asks for a line the engine did not begin.
+Int Function SAY_REASKS() Global
+  Return 8
+EndFunction
+
+; A bare Say whose script waits for the line's SayToDone. FO3 / FNV's Say cut
+; in on a line the actor was already speaking (an ambient hello); Skyrim drops
+; the new Say, the SayToDone never comes and the script waits for good. So the
+; line is asked for again, every half second, until it begins.
+; See: docs/commentary/script_convert.md#saytodone
+; A script's `Say Greeting`: akTopic is the greeting of the quest owning the
+; speaker's lines. Those lines speak only when talked to (a greeting never
+; plays as a passing hello) unless akScripted is 1, so it is held at 1 while
+; the engine picks the line.
+; See: docs/commentary/tes5_import_dialogue.md#scripted-greetings
+Function SayGreeting(ObjectReference akSpeaker, Topic akTopic, GlobalVariable akScripted) Global
+  If akSpeaker == None || akTopic == None
+    Return
+  EndIf
+  akScripted.SetValue(1.0)
+  akSpeaker.Say(akTopic)
+  Utility.Wait(0.5)
+  akScripted.SetValue(0.0)
+EndFunction
+
+Function SayUntilBegun(ObjectReference akSpeaker, Topic akTopic) Global
+  Int asks = 0
+  While SayLine(akSpeaker, akTopic, 1.0) <= 0.0 && asks < SAY_REASKS()
+    Utility.Wait(0.5)
+    asks += 1
+  EndWhile
 EndFunction
 
 ; A poll calling a StartConversation walk stores this before the walk and 0.0
@@ -2110,6 +2307,35 @@ Float Function _GameDays(Float afSeconds) Global
     scale = ts.GetValue()
   EndIf
   Return afSeconds * scale / 86400.0
+EndFunction
+
+; A TES4 quest script's cadence: its fQuestDelayTime, the 5 s default while that
+; is 0, never under the converter's 0.1 s poll floor.
+; See docs/commentary/script_convert.md#a-quest-script-keeps-its-delay
+Float Function QuestDelay(Float afDelay) Global
+  If afDelay <= 0.0
+    Return 5.0
+  ElseIf afDelay < 0.1
+    Return 0.1
+  EndIf
+  Return afDelay
+EndFunction
+
+; The part of a late poll pass's afReal seconds that game time also saw
+; (afGameDays), for getSecondsPassed.  TES4 counted only frames the world ran:
+; a save-load restores game time and a paused menu stops it, while the real
+; clock runs on.  A pass the VM delivered late keeps all of its time.  The 1 s
+; margin absorbs game-time float rounding (0.26 s per pass past day 512).
+; See docs/commentary/script_convert.md#a-slow-pass-keeps-its-time
+Float Function WorldSeconds(Float afReal, Float afGameDays, Float afInterval) Global
+  If afGameDays < 0.0
+    Return afInterval
+  EndIf
+  Float world = afGameDays / _GameDays(1.0)
+  If afReal > world + 1.0
+    Return world
+  EndIf
+  Return afReal
 EndFunction
 
 ; ======================================================== reset interior ==
@@ -2501,4 +2727,34 @@ Function CloseOblivionGate(ObjectReference akGate, FormList akDestroyed) Global
   EndIf
   SetDestroyed(akGate, akDestroyed)
   TurnGateOff(akGate)
+EndFunction
+
+; FO3/FNV `[talker.]SetTalkingActivatorActor [actor]` -- the talking activator
+; speaks, and is spoken to, as the actor; with no actor, as itself.  Papyrus
+; cannot set Skyrim's talking actor, so the importer gives every actor a
+; talker speaks as a formlist holding that actor's own base (all listed in
+; akLists), and ORs IsInList(<that list>) beside each GetIsID(<actor>) on its
+; lines.  The talker's base leaves every list, then joins the one that holds
+; the actor's base (tes5_import/dialogue/talking_as_falloutnv.py).
+
+Function SetTalkingActivatorActor(ObjectReference akTalker, Actor akActor, FormList akLists) Global
+  If akTalker == None || akLists == None
+    Return
+  EndIf
+  Form talker = akTalker.GetBaseObject()
+  Form actorBase = None
+  If akActor
+    actorBase = akActor.GetActorBase()
+  EndIf
+  Int i = akLists.GetSize()
+  While i > 0
+    i -= 1
+    FormList speaking = akLists.GetAt(i) as FormList
+    If speaking
+      speaking.RemoveAddedForm(talker)
+      If actorBase && speaking.HasForm(actorBase)
+        speaking.AddForm(talker)
+      EndIf
+    EndIf
+  EndWhile
 EndFunction

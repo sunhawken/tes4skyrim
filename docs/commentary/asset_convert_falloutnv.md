@@ -128,6 +128,60 @@ Oblivion's there and a separate field would fit the same shape twice. The
 arms are where the two rests differ, and that is a POSE difference the deltas
 own, not a shape difference for the field.
 
+### <a id="fnv-push-clearance"></a>Sleeves: authored clearance from the posed arm
+
+**Code:** `body_wrap._authored_clearance`, `_arm_fraction`.
+
+The wrap's last step pushes each vertex out to its authored clearance (plus
+`CLEAR_MARGIN`) from the fitted Skyrim body, fading out past `CLEAR_PROX`. The
+authored clearance was measured against Oblivion's body at Oblivion's rest, and
+an FNV forearm at FNV's lower rest sits nowhere near Oblivion's forearm: the
+vault suit's forearm read 6-14 units clear, so enforcement faded to 0-0.4 and
+the sleeve stayed where the field put it, up to 2-3 units inside the Skyrim
+arm (20-40% of each forearm band). FNV clothing ARMAs claim no forearm (34) and
+Skyrim draws its own forearm under the sleeve, so the skin showed through the
+cuff in game.
+
+For a source rig whose rest is not the field's (`FOREIGN_REST`: an FO3/FNV
+skeleton), each vertex's authored clearance blends, by its share of skin
+weight on arm and hand bones, toward the clearance of the FK-posed vertex from
+the field's FK-posed Oblivion body (`fkp`), floored at zero. The floor is
+needed because the posed Oblivion forearm sits up to 3.5 units off the Skyrim
+forearm, so a negative reading there is the two bodies differing, not the
+piece's authoring. The torso and legs (arm share 0) keep the rest measurement,
+since the two rests agree there.
+
+Visible verts beyond |x| 18 inside the real Skyrim body+hands (male, weight 1,
+built output), before / after: vault suit 156/557 -> 0/557, Merc Outfit
+(`wastelandclothing01`) 47/767 -> 0/763, T-45d 42/2218 -> 0/2158; leather
+70 -> 60 and combat 85 -> 83, which are armor and hide the Skyrim forearm (34)
+anyway. Vault suit torso and leg verts moved median 0.00 (p90 0.01), forearm
+verts median 0.88. Using the posed clearance without the floor left the deep
+verts inside; flooring it everywhere pushed 574 chest, waist and thigh verts of
+the vault suit out by over a unit.
+
+That left a notch of skin through the left cuff in game. The push corrects
+`prox x rel` of each deficit per round (rel ~0.6 on the forearm, though the
+fitted forearm matches the real skin to 0.06 units) and diffuses it, so single
+verts ended 0.02-0.3 units clear and the idle pose pushed skin through them.
+`_raw_floor` gives each arm vertex of a foreign-rest piece its whole gap as its
+own floor under the diffused deficit (hand triangles, rel 0, excluded); the
+diffused part is unchanged, so neighbours are not inflated. Visible vault suit
+cuff verts now clear the real skin by at least 0.31 (p10 0.6-1.6 per band);
+the 0.02 vertex is at 1.52. Raising the whole push to full strength instead
+cleared the skin too but stood the cuff ~2.5 units off the arm.
+
+In game the player's third-person skeleton has no `ForearmTwist` or finger
+nodes (their child slots are empty; the first-person skeleton keeps them; same
+with only the bridge DLL loaded), so skin bones naming them are null for the
+Skyrim body and the sleeve alike. Matching weights therefore matter more than
+the bone names.
+
+Headless instance, idle pose, six angles (front, 45 degrees each side, both
+sides, back): no skin through either vault suit cuff; the Pip-Boy (with and
+without the Pip-Boy Glove, and over T-45d) draws in place with its cut sleeve
+flush under it; merc and T-45d look the same.
+
 ### The raw-vertex trap
 
 FNV body meshes look wildly out of range at first: `upperbody.nif` stores
@@ -195,6 +249,126 @@ exactly the FO3 engine's own load state. The caps are deliberately not mapped
 to `SBP_230_HEAD`: Skyrim's beheading stump comes from the race's decapitate
 armor, and typing every limb cap 230 would reveal all of them on a beheading.
 
+A cap shape keeps its FO3 partition numbers through the Skyrim partition
+rebuild (`dismember_falloutnv.authored_cap_partitions`, passed to
+`update_skin_partition` as the triangle map). The runtime reveals one by that
+number when its limb comes off: `200 + type` on the body, `100 + type` on the
+dropped limb, as `BGSBodyPart::HideLimb`/`ShowLimb` do. Body sections keep
+their Skyrim slot numbers, because an ARMA renders only the partitions of the
+slots it claims. The body loses a limb by bone fold instead (scale 0). On
+republicanF_01 the output cap partitions and triangle counts match the
+source's exactly: 210/207/203/205 with 156/156/146/146 triangles, and
+110/107/103/105, 201 and 101 likewise.
+
+### <a id="borrowed-gore-caps"></a>Bodies without caps borrow the race's
+
+Naked FO3/FNV NPCs wear Skyrim's body
+([upper body covers the feet](../commentary/tes4_export_falloutnv.md#upper-body-covers-feet)),
+and Skyrim and Oblivion bodies have no limb caps. Census of 1,142 FNV
+armor/character/creature NIFs: 334 with sections carry caps and 300 with
+sections do not. Of those 300, 98 are hats and the rest mostly gloves; a
+single-section piece follows its limb and needs no cap. FNV's own capless
+outfits are 4 child outfits, Great Khan v2/v3, the birth skirt and the
+Nightkin/super mutant armor layers. FNV draws those layers over a capped base
+body, and the rest stay capless in FNV too.
+
+For bodies with no cap, the runtime borrows the caps of the playable race's
+upper body (`wearable_plan_falloutnv.cap_bodies`). Every playable FNV and FO3
+race names `characters\_male\upperbody.nif` / `femaleupperbody.nif`. The
+mesh stage converts those two as worn meshes (`_want_cap_bodies`), so they are
+fitted to Skyrim's skeleton and bone names like any outfit. The body
+sidecar's `cap_bodies` names their output paths.
+
+When a cut reveals no `200 + type` partition anywhere on the actor, the
+runtime loads that mesh once (`BSModelDB::Demand`, id 75781). It clones each
+cap shape (every partition 100 or over), binds it to the actor's own bones by
+name, and parents it under the actor's root as `GoreCaps`, before the limb
+is cut. From there the ordinary path applies: the body shows `200 + type` and
+the dropped limb's clone shows `100 + type`. The RACE export writes the face
+(`NAM0`) and body (`NAM1`) part lists under the same `MalePart[n]` keys, body
+last, so the body model is the key's last value.
+
+## <a id="pipboy-sleeves"></a>Pip-Boy sleeves
+
+**Code:** `dismember_falloutnv.hide_pipboy_sleeves` (meshes),
+`equipment_falloutnv.write_armor_sidecar` (import), `tes_runtime/legacy/pipboy.cpp` (runtime).
+
+FO3/FNV outfits carry the left sleeve twice: `PipBoyOff*` shapes (the sleeve
+to the wrist) and `PipBoyOn*` shapes (the same stretch, cut to fit around the
+Pip-Boy), with matching extents (vault suit: both x -45.9..-30.1 on the left
+forearm). The engine keeps one: `BipedAnim::AttachBipedModel` (FNV 0x004ad4a0,
+`references/fnv_decomp/src/fallout_shared/bipedanim.cpp`) removes every child
+whose lowercased name starts with `pipboyoff` when the actor wears a Pip-Boy,
+and `pipboyon` otherwise. Converted, both rendered on top of each other.
+
+Skyrim's slot priority can hide a shape when another item is worn (a higher
+priority addon claiming its partition's slot) but never SHOW one only then, so
+the Pip-Boy case cannot be expressed in records. Every `PipBoyOn*` shape gets
+the hidden bit, which is FO3's load state for every actor without a Pip-Boy
+(all NPCs), and FalloutRuntime swaps the two for an actor that wears one.
+
+The importer lists every ARMO on the FO3/FNV PipBoy bit (6) in
+`<plugin>.armor.json` under `pipboys` (Fallout 3: `PipBoy` and `PipBoyNPC`). The runtime hooks
+the two places the biped attaches worn models: `Biped::Update` (id 15678,
+0x213580 on 1.6.1170; both callers patched), which attaches every slot and
+refreshes the partitions of the unchanged ones, and `Biped::AttachObject`
+(id 15701, 0x2166c0), through which a queued model load attaches each loaded
+slot (one caller, 0x18d290). After either, an actor whose biped holds a listed
+ARMO in any of its 42 entries (form at entry +0, model at +0x20, entries of
+0x78 from +0x10) gets its `PipBoyOn*` shapes shown and `PipBoyOff*` hidden
+under every attached model, and the reverse when it holds none. Shape walks
+only, no per-frame work.
+
+Verified on the headless instance: the vault suit's long leather `PipBoyOff`
+cuff gives way to the short `PipBoyOn` sleeve under the device, and comes back
+when the Pip-Boy is unequipped; power armor's forearm plating switches the same
+way once the device holds slot 34
+([priority 11](asset_convert_armor.md#biped-slot-conversion)).
+
+**A glove or gauntlet hides the full sleeve too, in records alone.** The converter
+gives every `PipBoyOff*` shape the forearm partition, 34 (`forearm_pipboy_sleeves`,
+after the last partition pass), where they were 32 like the rest of the outfit.
+Whatever wins slot 34 over the outfit's body armature (priority 5) then hides them in
+the engine: the Pip-Boy at 11, any glove or gauntlet that covers the forearm at 10.
+The runtime swap above still shows the cut `PipBoyOn` sleeve for the Pip-Boy alone.
+
+<a id="worn-item-wins"></a>**A worn piece outranks the outfit's parts, in any order, as in New Vegas.**
+The engine's armature placement (`Biped::PlaceAddon`, id 15677: AE `0x213210`, SE
+`0x1c6c50`, VR `0x1d70b0`) runs two loops per armature. The first evicts any ARMO filed in a
+slot the incoming ARMO claims itself. The second writes the armature into each of its slots
+and compares priorities only when the entry holds a bare armature (`0x66`, coverage); an
+entry holding an ARMO is overwritten whatever the priorities. So the last item placed won:
+on a fresh equip the Pip-Boy (placed after power armor) held slot 34, but after a save was
+reloaded power armor's forearm coverage (priority 5) overwrote it and the Pip-Boy was not
+drawn; power armor's left gauntlet, filed as the outfit by the slot hook above, overwrote a
+glove the same way. FalloutRuntime wraps the placement's one caller to note the biped and
+incoming ARMO, and patches the second loop's slot test (the first `lea rcx,[reg+0x30]`
+followed by a call to `HasSlot`, AE `+0x227`): it answers "no" for a slot whose entry holds
+another ARMO that claims the slot itself, when the incoming ARMO does not and the held
+armature's priority is at least the incoming one's. The skin (priority 0) still loses its
+hand to a glove. Verified on the headless instance with fresh launches and a save/reload
+after each: power armor + Pip-Boy, glove then power armor then Pip-Boy, the vault suit with
+Pip-Boy and glove, and power armor alone all keep the same pieces after the reload.
+Tried and dropped: detaching and re-placing the stolen slots after the call; detaching
+tears down the shared attached node and power armor vanished whole.
+
+**A Fallout hand piece covers no forearm.** Every converted glove's ARMA also claimed
+34 as coverage (`ARMA_BODY_COVERAGE_EXTRA`), and with the Pip-Boy Glove worn the
+Pip-Boy was not drawn at all, in either equip order, even at priority 11. In FO3/FNV
+the forearm is the Pip-Boy's own slot and a hand piece ends at the wrist, so
+`arma_coverage_table` drops the hands' forearm coverage for those sources. Verified on
+the headless instance: power armor, Pip-Boy and Pip-Boy Glove, and the vault suit with
+both, all draw the device, the glove and the cut sleeve. (A long session of repeated
+`unequipall`/`equipitem` cycles on the test instance stopped drawing the Pip-Boy on
+the vault suit with both runtimes; a fresh launch drew it. Test each outfit on a fresh
+launch.)
+
+Tried and dropped: making the Pip-Boy ARMO claim the left hand (33) so a gauntlet
+cannot be worn beside it. The engine then stopped drawing whatever else filled 33:
+power armor's left gauntlet vanished under the Pip-Boy, and the Pip-Boy itself vanished
+once the Pip-Boy Glove was equipped. Also reverted: swapping the sleeve for gloves in
+FalloutRuntime; the forearm partition does it without runtime code.
+
 ## <a id="multi-line-text-keys"></a>Multi-line .kf text keys
 
 FO3/FNV pack SEVERAL text keys into ONE `NiTextKeyExtraData` value separated by
@@ -215,7 +389,8 @@ shipped singlefile. `_classify_key` now takes one already-split key and
 
 ## <a id="fo3-havok-enums"></a>FO3/FNV Havok enums
 
-**Code:** `asset_convert/collision/collision_material_falloutnv.py`
+**Code:** `asset_convert/collision/collision_material.py` (`skyrim_material`), `collision_falloutnv.py`
+(`is_fallout_source`, `fo3_layer`), `collision.py` (`_packed_sub_shapes`).
 
 FO3/FNV share Oblivion's material enum only for indices 0-13 and diverge
 completely above it, so an FO3 value routed through the Oblivion table is
@@ -235,8 +410,19 @@ routes every later material and layer lookup in that NIF to the FO3 tables.
 FO3 material values run 0-127: bits 0-4 pick the base material, bit 5 marks
 the platform variant and bit 6 the stairs variant of the same base, so a
 32-row base table plus a stairs table covers every authored value.
-`fo3_material()` returns the Skyrim material CRC; stairs variants map to the
+`skyrim_material()` returns the Skyrim material CRC; stairs variants map to the
 stairs CRC of their base, defaulting to stone stairs.
+
+This section was written 12-04 for a `collision_material_falloutnv.py` that was
+never committed: until 12-05 every FO3/FNV material went through the TES4 table
+(15-29 read as TES4 stairs, so Hollow Metal shipped as wood stairs and Broken
+Concrete as stone stairs; 32-127 shipped as raw, invalid values). And a FO3/FNV
+`bhkPackedNiTriStripsShape` keeps its sub-shapes on its `hkPackedNiTriStripsData`,
+not on the shape as TES4 does, so every triangle took one material: Vault 87's
+cell-block stair (`vhallsmstairsr01`: stone 0, metal 5, metal stairs 69) shipped
+all stone. Census of the dungeon meshes (temp/fo3_mq/doors/material_census.py):
+FO3 1,451 of 3,051 change, FNV 1,320 of 2,780 (multi-material 1,210 / 1,155;
+code 16 479 / 386, 19 415 / 330, stairs codes 64-80 in about 150 / 40).
 
 ### <a id="layers--diverge-from-19"></a>Layers: diverge from 19
 
@@ -250,7 +436,29 @@ FO3 collision layers match Skyrim's numbering below 29 and are renumbered from
 
 Three FO3/FNV behaviours differ from Oblivion's and were each producing an
 in-game symptom. The source game is latched once per NIF from the header
-(`user_version_2 == 34`) before the Skyrim version is stamped over it.
+(`fallout_header`: 20.2.0.7 with BSVER at most 34) before the Skyrim version is stamped over it.
+
+<a id="addon-model-roots"></a>**An ADDN model's root is a BSMasterParticleSystem** (`addon_roots_falloutnv.py`).
+All 89 vanilla ADDN models have that root. FO3's FireSmall01 (index 1, `Effects\ExplosionFireSmall01.NIF`,
+FNV the same) is a BSFadeNode. The engine treats an attached add-on's root as a master particle system and
+writes the add-on index past the end of the smaller node. That put 20001 (0x4e21) into the low dword of the
+next heap object's vtable: a Museum of Technology sconce or rubble pile (MuseumTech02NEW, whose Virgo II lander
+`vehicles\rocketship.nif` carries AddOnNodes 0-2). The game crashed on the next visit to that 3D (fo3 r20 on
+leaving for the Washington Monument; r24 while loading a save inside the museum). A/B on loose copies of the
+lander: indices 0-2 (vanilla add-ons) and 30000-30002 (no add-on) pass, and the converted 20000-20002 crash.
+Such a model now gets a BSMasterParticleSystem root over its own (which becomes a NiNode) with vanilla's
+values: 20 emitters, flags 14, and every NiParticleSystem listed. The ADDN records name the models.
+
+<a id="early-bsver-meshes"></a>**Early meshes carry a lower BSVER.** 10,961 of FO3's 10,989 `.nif`
+files say BSVER 34, but 28 are older: the 18 `triggers\` meshes (`trigplayerwall01`, `trigactorbox01`,
+`spelltarget`... BSVER 21), 8 `interface\` meshes (14), `terminalinterfacer01` (26) and an Oblivion-format
+`collisionboxstatic` (20.0.0.4); FNV ships the same 28. nif.xml gives the Fallout variants of `HavokMaterial`
+and `HavokFilter` to every 20.2.0.7 file with BSVER ≤ 34, but our PyFFI patch gated them on `== 34`, so a
+BSVER-21 file read neither variant and every Havok shape after it landed 4 bytes early. A trigger's
+`bhkBoxShape` came out as (−431602080, 29.66, 1.64) instead of (29.66, 1.64, 20.09). Times 7 that is the
+wall's OBND, 207 × 11 × 140 half-extents. So `MQ01LDstageTrig75`, a mesh trigger with no XPRM, never fired
+(FO3 MQ01, headless run fo3 r18: the player walked through it at stage 71). The gates now follow nif.xml:
+Oblivion is anything before 20.2.0.7, and Fallout is 20.2.0.7 with BSVER ≤ 34.
 
 ### <a id="root-rotation-ignored"></a>Root rotation is ignored, as in Skyrim
 
@@ -280,29 +488,20 @@ NiNode. The Oblivion weapon flip itself is skipped for FO3/FNV sources
 ([why](#weapon-track-rename)): it briefly shipped on FNV guns and only
 looked right because the weapon track was not playing.
 
-### <a id="two-sided-welding"></a>Random winding, repaired from the render mesh
+### <a id="two-sided-welding"></a>Two-sided collision, as FNV collides it
+
+**Code:** `cms_builder.two_sided_mesh`, `cms_builder._add_reverse_faces`
 
 FO3's `hkPackedNiTriStripsData` (20.2.0.7) has no per-triangle normal and its
-winding is random: the render-skin oracle (`collision_winding_truth.py`)
-scores 133 of 267 horizontal road faces inverted, 295 of 652 in nv_rocks;
-the stock detector flags 265 of 290 office-kit meshes. FNV plays on these
-files, so its Havok collides both sides. Skyrim's CMS carries a welding type
-(`hkpWeldingUtility::WeldingType`: ANTICLOCKWISE 0, CLOCKWISE 4, TWO_SIDED 5,
-NONE 6) and vanilla writes 0 in all 346 sampled blocks. Writing TWO_SIDED (5)
-was tried first and the player still fell through roads and floors, so the
-engine does not honour the byte; it is back to 0. FO3/FNV sources instead
-always run the winding repair (`repair_inverted_floors`), which is otherwise
-gated per plugin; the render mesh is the authored surface. Scored offline:
-roads 133 inverted to 0, nv_rocks 295 to 0, office/hallsmall 2 to 0.
-
-**Round 4 rebased this onto the twin/nearest rule** that replaced steps 1-3
-([why](asset_convert_collision.md#morroblivion-collision-is-copied-render)).
-The principle is the one this section already relied on — the render mesh is
-the authored surface — so the rebase is a change of matching method, not of
-evidence, and it matters more here than anywhere: FO3 packed data carries no
-per-triangle normal, so step 0 is structurally inert and the render mesh is
-the ONLY signal. Re-scored on 44 architecture meshes: **815 inverted -> 0**,
-no residual on any mesh.
+winding is random (133 of 267 horizontal road faces face down, 295 of 652 in
+nv_rocks). FNV never cared: its packed shape builds every triangle with welding
+type NONE and no welding info, so each one collides from both sides. Skyrim
+has no such setting, so every FO3/FNV mesh-collision triangle ships twice, once
+each way, with FNV's own welding values, and FO3/FNV meshes never run a winding
+repair. The decomp addresses, the drop-test measurements (megatondecksupportmed
+3 of 25 points falling through as shipped before, 0 after; megatoncommonhouse 5
+upper-surface fall-throughs fixed) and the layout the navmesh reads are in
+[two-sided collision](asset_convert_collision.md#two-sided-collision).
 
 ### <a id="static-collection-parts"></a>Static-collection parts
 
@@ -400,6 +599,41 @@ entries get the same authored offset. The tree is read from the plugin's own
 export, then its masters'; it needs the FO3/FNV IDLE `ANAM.Parent` the
 exporter now writes ([idle-anam-data-swapped](tes4_export_falloutnv.md#idle-anam-data-swapped)).
 
+## <a id="work-stations"></a>Wall leans and work stations stand on their entry
+
+**Code:** `asset_convert/nif/furniture_markers.py` (`LEAN_REF`, `STATION_REF`,
+`_seat_kind`), the seat's `anim` written by `nif_converter._convert_furniture_markers`
+and `items.furn_markers` (FNPR), `items.COUNTER_LEAN_KEYWORDS`. Ported from
+ThyMrMan's fork (commit `363c2af3`).
+
+FO3/FNV number furniture markers their own way; the idles that pick on
+`GetFurnitureMarkerID` say what each is: 1-6 beds, 11-14 chair sides, 15 stool,
+16 pod, 17 floor sit, 18 restrained sit, **19 wall lean**, 20 child bar, **22
+work station**. Oblivion's NIFs use only 1-4 and 11-14, so no TES4 seat changes.
+Read as chair entries, 19 and 22 put a seat 55 units ahead at chair height: Butch
+sat inside the wall in Vault 101 (`wallmarker.nif`), and Moira sat at her
+workbench in Craterside Supply (`workbenchmarker.nif`, picked by her sandbox
+`MegMoiraOfferServices8x12`). Neither id has an authored enter animation
+([stool-entries](#stool-entries)); `wallmarker.nif`, `workbenchmarker.nif` and
+`barkeep.nif` each hold one entry at the origin, where the actor stands.
+
+| FO3/FNV id | Skyrim seat | Vanilla model it copies |
+|---|---|---|
+| 19 wall lean | on the entry, floor height, FNPR type 4 (lean), front entry | `WallLeanMarker`: marker at the origin, z 0, type 4, front, `FNPR 00010004` |
+| 22 work station | on the entry, z 32, type 1 (sit), behind entry, keywords FurnitureSpecial, FurnitureCounterLeanMarker, RaceToScale | `CounterLeanMarker`: marker at z 32, type 1, behind, `FNPR 00020001`, those 3 keywords |
+
+A work station's sitter faces the marker's own orientation (heading offset 0),
+as the FO3 stool's does; a wall-lean marker points AT the wall, so the leaner
+turns round (+π, the default offset). Measured on the headless instance: with
+offset 0 on both, Moriarty leaned on his balcony rail correctly (`CounterLean`,
+`MegMoriartyBalcony8x2`), but Butch (`CG03ButchLeanMarker`, Vault 101) leaned
+face-first into the wall; with +π his back is to it. Fallout 3 meshes with id 19: `wallmarker.nif`,
+`benchsuburban02clean.nif`, `furnituremarker19.nif`; with id 22: 13, among them
+`barkeep.nif` (`CounterLean`), `workbenchmarker.nif`, `blackboardmarker.nif`,
+`anvil01.nif`, `microscope01.nif`, `pushupsmarker.nif`, `cookingstove.nif`.
+New Vegas adds the Pitt welding markers (19) and 20 meshes with 22. Skyrim has
+no per-station idles, so every work station becomes the counter lean.
+
 ## <a id="gun-graph"></a>Guns are hand type 13, not crossbows
 
 **Code:** `asset_convert/havok/gun_anim_falloutnv.py`,
@@ -460,6 +694,26 @@ The jump, sprint, shout and horse selectors key on `iRightHandEquipped` /
 `iLeftHandEquipped`, which the engine fills from the same hand-type routine
 (id 38821) while the weapon is drawn, so they are in `HAND_TYPE_VARS` and
 get a type-13 entry like the `iRightHandType` slots.
+
+### <a id="classes-without-gaits"></a>Fallout 3's rifles have no walk clips of their own
+
+New Vegas authors walk and run clips for every gun class in both views
+(`_male/locomotion/2hrforward.kf` and so on). Fallout 3 does only in first
+person. In third person its `_male/locomotion/` holds walk clips for `1hp` and
+the melee classes, and the `mt*` set in `male/` and `female/`, but nothing for
+`2hr`, `2ha`, `2hh` or `2hl`. Their `2hraim` and similar clips are the upper
+body; the legs come from the shared `mt` walk, composed by priority as in
+[turn clips](#turn-clips-are-overlays).
+
+`loco_machine` assumed at least one direction clip and indexed an empty list,
+which crashed the Fallout 3 creatures stage (`IndexError` in `loco_machine`)
+before any gun graph was written. A class with no gait (`has_gait`) now returns
+None, and `class_selector` gives it the vanilla slot's generator
+(`HumanoidGraph.vanilla_slot`): the crossbow's direction blend in
+`1hm_locomotion`, and the vanilla sprint for `sprint_selector`. `moving_gen`
+then always blends that class' aim pose over the vanilla legs, as Fallout 3
+layers its aim clip over `mt`. Ported from the ThyMrMan fork (commit
+`3f8d112ce`), which found it in its Fallout 3 play-test.
 
 ### <a id="accum-root-identity"></a>The accum root plays as identity; NonAccum carries the 90°
 
@@ -537,6 +791,130 @@ and no sprint at all, so the overlay is the whole answer for the jump
 selectors, and sprint plays the class' `fastforward` run clip in both side
 selectors (the blend of two copies is the clip itself).
 
+### <a id="sneak-layers"></a>Sneak is a layer under the gun clips
+
+**Code:** `gun_anim_falloutnv.py` (`compose_layer`, `_sneak_plan`), `clip_retarget.lay_over` (`blend_ties`),
+`gun_graph_falloutnv.py` (`loco_machine` with the `sneak` prefix, the attack and draw sneak switches),
+`gun_patch_falloutnv.py` (`patch_locomotion`).
+
+FNV composes a sneaking stance from layers by block priority. Third person ships a sneak set per class
+(`sneak1hpaim` is a full-body crouch, `Bip01 NonAccum` at Z 24.9 against 64.4 standing), but its sneak walk is
+`sneakmt<direction>` (every block priority 30) under the class's sneak aim (legs 25, spine 30, right arm and head
+35); only `2hh` ships its own `sneak2hh<direction>`. First person ships no sneak gun clips at all: `sneakmtidle` and
+`sneakmt<direction>` drive `Bip01 NonAccum` 40 units down at priority 28, over the aim clip's 25, and every
+first-person bone (camera included) hangs under NonAccum. Equal top priorities share the weight evenly
+(`NiBlendInterpolator::ComputeNormalizedWeights` in the FNV decomp), so a tie is a half-and-half mix.
+
+The converter bakes the same layers: a class without its own sneak walk gets `sneak<class><direction>` from
+`sneakmt<direction>` with the class's sneak (else standing) aim laid over it, and a class with no sneak set of its
+own (all of first person) gets `sneak<stem>` for its aim, attack, reload and draw clips with `sneakmtidle` laid
+under them. The first-person retarget keeps the drop: translated bones follow the source's world offset from the
+anchor's rest. Before, the gun's sneak walk was the crossbow's (`SneakWeap_DirectionMSG` in `1hm_locomotion` had no
+gun entry) and the first-person view never lowered.
+
+A translated bone is placed at its own rest world position plus that offset (`clip_retarget._pose_frame`), never on
+top of a moved parent. Skyrim's first-person `NPC COM` hangs under `NPC LookNode`, and both are translated, so the
+parent-relative form counted the 40-unit sneak drop twice: the body fell 80 while the camera fell 40, and the arm
+IK could not reach the hands back. The hand landed 4 units low for `1hp` and 8 for `2hr`. The rifle's hand is only
+~13 units ahead of the camera, so 8 units pushed it out of view. In FNV's own rig the sneak clips keep the hands where
+the standing aim has them relative to the camera, and now the converted clips do too. Third person (`COM` under
+`Root` alone) and Morrowind (no `LookNode` mapping) are unchanged; a retargeted third-person clip is byte-identical.
+
+An attack, reload or draw switches stance mid-clip, in step (`sneak_switch_gen(sync=True)`: vanilla's
+`DefaultSyncBlendTransition`, `FLAG_SYNC` with `duration` bound to `blendDefault`, which vanilla's own SneakStart/
+SneakStop switches use). It used to play out in the stance it began in, but the body blend's lower half (the
+`AttackStand` pose) already followed the stance while the fire/reload half owns the camera. Standing up
+mid-reload put `LookNode` at 120.5 and `Camera1st` at 80.5 for the rest of the reload (measured on the test
+instance, `Reloadjsneak` over `AttackStand_Stand`), and the arms rose above the view. FNV plays the reload on as
+the sneak layer leaves, which the synced switch reproduces.
+
+Turns are part of the stance too. First person ships no class turn clips, only `mtturnleft`/`mtturnright`
+(`Bip01 NonAccum` at priority 1, `Bip01 Translate`/`Rotate` at 31), so a class on `mt` stand-ins (every two-handed
+gun) turns with `mtturn<side>` filled with its aim. The turn is the lower body of the ready machine's body blend, and
+the crossbow's lower-body weights own `LookNode` and the camera, so turning in place while sneaking put the rig back
+at standing height (`LookNode` and `Camera1st` 120.5, read in a live game in `TES4Gun_2hr_Turnleft` with
+`iIsInSneak` 1) under the crouched aim. The gun pops up for as long as the turn plays, which mouse-look during
+back-and-forth movement triggers often. In FNV `sneakmtidle`'s NonAccum (28) outranks the turn's (1), so the crouch
+holds. The converter bakes `sneak<class>turn<side>` like the other stance clips (`turnleft`/`turnright` are in
+`SNEAK_STANCE_ACTIONS`), and the ready machine's sneak switch plays it. That adds 14 first-person clips per game with
+`LookNode` at 80.5, like the sneak aim. Third person already had them from `sneakmtturn<side>`. `1hp` has its own
+first-person run, so it gets no stand-in turn; it turns in its idle pose, which already switches to sneak.
+
+A pose-only clip (a level aim or loop synthesized from another clip's first frame, `clip_retarget.first_frame_pose`)
+keeps each track's block priority. It used to drop them all to 0, so laying `sneakmtidle` under it handed the arms
+to the sneak layer's unarmed crouch (priority 20) over the aim's 45: the hand sat 52.5 units below the camera in
+FNV's first-person `sneak2hrattackloop`/`is` (the turrets' and sentry bot's loop) and in FO3's `sneak2haaimis` and
+`sneak2haattackloopis`, so the assault rifle vanished when aiming down sights while sneaking. Those six clips now
+match their standing versions (`2hr` hand at z -9.8). Every other pose clip in both games is byte-identical.
+
+### <a id="rotation-precision"></a>Gun clips keep 48-bit rotations
+
+**Code:** `hkx_anim.write_clip_hkx` (`rot_quant`), `gun_anim_falloutnv.convert_one`.
+
+A gun held still in first person shook visibly. FNV's `2hraim` is steady (the weapon's turn against `Camera1st` is
+0.0000° frame to frame), and so is our retarget before it is written. The jitter came from the writer: Havok's
+spline compression at THREECOMP40, vanilla's default (12 bits per quaternion component), rounds every bone of the
+arm chain on its own each frame. The written clip's weapon then zigzags about ±0.04° (mean 0.0376°, max 0.0958° per
+frame), and in game the gun's pitch and yaw hopped by ~0.06° every frame or two. The gun is long and close to the
+camera, so that reads as a fast shake. The gun clips are written at THREECOMP48 (15 bits): 0.0052° mean, 0.0104°
+max per frame, 10% larger files (`2hraim` 18,720 → 20,560 bytes). Creature clips keep THREECOMP40.
+
+### <a id="hand-follow"></a>First-person hand follow
+
+**Code:** `gun_patch_falloutnv._hand_follow`, `tes_runtime/legacy/gun_pitch.cpp`.
+
+Skyrim turns the first-person arms by `PitchOffset`, which the engine keeps at `f1stPitchOffsetTarget` (0.75) of the
+look pitch: measured 45.4° at a 60° look. New Vegas (`PlayerCharacter::UpdateArmRotation`) follows by
+`fFirstPersonHandFollowMult` (0.85, through `acos(cos²θ)`), and fully while an equip, unequip, attack or reload
+group plays or in iron sights, chasing the target in `fFirstPersonHandChaseSecondsAttack` (0.05 s) up and
+`fFirstPersonHandChaseSeconds` (2 s) back. The first-person 0_master gets a modifier list beside vanilla's look
+twist, on while the DLL sets `bTES4GunHandFollow`: one twist undoes vanilla's (same angle, reversed axis), one turns
+the look node by `fTES4GunHandPitch`, New Vegas's arm angle the DLL computes each frame.
+
+### <a id="authored-blends"></a>Crossfades take each clip's authored blend
+
+**Code:** `gun_anim_falloutnv._blend_times`, `GunGraphBuilder.crossfade`.
+
+A New Vegas clip keys its crossfade in frames: `Blend: n` both ways, `BlendIn: n` and `BlendOut: n` one way (walk
+and run clips `Blend: 9`, the hip aim `Blend:3`, the iron-sight aim `Blend:6`, attacks `BlendIn:1`). On a sequence
+change (`Animation` play path in the decomp) the crossfade lasts the larger of the old clip's `max(Blend, BlendOut)`
+and the new one's `max(Blend, BlendIn)`, over 30 (the constant at 0x0101db88), divided by `fAnimationMult` (1.0);
+with neither keyed it is `fAnimationDefaultBlend`, 0.2 s (read from FalloutNV.exe at 0x0101df44; no shipped ini
+sets it). The manifest keeps each clip's `blend` seconds (`in`, `out`, None when unkeyed).
+
+### <a id="direction-crossfade"></a>Direction changes crossfade
+
+**Code:** `gun_graph_falloutnv.direction_machine`.
+
+Skyrim's `Direction` steps in eighths on a key change and its cyclic direction blend follows in one frame
+([no ease](asset_convert_animation.md#cyclic-blend-no-ease)): a 10mm strafe left to right turned the gun 0.9° in one
+30 ms sample. New Vegas crossfades movement groups. The gaits are one state per eighth of `Direction`, each a
+fixed-direction blend on clips of its own; an expression assigns the band (`iTES4GunDirBand`, also the machine's
+start state) and raises `TES4GunDir<k>` as `Direction` enters band k, and the wildcard transition crossfades,
+synced, for the gait clips' authored blend (0.3 s).
+
+### <a id="sprint-clips"></a>Generated sprint clips
+
+**Code:** `gun_sprint_falloutnv.py`, `gun_moves_falloutnv._run_clip`.
+
+FNV has no sprint, so each class's `<class>sprint` is generated from its run clip (`<class>fastforward`, or the
+first-person `mt` stand-in): the spine's swing about its mean pose times `SWAY_GAIN`, and `Bip01 Neck`, which both
+clavicles hang from, turned `LOWER_DEGREES` down about the line between the clavicles with `Bip01 Neck1` (the head)
+kept in place, so both hands stay on the gun while it drops. In first person the spine has no motion (FNV's
+`1hpfastforward` keys only `Bip01`, `Camera1st`, and `Bip01 Translate` at 0.55/0.4 units), so the sway there is
+`Bip01 Translate`'s bob times `BOB_GAIN`.
+
+The amounts come from vanilla Skyrim's crossbow, the closest gun. From `CrossBow_RunForward` to
+`CrossbowSprintForward`, the first-person hand moves only 0.8 units down relative to the camera (4.4 in third person)
+and turns about 22°, and its sway grows from (2.6, 1.1, 0.7) to (2.1, 2.5, 3.3). A 30° turn lowered our first-person
+hand 9 units, too low. At 10° it drops 3.5 units and sways (2.2, 0, 2.0).
+
+Only the one-handed classes ship a first-person run (`1hpfastforward`, `1hmfastforward`). The others run on
+`mtfastforward`, which keys `Bip01` and NonAccum alone, so their hand never moves against the camera (range 0) and
+there is no bob to amplify. A run without a `Bip01 Translate` track borrows the bob of the first gun class with its
+own run (`_sprint_plan`'s `bob`, applied in `_amplify_bob` by phase about the clip's own pose). The `2hr` sprint now
+sways (2.2, 0, 1.6). Third person has no `Bip01 Translate` and ignores the donor.
+
 ### <a id="stale-slot-13"></a>Vanilla already has a state 13
 
 `1HM_Readied_BehaviorGraph` (in `1hm_behavior` and its first-person copy)
@@ -592,6 +970,56 @@ trigger trio fires 11 times a second. Non-loop attacks keep the
 `weaponSpeedMult` binding. Whether the engine's crossbow release path
 keeps up at that rate is measured in game, not assumed.
 
+<a id="spin-attacks"></a>**A spin attack spins up, loops while held, and stops on release.** The flamer
+(`AttackAnim` 86, `attackspin2`) and the minigun (80, `attackspin`) are automatic, but their attack clip is a
+spin-up: `2hhattackspin2` keys `Fire` at 0.167 s and `Loop` at 1.0 s of 1.333, `2hhattackspin` `Fire` at
+0.967 and `Loop` at 1.633 of 2.5 (both views also key `start` and `end`; sequence type 9 reads them as actions
+0-3, decomp `tesanimgroup.cpp` ~936). The class ships a separate 0.2 s `2hhattackloop` with no keys that no
+spin gun names. A spin attack whose clip has a `Loop` key and whose class has a loop clip is a small machine
+(`_spin_gen`), three states:
+
+- **SpinUp:** the spin clip cropped to `Fire`, no shot. At `Fire` (`TES4GunSpinFire`) it goes to Held while
+  the trigger is held and the magazine lasts (`SPIN_HELD`), else to Stop.
+- **Held:** see [the held phase](#spin-held-phase); leaves for Stop at the end of a pass (`TES4GunSpinPass`)
+  once `SPIN_HELD` fails.
+- **Stop:** the aim pose, entered on the clip's own blend (else `fAnimationDefaultBlend`), raising the next
+  pull's window and `TES4GunFireEnd`.
+
+The spin clips play at authored speed, not `weaponSpeedMult`: an automatic's WEAP speed is its shots per second
+(`gun_speed`), so once the heavy guns converted as guns the flamer's one-second spin-up ran in an eighth of one.
+Every automatic spin gun in both games authors `AnimAttackMult` 1.0. A clip generator's triggers count from its
+crop's start, so every trigger time in the machine is crop-local (written in whole-clip seconds they fired
+together on the last frame, and a minigun stopped firing for the rest of a session).
+
+<a id="spin-held-phase"></a>**The held phase loops the spin clip, not the class' loop clip.** Fallout never plays
+`attackloop` for a spin gun: sequence type 9 rewinds the spin clip by `Loop` âˆ’ `Fire` each time it passes `Loop`
+while sustained fire holds (decomp `animation.cpp` 5964-5982), and shots come from a timer at
+1/(`FireRate` Ã— mult) (`AutoFireProcess::UpdateAutoFire` @fnv 0x00929df0), not from the clip. The converter played
+`2hhattackloop` while held, which has no camera track, so the minigun's first-person view rattled only during
+one `Fire`â†’`Loop` pass (`2hhattackspin` keys `Camera1st` Â±3.75 units fore-aft every frame of it) and then sat
+still. Held is now a blend (`timer_blend`) of the spin clip cropped to `Fire`â†’`Loop` and looping (body, camera)
+over the shot timer: the loop clip looping at `fGunLoopSpeed`, one shot per pass, swapped on a mid-pass check
+for the same clip without the shot once `SPIN_HELD` fails (`_shot_timer`), weighted on no bone (an all-zero
+`hkbBoneWeightArray`), so the rate is the gun's from the first shot. The timer loops rather than alternating two
+single-play states: each state switch cost a frame, so the minigun's 0.05 s pass took 4 frames at 60/s and it
+fired 62 rounds in a 5 s hold against New Vegas's 80 (now 82-83; the check lets at most one round follow the
+release). On release the spin finishes its pass; a press inside that pass resumes fire with no new spin-up. Measured on headless New Vegas (`fallout_instance`; `Camera1st` is the global at 0x11E07D0, which
+`PlayerCharacter::UpdateCamera` @fnv 0x0094ae40 copies into the view): the rattle runs from 1.0 s until 0.67 s
+after the release of a 5 s hold (`temp/fo3_minigun_shake/proof/`).
+
+<a id="spin-release"></a>**A release fires nothing more, and the spin stops at the next key.** Measured on
+headless New Vegas and Fallout 3 (two trials each, the barrel `##MinigunBarrel`'s rotation read every frame):
+a press released before `Fire` (0.3, 0.6, 0.9 s) fires no round, the spin-up runs on to `Fire` and the barrel
+stops about 0.15 s later; one released after `Fire` (1.2 s) fires only while held (4 rounds at 20/s) and the
+pass runs on to `Loop` before the barrel stops; a 3 s hold the same. Neither game plays the clip's `Loop`â†’end,
+and the barrel ends at rest (0Â°). The converter fired the spin-up's shots whatever the release (5 rounds per
+press) and played `Loop`â†’end on release (the barrel slowing for 1.4 s). The gun's own parts follow the machine:
+the spin clip's whole part sequence spins up, `<event>_loop` (`Fire`â†’`Loop`, looping) is raised just before
+`Fire`, and Stop raises `<event>_stop`, the clip's first, resting frame clamped (`gun_parts_falloutnv._spin_phases`).
+The Gatling laser (`attackloop`, 74) is no spin gun: both games fire it from the first frame of a press
+(1, 5, 11, 19 cells for 0.1-1.0 s presses in Fallout 3; 2, 8, 17, 29 in New Vegas). Proof:
+`temp/fo3_minigun_tap/proof/`.
+
 <a id="reload-on-the-window"></a>**The empty-magazine check sits on the
 re-attack window too.** The reload transition was only on
 `TES4GunFireEnd`, but a held or spammed trigger takes the
@@ -622,6 +1050,99 @@ entry; vanilla ships 12-entry left-hand selectors against 13 types and the
 engine clamps. Iron-sight variants are skipped — no zoom variable exists in
 the graphs to blend them — and first person keeps the cloned crossbow entries,
 since no FNV first-person clips are converted.
+
+## <a id="creature-guns"></a>Creature guns: a shot clip per gun class
+
+**Code:** `hkx_behavior_falloutnv.claim_gun_clips`, `behavior_gun_falloutnv.build_gun`.
+
+A FO3/FNV creature plays the attack set of its equipped weapon's animation type, so its clip names carry the
+class: Liberty Prime `1hpattackright` (the laser) and `1gtattackthrow` (the bomb), the protectron
+`specialanims/1hpattackright` (hand laser) and `2hlattackright` (head laser). The creature graph used to claim
+every `*attack*` clip as a melee swing (weaponSwing / preHitFrame / HitFrame at RNAM reach), and `specialanims/`
+was never read, so no FO3 gun creature fired a round: the converted protectron punched with the unarmed form, and
+Prime, whose race reach is 32, never reached a target (fo3 m11_8). Census of the FO3 creature graphs before the
+fix: eyebot, mistergutsy, protectron, robobrain, sentrybot, sentryturret, minisentryturret and libertyprime carried
+HitFrame only.
+
+Now the `<class>attack*` clips of the shot classes (`1hp`, `2hr`, `2ha`, `2hh`, `2hl`) leave the melee set. Each
+class keeps one shot clip (its `attackright`, else its first), and the graph's `GunFireState`, entered on the
+`TES4GunFire` that FalloutRuntime sends a gun holder for the AI's or the player's attack press
+([own the click](../commentary/tes_runtime_guns.md#own-the-click)), selects the clip by `iGunClass` (the runtime
+writes it on every graph of the actor) and raises `arrowRelease` at the clip's hit key (40% in without one), the
+trigger the runtime fires the gun on. The clip's animationdata carries the same `arrowRelease` instead of a melee
+hit window. Throw classes (`1gt`) keep the bow path.
+
+A creature also needs what the humanoid gun graphs got from FalloutRuntime's hand type 13
+([gun-graph](#gun-graph)): (1) a draw, the `Gun` equip stance (`<class>equip` / `<class>unequip` of the first
+shot class), which the equip dispatch plays for `iRightHandType == 13` and which replies `weaponDraw`; and (2) an
+attack route, an `ActionRightAttack` IDLE leaf on `GetEquippedItemType == 12` (the crossbow the runtime answers
+for a gun) sending `TES4GunFire`, beside the bow leaf (`creature_idles._build_bow_idles`). Measured on Prime and a
+protectron before (fo3 m11_14): the laser drawn by console stayed out, but the AI never attempted an attack
+(graph_trace: ActionIdle only), and an armed protectron refused combat; unarmed it punched at once.
+
+The AI's attack is that leaf only once the race may equip the gun: the race VNAM bit is the weapon's
+converted animation type ([race weapon bits](tes5_import_actors.md#race-weapon-bits)). Then (fo3 m11_16) Prime
+drew the laser in combat and fired ONE round, and the trace showed `ActionRightAttack` refused on every frame
+after it: FalloutRuntime fires once per press and releases the press only on the graph event
+`TES4GunAttackEnd` ([one press](tes_runtime_guns.md#one-press)), which the humanoid gun graphs raise and the
+creature shot clip did not, and the AI never sends `ActionRightRelease`. The shot clip now raises
+`TES4GunAttackEnd` at its end beside `returnToDefault`.
+
+## <a id="creature-aim"></a>Creature aim: a graph aim modifier was the wrong fix (reverted)
+
+Liberty Prime drew the laser at bus 01 and UseWeapon sat in state 5 because the aim check read his body
+pitch, set from 0.75 of his height while the check measured from his hand. The fix is the
+[embedded gun origin](#embedded-gun-origin).
+
+Tried first and reverted (fo3 m11_31 .. m11_37): declaring `bAimActive`, `AimPitchCurrent`,
+`AimHeadingCurrent` on gun-creature graphs with a BSDirectAtModifier, as 0_master's dragon-rider modifiers do.
+The check (0x69b190) takes the actor's heading MINUS `AimHeadingCurrent` with no `bAimActive` test, so any
+non-zero report turns the aim away from a target the body already faces. Measured: from the `WEAPON` bone,
+heading 90 (the limit); from an actor-frame bone, 90 with `targetLocation` bound to the engine's world-space
+`TargetLocation` (read as model space; vanilla never binds it, `directAtTarget` takes the target from the
+engine), then 70 unbound. Vanilla humans run no aim modifier on foot: `bAimActive` stays off and the check
+reads the actor's own pitch.
+
+## <a id="embedded-gun-origin"></a>An embedded gun fires from Skyrim's aim height
+
+**Code:** `asset_convert/havok/weapon_node_falloutnv.py`; `hkx_behavior.generate_creature_project` (`gun_node`),
+`creature_pipeline._seat_nodes`, `hkx_anim._merged_tracks` (tracks follow a bone's authored `source`).
+
+Skyrim's UseWeapon (SkyrimSE 1.6.1170 0x6ed080) takes its start point from the `WEAPON` node (0x286b70),
+turns the actor toward the aim point (0x693fa0, a movement-controller look-at), and fires only when the
+heading and pitch from `WEAPON` agree within 5 degrees (0x852f10; `fAIUseWeaponToleranceDegrees` 10 x 0.5,
+which Skyrim.esm does not override). The look-at pitches the actor from 0.75 of its bound height: Liberty
+Prime (BSBound top 709) read angle X 8.72 at 1,376 and 8.24 at 1,406 from his bus-01 trigger, both an
+origin of 532 (0.75 x 709 = 531.8; his nearest node, `Bip01 Spine3`, at 552 would read 9.0). His `WEAPON`
+node was FO3's `Weapon` hand bone at 297, where the trigger sits 1.3 degrees up: the check failed by about
+9.5 degrees, UseWeapon sat in state 5, and the shots it did fire (along angle X from the hand) went into the
+ground (m11_28). For a human the hand and 0.75 of the height nearly coincide.
+
+FO3 fires an embedded weapon (WEAP DNAM Flags1 0x20, no model in a hand) from its NNAM projectile node
+(Prime: `ProjectileNode_Laser`, his head, +673) and has no aim gate (FNV decomp `ProcessUseWeapon`
+0x008f7730). So a creature folder whose CREA carry an embedded gun gets a `WEAPON` bone under the root, in
+the actor's frame, on that node's x / y at 0.75 of the skeleton's BSBound top, written into both the
+skeleton.hkx and the converted skeleton.nif. The authored hand keeps its animation as `TES4WeaponHand`
+(Skyrim's names are case-blind, so `Weapon` would clash). FO3: 13 creature folders (Prime, protectron,
+Mister Gutsy, robobrain, eyebot, sentry bot, both turrets, giant ant, queen ant, mirelurk king, bloatfly,
+centaur); none skins a vertex to `Weapon`.
+
+## <a id="creature-shot-attack-state"></a>A creature shot walks the engine's bow handshake
+
+**Code:** `behavior_gun_falloutnv.build_gun` (GunFireState's enter / exit events),
+`gun_vocabulary_falloutnv.SHOT_ENTER_EVENTS` / `SHOT_EXIT_EVENTS`.
+
+Skyrim's UseWeapon counts a shot from the actor's attack state (bits 28-31 of the actor flags at +0xC8;
+SkyrimSE 1.6.1170 UseWeapon tick 0x48a470): after its attack press (exec state 0x11) it waits for attack state
+2, 4 or 12 (bow released), then counts the shot when the state comes back as 0, 3, 5, 13 or 14 (exec 0x12 ->
+0x0a, `inc word [exec+0x36]`). Otherwise it drops to exec state 0x0b and presses again. A gun creature's shot
+clip raised only `arrowRelease` and `attackStop`, which leave the attack state at 0: Liberty Prime fired MQ11's
+scripted `UseWeapon libertyPrimeLaser ... MQ11Partybus02 3 0 0` (one burst of three) 69 times and more at a bus
+already destroyed, exec state 0x0b, actor flags 0x41, and never went on to bus 03 (fo3 m11_42, MQ11LD 23).
+
+GunFireState now raises vanilla's bow handshake as the Falmer bow chain does: `BowDraw`, `arrowAttach`,
+`bowDrawn`, `BowRelease` on entry (attack states 8 -> 11), `arrowRelease` at the shot (12), `bowReset` and
+`attackStop` on exit (13, then 0).
 
 ## <a id="gun-animations"></a>Gun clip selection
 
@@ -700,6 +1221,44 @@ for a skeleton bone now keeps its name (`_merged_tracks`); the rename
 applies only to names the skeleton lacks. The flip is skipped for FO3/FNV
 sources: FNV attaches the weapon NIF to `Weapon` with identity, and the
 barrel is the mesh's +X, which is the bone's X.
+
+<a id="clip-file-names"></a>**Every game's clip files carry the game's name.** Skyrim binds a clip
+generator to its animation by the file name alone, not the folder: with Morrowind's thrown weapons and New
+Vegas both installed, New Vegas's `TES4Gun_1gt_Idle_Stand` (animation `Animations\FALLOUTNVGuns\1gtaim.hkx`,
+composed index 885 in `firstperson.hkx`) was bound live to index 1082, `Animations\MORROWINDGuns\1gtaim.hkx`
+(bridge read of the clip generator's `+0x70`, its local time stuck at 0). That clip is in Morrowind's
+hand-type-14 set, not New Vegas's, so it was never loaded and the drawn throwing spear stood in the reference
+pose: no arms in first person, hanging arms in third (screenshot 261); moving looked right only because
+locomotion took over. Removing Morrowind's two sidecars from the test instance fixed it; putting them back broke
+it again; Fallout 3's sidecar alone did not (its project fragment was left out). Fallout 3 and New Vegas share
+every gun clip name (`1hpaim.hkx` ...), so the same collision hits them. `clip_file` now names each clip
+`<namespace>_<stem>.hkx` (`falloutnv_1gtaim.hkx`, `morrowind_1gtaim.hkx`), the manifest records it as `file`,
+the set's preload hashes use it, and a full rebuild discards the old names, loose or archived
+(`drop_stale_clips`).
+
+<a id="held-weapon-bone"></a>**A clip without a weapon track holds the draw's
+grip, not the skeleton rest.** FNV never resets a bone no playing clip keys:
+it keeps the last clip's value. Many clips carry no `Weapon` track (census of
+the export: third person, every `2hh` aim at every pitch and stance,
+`2hlaimdown`/`up`, the `2hr` and `2ha` iron-sight pitches, `1hpaim`, `1lmaim`;
+first person, `2hhaim`), so in FNV the gun stays where `<class>equip` left
+it. The retarget filled them with the skeleton's rest instead, and for `2hh`
+the rest is 35° off the held grip (hand-relative barrel (0.99, −0.05, −0.12)
+at rest against (0.88, −0.02, 0.47) at the end of `2hhequip` and the first
+frame of every `2hh` attack): the flamer pointed at the floor and its left
+hand sat 19 units off the handle, and in first person the drawn flamer was
+below the view (headless New Vegas shows it at the bottom center, level).
+`held_kf` names the stance's equip clip (else the standing one), and
+`retarget_gun_clip` fills a still-missing weapon bone from its last frame,
+after the aim fills. After: `2hhaim` level, the left hand on the handle at
+the attack clips' place (27.2, −5.0, −15.7 in the weapon frame).
+
+The walk and turn clips a class borrows from the generic `locomotion/mt*.kf` (every first-person class but
+`1hp`: 7 classes, 10 clips each, in both games; third person, the turns of 7 FO3 and 3 FNV classes) have
+no class in their name, so `held_kf` found nothing for them and their Weapon bone fell back to the rest
+again: walking tipped the flamer 35° out of the left hand and below the view (live, Weapon's local rotation
+changed from the aim's the moment `2hhforward_1st` started). A borrowed clip now takes the held pose of the
+aim clips it is filled from; live, Weapon's local transform no longer moves when the player starts walking.
 
 **A declared reload letter need not exist for the class.** All 12 `2hh`
 handle weapons (minigun, flamer, gatling laser, plasma caster) declare
@@ -800,6 +1359,24 @@ the sight follow. Measured after: hands, `Weapon` and `##SightingNode` at
 0.13 s to a 91-frame clip. The third-person rig has no camera anchor and
 keeps the rotation-only retarget.
 
+<a id="support-hand-on-the-gun"></a>**The support hand sits on the gun, not
+on FNV's camera or arm angles.** The gun hangs on the right hand (`Weapon`
+keeps FNV's world rotation and its offset from the hand), so where the left
+hand lands on it depends on the arms. Measured in the weapon's own frame,
+frame 0, FNV rig vs our clip: third person (rotation-only) put the left
+wrist 3.9 units off in `2hraim` and 5.0-5.4 in `2haaim` (the hand floating
+off or sinking into the forend), first person (camera-anchored IK) about 2.
+A clip whose name says the left hand holds the gun (a `2h*` class, or an
+iron-sight `is` clip) now gives the left arm an IK chain against the
+`Weapon` bone (`SUPPORT_ARM`, `arm_chains`): its target is our `Weapon`
+position plus FNV's weapon-to-left-hand offset, solved after the other arm
+so the gun is already in place (`retarget_clip`'s second IK pass). After:
+both wrists 0.00 units from FNV's place on the gun in `2hraim`, `2haaim`,
+`2hraimis` and `1hpaimis`, both views. What is left is 1.3 (third person)
+and 2.1-2.2 (first person) units at the finger joints, the same on both
+hands: Skyrim's longer fingers. A one-handed clip's free left hand keeps the
+old chains.
+
 An iron-sight clip is composed over its own stance first (`_fill_clips`:
 iron aim, then hip aim), as is a synthesized iron aim; the hip-only fill
 dropped `1hpattack3is`'s left forearm and hand (no tracks) 41 units below
@@ -859,24 +1436,388 @@ arms in first, no gun animation at all. The sequence plays at 1.0 while a
 fire clip plays at `weaponSpeedMult`; reload and equip clips play at 1.0,
 so only the slide of an automatic can drift.
 
+<a id="gun-part-aim"></a>**The aim clip poses the parts too.** A drawn FNV weapon's parts are where
+its class's aim clip keys them, not at the mesh's rest: the throwing knife's whole body is the part
+`##Throwingkinfe`, whose rest lies 10.6 units and 63.8 degrees away from where `1gtaim` holds it, so an
+offline replay of the aim (skeleton, clip, mesh, 55 degree first-person FOV) missed the headless New
+Vegas screenshot until the part track was applied, and then landed on it exactly. Measured over New
+Vegas's weapon meshes against their own class's level aim (`temp` census by WEAP model and anim type):
+24 of the 273 meshes with `##` nodes have a part off its rest by more than 0.5 units or 2 degrees,
+17 by more than 3 units and 17 by more than 20 degrees (the knife, the dynamite's lighter at 170 degrees,
+the binoculars, cocked hammers, the BB gun's carton, triggers and shotgun shells). The aim clips were
+left out because their frame-0 trigger restarts the mesh sequence every cycle; a static pose restarted
+looks the same, so they now raise it like every other clip.
+
+<a id="gun-part-views"></a>**Each view's weapon model plays its own view's part tracks.** The mesh
+sequences were built from the `_male` clips only, and both weapon models (the third-person one and the
+first-person one) played them, so a part the hand carries followed the third-person hand while the
+first-person hand moved elsewhere. The tracks differ most exactly there: per frame, `_male` against
+`_1stperson`, the Fat Man's `##NifRound` in `2hlreloada` is up to 55.5 units apart, the 9mm's `##Clip`
+in `1hpreloada` 58.3, the rifle's `##HRClip` in `2hrreloada` 47.0, while fixed parts (bolts, triggers,
+shuttles) agree within 1.5. In first person the mini nuke stayed out of view and the sniper's magazine
+hung away from the hand (screenshots 257, 260). Each mesh now also holds the first-person clips'
+sequences, named `<stem>_1st` (`FIRST_PERSON_PART_SUFFIX`); a first-person clip raises that name
+(`part_event` in the manifest), and FalloutRuntime plays a `_1st` name on the first-person weapon model
+only and any other on the third-person one only.
+
+**Starting a part sequence stops the others.** The sequences are CLAMP: one that has ended stays active
+on its last key, and Gamebryo blends every active sequence of a manager by weight. So each clip played
+since the draw kept pulling on the parts. Measured on the live first-person Fat Man (bridge probe of
+`##NifRound`'s local translation): at rest after a shot it sat at (−1.3, −19.8, −11.2), the exact
+mean of the fire clip's last key (−1.0, −46.3, −11.2) and the reload's rest (−1.6, 6.7, −11.2), and
+through the reload it never reached the hand. `parts.cpp` now stops every playing sequence of the
+manager before starting the next (`sequence::StopAll`); a stopped sequence leaves its nodes where it
+last set them. The attack machine's standing lower body is the class' aim pose, whose clip raised its own
+part event every loop; with the stop in place that froze the reload's round mid-way (frame 41 of 91,
+probe), so that pose raises none (`pose_gen(parts=False)`).
+
+<a id="part-missing-channels"></a>**A channel a part track does not key leaves the node alone.** FNV keys
+many parts with only some channels: the plasma rifle's `##PLRHarness` rotation only (its rest translation is
+(11.7, −2.0, 0.2)), the Fat Man's `##NifRound` translation only in `2hlattackleft` and the sneak fire clips
+(its rest rotation is 90°). The part sequences once built their interpolators with their own copy, which
+wrote a missing translation as zero and a missing rotation as the identity, so the harness sat at the
+gun's origin with the cell buried in the body (live: harness 0.0 from `WEAPON`, now 11.7 as in New Vegas)
+and a shot turned the nuke 90° out of its cradle. They now use `kf_writer.transform_interpolator`, which
+marks a missing channel with Gamebryo's −FLT_MAX "no value", as the actor clips always did.
+
+<a id="euler-keys"></a>**XYZ Euler keys turn the way the FNV decomp's key interpolation turns them.** A KF
+track may key its rotation as three float curves (`rotation_type` 4) instead of quaternions: 171 of the 437
+first-person and 698 of the 2,055 third-person FNV clips do, on gun parts (hammers, levers, cylinders,
+`##PLRHarness`) and on `Bip01 Rotate`, `Weapon`, `HeadAnims` and the pauldrons. The Euler key interpolation
+(`@fnv 0x00a29b10`) samples the three curves and builds the quaternion with `FromAngleAxesXYZ` (w = cx·cz·cy
++ sx·sz·sy, x = sx·cz·cy − cx·sz·sy, ...; the plasma harness's −1.584 about X gives x = −0.712), and
+`euler_xyz_to_quat` is that formula, the same for every game. A build that took the matrix path instead
+(`NiMatrix3::FromEulerAnglesXYZ`, which no key reaches) flipped every Fallout Euler key: the plasma harness
+swung its cell out to the gun's right, beside the right hand, where New Vegas hangs it on the far side
+under the gun.
+
+A retarget collision showed up while that flip was live: the skin map hangs `Bip01 L/RPauldron` on `NPC L/R Clavicle`, and
+the retarget keeps the last source mapped to a target, so the pauldron track had been driving the clavicle in
+every third-person clip (with the flipped pauldron rotation the left wrist landed 20 units off in
+`1hpreloada` and `2hraimis`). The gun rig maps the pauldrons onto Skyrim's own `NPC L/R Pauldron` (`ANIM_BONE_MAP`); the
+skin map is unchanged.
+
+### <a id="treads"></a>Treads: the Ripper's chain runs while drawn
+
+**Code:** `asset_convert/nif/tread_falloutnv.py`, `tes_runtime/legacy/parts.cpp` (`PlayTreadSequence`).
+
+The Ripper's chain did not move in Skyrim. In Fallout 3 the chain is a tread: the drawn idle `1hmidle.kf`
+(and `sneak1hmidle`, in both views) carries a `BSMultiTargetTreadTransfController` with a
+`BSTreadTransfInterpolator` over 36 `##ripperTooth` nodes. Each tooth has two transforms, its own (T1)
+and the one two teeth ahead (T2). Per the decomp, each frame sets every tooth to lerp(T1, T2, phase)
+(rotation slerped), with the phase from the interpolator's float keys accumulated and wrapped to 0..1:
+(0, 0) → (0.333, 1) linear, a 0.333 s period. The only other user is Liberty Prime's `1gtequip.kf`
+(a creature). Skyrim has no tread controller, and the actor clips carry only bones.
+
+A held weapon whose drawn idle has a tread gets two more part sequences on the gun mesh, per view:
+`weaponDraw` (each tooth T1 → T2 over the period, looping) and `weaponSheathe` (T1 held, clamped). The
+names are Skyrim's draw and sheathe animation events. FalloutRuntime starts them for any weapon:
+`weaponSheathe` straight from the event, while the weapon is still in the hand; `weaponDraw` from a
+main-thread task, because the engine's draw moves the model from the sheath to `WEAPON` after the event
+returns (started inside the event, the third-person sequence never played). A third-person name plays on
+`Get3D(false)`'s weapon, not `Get3D()`'s: `Get3D()` answers for the current camera, so a draw in first
+person started both names on the first-person weapon (the second call's StopAll ended the first) and the
+third-person chain stayed still after switching views. Measured on the headless instance
+(`temp/fo3_gun_anims/tooth_series.py`, ~150 reads a second): drawn in first person and then viewed in
+third person, `##ripperTooth01` sweeps 22.86 → 25.68 along the blade and wraps every 0.333 s in both views;
+with the old mesh it stays at 25.695. A draw with the camera in third person, and a redraw, move it too;
+after the sheathe it rests at 22.86. Proof: `temp/fo3_ripper_chain/proof/`.
+
+## <a id="weapon-prn"></a>A weapon mesh with no `Prn` is invisible in hand
+
+**Code:** `asset_convert/character/wearable_plan.py` (`fallout_weapon_prns`), `equipment_rig.convert_prn`.
+
+Fallout attaches every weapon model to its `Weapon` bone whether or not the mesh says so, and most FO3/FNV
+weapon meshes author `Prn = "Weapon"` anyway. Skyrim does not: a held weapon whose root names no `Prn` drew
+nothing at all, the hand closed on air. Measured on the headless instance with Fallout 3 alone: the Alien
+Blaster (`weapons\1handpistol\alienblaster.nif`, also the Firelance's) was invisible in first person while
+the 10mm pistol (`Prn = "Weapon"` authored) drew; the same Alien Blaster mesh with only `Prn = "Weapon"`
+added drew in hand. Census of the source meshes WEAP records name (world model and the `WNAM` first-person
+STAT's model): 4 of 61 in Fallout 3 author no `Prn` (the Alien Blaster, the brass and spiked knuckles, the
+trap baseball), 10 of 171 in New Vegas (C4, the shock baton, the boxing gloves and tape, Lily's gauntlet, the
+dog-tag fist, the alien power cell, the Rorschach test). Every FO3/FNV WEAP model gets a Prn through the
+same weapon-Prn map Morrowind weapons use, and the map's value replaces the mesh's own. This was hidden while
+the test instance carried New Vegas's leftover graph ([stale mod files](headless_testing.md#stale-mod-files)),
+which drew no first-person arms or gun at all.
+
+### Guns holster on the hip or back, never in the hand
+
+`Weapon` was wrong for a gun. Skyrim hangs a **sheathed** weapon on the node its `Prn` names, so an NPC that
+loaded with its gun holstered held it in the hand at Skyrim's rest pose: upside down (Lucas Simms's rifle in
+Megaton). After a real draw and sheathe the engine falls back to the crossbow's default node, `WeaponBow`, so
+the same gun "fixed itself" once the NPC drew or the player holstered. Measured live on 1.6.1170.
+
+The source's answer is the `prn:` key of each class's `<class>holster.kf` / `<class>unequip.kf`: FNV
+reparents the Weapon bone to `Bip01 Pelvis` for 1hp, 1gt, 1lm, 1md (and 1hm) and to `Bip01 Spine2` for 2hr,
+2ha, 2hl (and 2hm); 2hh stays on `Bip01 R Hand`. `HOLSTER_NODE` (`gun_vocabulary_falloutnv.py`) maps the
+pelvis classes to `WeaponMace` (right hip) and the spine classes to `WeaponBow`; heavy guns take the back too,
+since Skyrim has no holstered-in-hand pose. Melee and hand-to-hand keep `Weapon`. Creature rigs get both nodes
+([equip-node synthesis](asset_convert_creature.md#equip-node-synthesis)).
+
+The converter also used to **append** its Prn beside the mesh's own on an already-`BSFadeNode` root, so every
+FO3 gun carried two. With two, the Rock-It Launcher and Gatling Laser still went to the hand on equip; with
+one, every gun stows. Fallout 3 after the change: 21 meshes on `WeaponMace`, 16 on `WeaponBow`, none
+duplicated. No Morrowind, Tamriel Data, Oblivion or Nehrim mesh is affected (0 weapon meshes author a Prn;
+0 fade-node roots carry one).
+
+#### <a id="holster-draw"></a>A hip gun never reached the hand: the draw ignores `Prn`
+
+**Code:** `tes_runtime/legacy/gun_holster.cpp`; the sidecar's `holster` from `gun_profile`
+(`tes5_import/record_types/equipment_falloutnv.py`).
+
+The `Prn` only places a weapon when it is equipped. The draw and the sheathe (id 38000, 1.6.1170
+`0x69f780`) move every child of the sheath node to the hand node `WEAPON` and back, and take the sheath
+node's **name** from a table indexed by the weapon's anim type (id 18062, `0x283020`): Sword, Dagger, Axe,
+Mace, `WeaponBack` for both two-handers, `WeaponBow` for the bow **and the crossbow**. Every gun is a
+crossbow, so a drawn gun was looked for on `WeaponBow`. A rifle (`WeaponBow`) moved back, hand, back; a
+pistol attached at `WeaponMace` was never found and stayed on the hip through any number of draws, its
+hand empty in both views: the 10mm pistol and SMG "invisible when held". Measured on the instance by
+reading the player's live 3D (`tools/live/nif_live.py tree`).
+
+The runtime hooks both: while 38000 moves a gun listed with a `holster` in its guns sidecar, 18062
+answers with that node instead of its type's. `holster` is `HOLSTER_NODE[class]`, the same table the
+model's `Prn` comes from, so the two cannot disagree. Measured on the instance (New Vegas, 10mm pistol):
+before, drawn, `WeaponMace` holds the gun and `WEAPON` is empty; after, draw puts it on `WEAPON` and
+holster back on `WeaponMace` in both views, and the pistol shows in the first-person hand. A sidecar from
+before this field holsters guns only on their type's node.
+
+## <a id="material-alpha-blend"></a>A fade with no NiAlphaProperty still blends
+
+**Code:** `asset_convert/nif/material_alpha_falloutnv.py` (`blend_faded_shapes`, from `_run_source_fixups`).
+
+The Fat Man's explosion (`effects\explosionlarge01.nif`, EXPL `FatManNukeExplosion`) turned into a
+black, hard-edged mushroom for about four seconds after the fireball. That was `SmokeGeo:0`: a billboard of
+`FXNukeCloud02.dds` with grey vertex colors whose `NiMaterialProperty` alpha an `NiAlphaController` fades
+(0 to 0.99 at 1.8 s, back to 0 at 4.9 s), and no `NiAlphaProperty` on it or any parent. Skyrim draws a shape
+without an alpha property opaque, so the fade did nothing and the smoke's dark texels drew solid. Fallout's
+renderer blends it anyway: `BSShader` (@fnv `bsshader.cpp` 1361) turns blending on whenever the shader
+alpha (the material alpha) is below 1, even with no alpha property, and then uses SRC_ALPHA / INV_SRC_ALPHA
+(6/7). So every FO3/FNV shape with no `NiAlphaProperty` whose material alpha is below 1 or is animated by an
+`NiAlphaController` gets an `NiAlphaProperty` with that blend (flags `0x00ED`) before conversion. Morrowind
+is the opposite case ([morrowind material alpha](asset_convert_nif.md#morrowind-material-alpha)): it blends
+nothing without the property. Confirmed on the headless instance (Fallout 3 alone, `TestQANavMesh`): before,
+a dark mushroom until ~6 s; after, grey smoke that thins out.
+
+## <a id="weapon-biped-models"></a>Open: weapons drawn as worn armor (`BIPL` on a WEAP)
+
+The Deathclaw Gauntlet is invisible in hand because nothing converts how Fallout draws it. Its WEAP
+(`WeapDeathclawGauntlet`, 0000432B) has no `MODL` at all: only `MOD4` (xEdit "World Model",
+`DeathClawGauntletWorldObject.NIF`, the dropped item) and `BIPL` (xEdit `wbBIPL`, "Biped Model List"), a
+FormList (`WeaponDeathClawGauntlet`, 0003729C) holding the ARMA `ARMADeathClawGauntlet` (biped flags 16,
+the right hand; `Weapons\Hand2Hand\DeathClawGauntlet.NIF`). Fallout wears that addon on the hand while the
+weapon is equipped. The exporter writes neither field for a WEAP (the export has no model for it at all).
+A raw scan of Fallout3.esm: 9 WEAPs carry `BIPL` (the power fists, the knuckles, the Shocker, the
+Shishkebab); 3 have no `MODL` and draw only through it (the Deathclaw Gauntlet, the brass knuckles, the
+spiked knuckles). Skyrim has no weapon that wears an armor addon, so converting it is a design decision
+(an equipped stand-in ARMO driven by the runtime, or the addon's mesh as the weapon model); not built yet.
+
+## <a id="fist-weapons"></a>Hand-to-hand weapons: worn on the fist
+
+**Code:** `asset_convert/character/fist_weapon_falloutnv.py`, `wearable_plan.build_fist_weapons`,
+`equipment_rig.convert_prn`, `tes5_import/record_types/equipment_falloutnv.py` (`refine_anim_type`).
+
+FNV's hand-to-hand weapons (anim type 0: power fist, ballistic fist, boxing gloves, zap and displacer gloves)
+hang a rigid mesh on the `Weapon` bone, and every hand-to-hand clip moves that bone onto the fist: `h2haim`,
+`h2hequip` and `h2hattack3_a` all key it at (29.29, 0, −6.5) from the right hand, unrotated, against its rest
+of (6.17, 1.99, 0.76) and a near-90° turn. The one-handed melee aim keeps it at its rest (`1hmaim`
+(6.96, 2.26, 1.43)), which is why only the fists were wrong. The exporter wrote anim type 0 as TES4 blade, so
+the importer made every fist a OneHandSword: held in the grip like a sword, in the sword stance. A fist is now
+Skyrim's HandToHand (the mapping table above always said so), and its mesh root takes `h2haim`'s `Weapon`
+pose retargeted onto Skyrim's hand exactly as a gun clip carries `Weapon` (`retarget_gun_clip`, verbatim
+bone), times the inverse of Skyrim's own `WEAPON` rest. Measured on the power fist's shell: its centroid sits
+10.4 units from the hand bone and 2.8 from the middle knuckle, against New Vegas's 10.4 and 3.6 (live on the
+test instance before this, 5.4 and 7.9). A first seat taken relative to FNV's own `Weapon` rest, the frame the
+other FNV melee meshes ride in, left the shell 5 units back over the palm: that rest and Skyrim's `WEAPON`
+differ on the hand. A mesh counts only when every WEAP using it is hand-to-hand (`dlc04shovel.nif` is also the
+two-handed `WeapShovel`).
+
 ## <a id="dismemberment"></a>Limb dismemberment at runtime
 
-**Code:** `tes5_import/record_types/bodypart_falloutnv.py`,
-`tes_runtime/fallout/sever.cpp`.
+**Code:** `tes4_export/record_types/falloutnv.py` (`export_BODYPARTDATA`, `export_DEBRIS`, `DNAM.OnHit`),
+`tes4_export/record_types/actors.py` (CREA `PNAM`), `tes5_import/record_types/bodypart_falloutnv.py`,
+`tes5_import/actors/creature_body_parts.py`, `tes5_import/actors/creature_races.py`,
+`tes_runtime/legacy/sever.cpp`, `tes_runtime/legacy/sever_effects.cpp`.
 
-TES5's BPTD cannot hold FNV's limb data: the engine keys dismemberment on six
-part types, and FO3/FNV author many more. The import therefore writes a
-sidecar (`SKSE/Plugins/FalloutRuntime/<plugin>.bodyparts.json`) beside the plugin
-and mints one **MSTT per gore model** so a severed limb has a real form to
-place — `derive_formid('BPTD_LIMB', <model path>)`, keyed on the authored
-path.
+**No BPTD record is written.** TES5's BPTD cannot hold FNV's limb data (the engine keys
+dismemberment on six part types; FO3/FNV author many more), so humans keep vanilla
+Skyrim's `DefaultBodyPartData` (0x1D) and the FNV data goes to a sidecar,
+`SKSE/Plugins/LegacyRuntime/<plugin>.bodyparts.json` (version 4). `convert_BPTD` was
+never registered after commit cae7d5d7 and was deleted with its tests; the
+"0x1D override" it described never shipped. Each sidecar record carries `is_form`:
+true only for the record keyed on a form the game has (FNV's humans, keyed on 0x1D).
 
-At runtime every melee and projectile hit lands in one routine
-(`Actor::ApplyHit`, id 38586, 8 call sites, all patched). A hit that takes
-health to zero severs the nearest severable or explodable part; a melee
-`HitData` carries no impact point, so the distance is measured from the
-attacker instead. The limb is hidden by partition, and the MSTT is dropped
-with the PlaceAtMe / SetPosition / ApplyHavokImpulse natives at the bone.
+The import mints one **MSTT per limb and debris model** so a severed piece has a form
+to place: `derive_formid('BPTD_LIMB', <model path>)`, keyed on the authored path.
+
+### Creatures
+
+A CREA's `PNAM` (body part data) is exported and inherited through the template's
+"Use Model/Animation" flag (xEdit `wbActorTemplateUseModelAnimation`; `_MODEL_KEYS`).
+Each (creature folder, authored PNAM) gets a generated BPTD
+(`creature_body_parts.py`): keyed on the folder when the folder has one PNAM, else on
+(folder, PNAM) with the EDID suffix `{pnam:08X}`. Creatures sharing a folder but not a
+PNAM get a race variant keyed on shape = (attack reach, PNAM)
+(`'CREA_RACE_PARTS'`); a reach-only variant keeps its old `'CREA_RACE_REACH'` key, and
+Oblivion/Nehrim creatures (PNAM 0) keep every key and id. The sidecar's `aliases` map
+each generated BPTD to the authored record, which the runtime resolves by file and
+local id. FalloutNV.esm: 44 generated BPTDs, 226 races bound, 68 race variants;
+runtime: "44 of 44 creature aliases".
+
+### When a limb comes off: FNV's rule
+
+The sidecar lists every WEAP's authored **On Hit** (DNAM offset 52, FO3 and FNV alike).
+FalloutNV.esm's 265 WEAPs, by DNAM animation type (xEdit `wbWeaponAnimTypeEnum`):
+
+| Type | Normal | Dismember Only | Explode Only | None |
+|---|---:|---:|---:|---:|
+| 0 Hand to hand | 26 | 1 | 0 | 6 |
+| 1 Melee (1 hand) | 4 | 17 | 6 | 3 |
+| 2 Melee (2 hand) | 6 | 2 | 9 | 5 |
+| 3-7 Pistols and rifles, ballistic and energy | 58 | 19 | 27 | 10 |
+| 8-13 Handle, launcher, grenade, mines, thrown | 20 | 5 | 5 | 36 |
+
+Machetes, knives, the cleaver, fire axe and Shishkebab sever; sledges, lead pipe and
+tire iron explode; fists, bats, the pool cue, shovel and straight razor never do.
+
+The runtime follows the decomp (`references/fnv_decomp`):
+
+Every hit on an actor with Fallout body part data, alive or dead, runs New Vegas's hit
+path (`Actor::ApplyHit` hook, id 38586):
+
+- **The struck part** (`Actor::GetClosestBone`, `Actor::GetDamageLocation`): the bone
+  nearest the hit point (each bone the segment to its child bones), within 200 units,
+  walked up to the first ancestor that is a part node. The hit point is HitData +0x00, the
+  attacker's `WEAPON` node for a melee hit without one.
+- **Health damage** (`HitData::DetermineOutcome`): a ranged weapon's hit (On Hit sidecar
+  `melee` false: DNAM animation type not 0-2, `TESObjectWEAP::IsMeleeWeapon`) is multiplied
+  by the part's BPND damage mult (offset 0; FalloutNV.esm humans: head 2.0, the rest 1.0),
+  written into HitData +0x50 (measured: health drops by exactly that field).
+- **Limb damage** (`HitData::SetTargetedLimb`): `CombatFormulas::CalcTargetedLimbDamage` =
+  health damage before that multiplier / (BPND health % x base health) x 100, times the
+  weapon's Limb Dmg Mult (DNAM 116, 0 or less read as 1.0). `Actor::HitMe` takes it off the
+  part's limb condition (BPND byte 7; starts at 100) whether the actor is alive or dead.
+  Conditions persist past death and in the co-save (record `SEVL`).
+- **The roll** (`HitData::DetermineOutcome`, `CombatFormulas::CheckDismemberOrExplode`):
+  only on a hit that kills, which every hit on a corpse does. roll = rand % 100; explode
+  when roll < (absolute ? chance : int(iCombatExplodePartChance x chance x 0.01)), chance =
+  BPND byte 9 for an explodable part; else dismember when roll < iCombatDismemberPartChance.
+  If either hit, On Hit 1 makes it a dismember, 2 an explode, 3 nothing. The GMSTs come from
+  the plugin (FalloutNV.esm: 50 and 75) into the sidecar's `settings`, else the exe defaults
+  25 and 5. A part that always explodes (explodable, flag 0x40, chance >= 100) explodes.
+- **`Actor::DismemberLimbs`** (no Bloody Mess), after any hit that leaves the actor dead
+  (`Actor::DamageHealthAndFatigue` returns `IsDead`): the struck part comes off when its
+  condition is <= 0 and the roll came up; the torso only when it always explodes.
+  `Actor::Dismember` takes every part with the same actor value not already off; an explode
+  on a part that is not explodable becomes a sever. So a corpse's limb that was not cut at
+  death can still come off under later hits, as in New Vegas.
+
+`Actor::ApplyHit` is reached twice per projectile hit: on a worker thread it only queues
+the hit (`ShouldQueue3DTask`, id 39033, true; the queue 0x655390) and the queued copy comes
+back on the main thread. The hook passes the queuing call straight on; acting on both
+counted every hit's limb damage twice (measured: two plans per bullet, the first leaving
+health unchanged) and would have squared the head multiplier.
+
+The roll uses a per-thread `std::mt19937` (`RandomBelow`): the CRT's `rand()` restarts
+from seed 1 on every thread and repeated the same roll (53) three kills running.
+
+A **killmove** kills without a damaging hit (measured: health 5 -> 5, and the bandit still
+died); a death that begins outside any hit (the shared `TESDeathEvent` sink,
+`legacy/game_calls_query.cpp`) rolls the last Fallout-weapon hit's part as a killing blow.
+
+Skill experience: New Vegas's `Actor::HitMe` gives none for a hit on a dead target, and
+neither does Skyrim's weapon-XP site (hit function id 38627, +0x2d2: `IsDead` vtable +0x4c8
+checked first). Measured 2026-12-12: corpse hits with the 10mm paid no Guns experience.
+
+The part comes off by its FO3 partitions where the worn meshes carry them; otherwise
+(every Skyrim, Oblivion and Morrowind mesh) its bone gets **local scale 0**, folding it
+and its children into the joint. The ragdoll keeps the scale.
+
+### <a id="what-a-cut-leaves-behind"></a>What a cut leaves behind
+
+**A sever drops the actor's own limb where it was** (`Actor::DismemberLimb`,
+`legacy/sever_limb.cpp`). Skyrim keeps FNV's code: its dismember (id 37640) clones a limb
+under a `DismemberedLimb<n>` node. But it is wired to Skyrim's six body part slots, so the
+runtime runs the same sequence with the same engine calls:
+
+1. The limb bone is cloned (`NiObject::Clone`) and placed at the original's world transform
+   under a new node on the 3D root.
+2. Every skinned shape bound to the limb, clothing included (`FillBoneArray` 37635,
+   `IsSkinnedToLimb` 37634), is cloned and re-bound to the cloned bones. A bone outside
+   the limb goes to a scale-0 node, so the part the body keeps folds away.
+3. The clone shows only `100 + type` of its caps (`BGSBodyPart::ShowLimb`). It is parented
+   beside the piece, as the engine parents its own: a skinned shape draws relative to its
+   skin's root.
+4. The body's own limb bodies leave the havok world. The piece's collision is enabled, set
+   up (id 78000 with `0x20`), made dynamic and added to the cell's world.
+5. The piece gets `TESHavokUtilities::AddVelocity` of (piece - body center) x
+   fCombatDismemberedLimbVelocity 10 game units/s (the FalloutNV.exe default at 0x1017b78; no
+   ESM sets it). So it falls in place.
+
+The body then hides the limb's section partitions and shows its `200 + type` cap
+(`BGSBodyPart::HideLimb`); a mesh without sections folds the bone instead. Caps come from
+the worn meshes ([gore caps](#dismemberment-gore-caps)); a body with none borrows the
+race's ([borrowed caps](#borrowed-gore-caps)).
+
+**An explode** (`Actor::ExplodeLimb`) leaves no limb. The BPND limb replacement model (meat)
+is placed at the old limb's transform and scale with the same push, and the body shows the
+cap.
+
+**An explosion** (a Fat Man nuke, a grenade) reaches the hit as HitData whose source
+(+0x20) is the explosion reference (base type 87); its position is the reference's (+0x54),
+since the hit point is zero. As `Explosion::CheckLimbTarget` / `AddLimbTarget` keep them,
+the actor's 2 parts nearest the blast are struck. Each takes limb damage = damage / (BPND
+health % x base health) x 100, with no weapon limb mult (`Actor::HitMe`'s explosion branch).
+`Actor::DismemberLimbs`' explosion branch sends each non-torso part to `Actor::Dismember`,
+which rolls the weapon's On Hit with no condition requirement. An explosion's death is
+decided after the hit returns, so the blast parts are kept with the last hit for the death
+handler.
+
+The rest comes from BPND's severable or explodable effect set (`sever_effects.cpp`):
+
+- **Debris** (`DEBR`, exported by `export_DEBRIS`): `BGSDebris::SpawnDebris` gives each model
+  percent x count / 100 pieces, at least one while fewer than count are out, at rest
+  (`NiPoint3::ZERO`) in a random orientation; models without collision are skipped.
+- **The explosion**, placed at the limb (else the first debris piece, else the actor).
+- **The impact data set** (blood), cast with `PlayImpactEffect` from the dropped piece toward
+  the body. Cast from the actor, the pick skips the actor and lands on the floor's
+  material. The piece spawns inside the body's collision, which a pick from there passes
+  through, so the cast repeats each tick as the throw carries it clear (before: 1 of 2
+  landed; after: 4 of 4).
+
+Placed pieces load their 3D some frames later, and the SKSE task queue reruns a requeued
+task in the same frame, so pieces wait on a 50 ms main-thread tick (`StartMainThreadTick`,
+up to 10 s).
+
+### Setting
+
+`LegacyRuntime.ini` `[Dismemberment] Enabled`, off (`0`) by default, switchable mid-game from the MCM
+([settings](tes_runtime_settings.md#applied-live)). The hooks install either way; off, a hit
+records nothing, no death severs, and a 3D load puts no severed part back, so bodies stay whole.
+Switched back on, the actors already loaded get their severed parts back at once.
+
+### Verified
+
+2026-12-12, headless instance (FalloutNV.esm, QASmoke), the player's 10mm (fired through
+`TESObjectWEAP::Fire`, `temp/fnv_limb/shoot.py`) at a bandit's corpse: 10 hits, 10 rolls; the
+right upper arm went at condition -144 after one 21.3-damage hit. Proof:
+`temp/fnv_corpse_limbs/proof/`. Earlier, Uthgerd with the Super Sledge
+(On Hit 2): a gecko lost its left calf, then its right upper arm (explode -> sever, neither
+explodable); vanilla bandits in Skyrim armor lost a thigh, "exploded, limb dropped, 6
+debris, explosion placed", with the impact set on the body; the armor stays on. A machete kill
+(condition -426) rolled 88 against 50 and cut nothing, as in FNV. Before: the committed DLL had no
+severing at all. Proof: `temp/fnv_creature_gore/proof/`.
+
+2026-12-12, same instance, borrowed caps: Trudy stripped (Skyrim body, no caps of her own),
+her corpse shot with the 10mm. Before: both thighs came off by bone with "0 cap partition(s)
+shown" and bare skin at both ends. After: "borrowed 4 of 4 cap shape(s) from
+falloutnv\Characters\_Male\FemaleUpperBody.NIF"; the dropped thigh carries 8 skinned shapes
+(6 before) and a bloody end, and the hip shows its stump. Proof: `temp/fnv_borrowed_caps/proof/`.
+Dressed in her own FNV outfit, she borrowed nothing and showed her outfit's 3 caps.
+
+SE 1.5.97 and VR addresses come from `tes_runtime/fallout/ids_pre_ae.h` (mapped 2026-12-12).
+VR's `NiNode::AttachChild` is vtable slot 0x1b0, one slot later than AE/SE's 0x1a8 (id 37640:
+SE `0x5f25f0`, VR `0x5fad30`); `BSModelDB::Demand` returns its entry with the model at +0x28
+on all three (Biped::Update's calls).
 
 Severed parts persist in the SKSE co-save (record `SEVR`) and are re-applied
 on the engine's own 3D-load re-apply call (`ReapplyDismemberment`, id 37644)

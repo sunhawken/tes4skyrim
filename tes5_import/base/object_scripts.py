@@ -32,17 +32,20 @@ from script_convert.cross_ref import is_function_script
 from script_convert.unequip_guard import SELF_BASE
 from script_convert.pipeline import (append_vmad_object_script,
                                      build_vmad_object_script,
-                                     build_vmad_quest_fragments)
+                                     build_vmad_quest_fragments,
+                                     build_vmad_quest_script)
+from ..dialogue.speak_as import export_scene_map
 from .master_export import records_of
-from .text_reader import (get_formid_index_offset,
+from .text_reader import (GENERATED_PREFIX, get_formid, get_formid_index_offset,
                           remap_formid, unescape_value)
 from .writer import (pack_record, pack_string_subrecord, pack_subrecord,
                      pack_uint32_subrecord)
-from .constants import ENGINE_GLOBAL_FORMIDS
+from .constants import ENGINE_GLOBAL_FORMIDS, FALLOUT_BASE_TYPES
 from .equivalents import (DEFAULT_RACE, RACE_MAP,
                                TES4_ITEM_FORMID_TO_SKYRIM,
                                TES4_RACE_FID_TO_EDID)
 from .owned_records import WELL_KNOWN_PROPERTIES
+from ..actors.leveled_actors import spawned_shell
 from ..registry import TYPE_MAP
 
 # Papyrus property types that are literal-valued (not bound to a FormID).
@@ -64,7 +67,7 @@ _PLAYER_BASE_FID = 0x07
 SCRIPTABLE_TYPES = {
     'ACTI', 'FLOR', 'CONT', 'DOOR', 'FURN', 'MISC', 'KEYM', 'LIGH',
     'STAT', 'BOOK', 'WEAP', 'ARMO', 'CLOT', 'AMMO', 'INGR', 'ALCH',
-    'APPA', 'SLGM', 'SGST', 'SBSP', 'NPC_', 'CREA',
+    'APPA', 'SLGM', 'SGST', 'SBSP', 'NPC_', 'CREA', 'TACT', 'TERM',
 }
 
 # Output (TES5) signatures whose xEdit record definition actually lists a VMAD
@@ -179,6 +182,55 @@ def attach_scripts_to_record(record_fid: int, scris) -> int:
     if n:
         _OBJECT_VMAD[record_fid] = pack_subrecord('VMAD', packed)
     return n
+
+
+def add_object_script(record_fid: int, script: str, object_props: dict) -> None:
+    """Adds `script` to the record's script list; run after build_object_script_plan."""
+    existing = _OBJECT_VMAD.get(record_fid, b'')[6:]
+    _OBJECT_VMAD[record_fid] = pack_subrecord('VMAD', append_vmad_object_script(existing, script, object_props))
+
+
+def authored_vmad(rec: dict, quest: bool = False, prefix: str = '') -> bytes:
+    """The VMAD an export wrote as `Papyrus.Script` and `Papyrus.Prop[i].Name/Type/Value`; b'' when none.
+
+    A form value is an export FormID (remapped) or `Skyrim:<hex>` (Skyrim.esm's); arrays are comma-separated,
+    strings `|`-separated. `quest`: the record is a QUST. `prefix` reads `<prefix>Papyrus.*` (an effect's).
+    See: docs/commentary/script_convert.md#export-papyrus
+    """
+    key = f'{prefix}Papyrus'
+    script = rec.get(f'{key}.Script', '')
+    if not script:
+        return b''
+    props, i = {}, 0
+    while f'{key}.Prop[{i}].Name' in rec:
+        kind = rec[f'{key}.Prop[{i}].Type']
+        props[rec[f'{key}.Prop[{i}].Name']] = (kind, _authored_value(kind, rec.get(f'{key}.Prop[{i}].Value', '')))
+        i += 1
+    if quest:
+        return pack_subrecord('VMAD', build_vmad_quest_script(script, props))
+    return pack_subrecord('VMAD', build_vmad_object_script(script, None, props))
+
+
+def _authored_value(kind: str, text: str):
+    """A `Papyrus.Prop` value of `kind` from its export text."""
+    if kind == 'strings':
+        return unescape_value(text).split('|') if text else []
+    parts = [p.strip() for p in text.split(',') if p.strip()]
+    one = {'int': int, 'float': float, 'bool': lambda v: v == '1', 'object': _authored_form}
+    many = {'ints': int, 'floats': float, 'objects': _authored_form}
+    if kind in many:
+        return [many[kind](p) for p in parts]
+    return one[kind](parts[0] if parts else '0')
+
+
+def _authored_form(text: str) -> int:
+    """An export FormID remapped, `Skyrim:<hex>`, `SpeakAs:<emitter>|<voice>|<topic>`'s scene, or
+    `Generated:<EditorID>` (a record the importer made); 0 is None."""
+    if text.startswith('SpeakAs:'):
+        return export_scene_map().get(tuple(text[8:].lower().split('|')), 0)
+    if text.startswith(GENERATED_PREFIX):
+        return WELL_KNOWN_PROPERTIES.get(text[len(GENERATED_PREFIX):], 0)
+    return get_formid({'v': text}, 'v') if text.strip('0') else 0
 
 
 def get_quest_script(record_fid: int):
@@ -384,7 +436,7 @@ def build_object_script_plan(by_type: dict, xref, fid_to_edid: dict,
 def _vmad_signatures() -> list:
     """The SCRIPTABLE_TYPES whose Skyrim output record defines a VMAD."""
     return sorted(sig for sig in SCRIPTABLE_TYPES
-                  if TYPE_MAP.get(sig, sig) in VMAD_SUPPORTED_OUTPUT_TYPES)
+                  if (TYPE_MAP.get(sig) or FALLOUT_BASE_TYPES.get(sig, sig)) in VMAD_SUPPORTED_OUTPUT_TYPES)
 
 
 def _plan_record(sig: str, rec: dict) -> int:
@@ -708,7 +760,7 @@ def _bound_formid(xref, pname: str, ptype: str, offset: int, scros) -> 'int | No
         fid_hex = xref.unique_placed_ref(fid_hex) or fid_hex
     raw = int(fid_hex, 16)
     return (TES4_ITEM_FORMID_TO_SKYRIM.get(raw) or _skyrim_race_formid(raw)
-            or _remap(raw, offset))
+            or spawned_shell(_remap(raw, offset)) or _remap(raw, offset))
 
 
 def _skyrim_race_formid(raw: int) -> int:

@@ -244,6 +244,20 @@ with the source link type, to the target's output FormID
 before any is converted). `build_edge_links` only fills border edges that
 carry no link, so it adds to them and never duplicates one.
 
+<a id="fallout-triangle-flags"></a>**FO3/FNV triangle flags are authored too**
+(`navm_falloutnv.AUTHORED_FLAGS`). The NVTR flag word is the same enum in
+both games (xEdit `wbNavmeshTriangleFlags`): bit 4 No Large Creatures, 5
+Overlapping, 6 Preferred, 9 Water. They were written 0. Fallout3.esm census
+(1,804,673 triangles): bit 4 on 1,846, bit 6 on 23,984, bit 9 on 26,375. Both
+engines keep an actor wider than `fPathingLargeActorRadius` (80.0 in
+Fallout3.exe and Skyrim alike) off bit-4 triangles (FNV navmeshsearch.cpp:640;
+Skyrim 1.6.1170 0x11ea07f sets search mask 0x10, tests at 0x4e5db1 /
+0x4e7b68 / 0x11ed19c). Without the bit, Liberty Prime (radius 163.8) took the
+underpass below the Key Bridge on his way to MQ11's gate 1: navmesh 00054C36
+flags 6 triangles there, the ceiling is lower than he is, and he stood sunk up
+to 135 units into the floor on an engine MovementBlocked package with 2-node
+partial paths (fo3 m11_65, m11_66, f1, g3).
+
 <a id="every-mesh-in-a-cell"></a>**The seam pass keys every exterior mesh, not
 every cell** (`edge_links._exterior_views`, `_stitch_seams`). It used to index
 meshes by `(worldspace, grid)`, so a cell holding several kept only the last
@@ -986,6 +1000,16 @@ changes can't bake in.
 **Code:** `navmesh/pool.py`. The parent-side scheduling around `navm_worker` —
 gathering jobs, the indexes their carving needs, the cache tag, and the pool.
 
+#### <a id="exe-tag"></a>TESRACT.exe ships its tag
+
+The compiled exe carries no `.py` sources, so hashing them there gave the SHA-1 of nothing: a tag
+that never matched a published cache and never changed between exe versions, so a cache built by
+older navmesh code was reused as current. `tools/release/build_exe.py` now hashes the sources while
+building and writes `{generator: tag}` to `tes5_import/navmesh/navmesh_tags.json` in the app;
+`pool.navmesh_geom_cache` reads it when it finds no sources. The tag check the import runs
+(`navmesh_cache.cache_matches_tag`) moved out of the git hook module, which reads `pool.py`'s source
+when it is imported and so failed inside the exe ("Navmesh cache: skipped (... pool.py)").
+
 #### <a id="no-pathgrids-no-gather"></a>A plugin with no pathgrids builds no carving indexes
 
 Jobs are driven only by the plugin's own PGRDs, so with none `gather_navm_jobs`
@@ -1443,8 +1467,9 @@ uncovered** (was 2.5% uncovered / 2452 broken pathgrid edges with contours).
   NAVI has NO EDID; order is `NVER(=12), NVMI…, NVPP(empty: two 0 counts)`.
 - **Exterior PGRD/REFR point coords are WORLD coords** (not cell-local) → LAND
   origin = `grid_x*4096, grid_y*4096`.
-- **Dependencies**: `numpy` + `scipy` (Delaunay); `mapbox_earcut` used when
-  present (fallback ear-clipper otherwise). `shapely` is no longer needed.
+- **Dependencies**: `numpy` + `scipy` (Delaunay). The ear-clipping fallback is
+  mapbox's C++ `earcut.hpp`, compiled into `_navgrow_native`; the Python
+  `mapbox_earcut` package is no longer used or required.
 - **Performance**: geometry is cached across runs (see Geometry cache above),
   so repeat imports pay ~ms per cell. Cold builds: the 2026-07-15 pass cut
   per-cell CPU ~33% on a 65-cell mix (Wendir02 13.6s→6.1s) by vectorizing
@@ -2304,8 +2329,8 @@ empty navmeshes with every XNDP door link dropped**, which no test caught.
 
 ### <a id="one-file-every-build"></a>One cache file holds every build of its cell
 
-**Code:** `from_pgrd.geom_cache_store` / `geom_cache_load`, `cache_audit.rekey_entry`,
-`worker._verify_against_cache`.
+**Code:** `navmesh/geom_cache.py` (`geom_cache_store`, `geom_cache_load`, `prune`),
+`geom_cache.cached_build`, `worker._verify_against_cache`, `pipeline_records._phase4a_navmesh`.
 
 A cell is often built more than once per run, each build with its own input hash: a pinned cell
 decides its doors unpinned and then builds pinned; a door with no Door Triangle rebuilds with paths
@@ -2317,7 +2342,7 @@ code; the miss count was not measured).
 
 The file now keeps the newest build at its top level -- the shape every reader (`verify`, adoption,
 `cached_geometry`) already expects -- and the cell's other builds under `more`, `{hash: build}`,
-oldest first, at most `GEOM_CACHE_BUILDS` in all. A load hits either. The file records the cache tag
+oldest first. A load hits either. The file records the cache tag
 it was written under; a store under another tag drops `more`, since an old tag's hashes never hit
 again, and so does a re-key (which also drops the build's open-lattice mask, `open`: adoption proves
 the final geometry, not the first mesh the mask describes). The run-time verify compares against the
@@ -2329,6 +2354,19 @@ not skip a regrown cell -- its pass-1 result came from the cache with no mask --
 never stored the pass-2 builds it skipped: Nehrim's warm run still missed 1,148 builds (pass 2:
 62.7 s) before the mask was cached.
 
+**A file keeps exactly the builds the last full run used.** Every load that hits and every store is
+recorded (`geom_cache._USED`); after the import's navmesh phase, `geom_cache.prune` rewrites each
+touched file with only those builds, promoting a used one to the top when the newest went unused.
+Builds from inputs that no longer exist (an old pin, a mesh since replaced) never hit again, and the
+old cap of 24 per file kept them for nothing: a 3,000-file sample of Oblivion's cache held up to 8
+builds a file, Nehrim's and Morrowind_ob's up to 12 (measured 2026-12-13). Only a FULL run prunes:
+cellview's builds (edge pins only, or one interior) use a different or partial set of a cell's builds.
+
+`prune` reopens only the files that may hold an unused build. Each load and store also records the
+builds the file holds (`geom_cache._HELD`), and a file whose builds were all used this run is skipped.
+On a cold Oblivion run every file is in that state: reopening all ~9,500 of them, one at a time, took
+52 s of a 1,493 s build to drop nothing (measured 2026-12-14).
+
 ## The shared navmesh cache — design rationale
 <a id="shared-navmesh-cache-design-rationale"></a>
 
@@ -2338,7 +2376,7 @@ asset** so downloaders don't regenerate them. Not committed (git keeps every
 version of a churning binary forever) and not Git LFS (free tier is 1 GB
 bandwidth per *month* — about three clones).
 
-Commands are in [CLAUDE.md](../../CLAUDE.md#shared-navmesh-cache).
+Commands are in the [navmesh skill](../../.claude/skills/navmesh/SKILL.md#shared-navmesh-cache).
 
 ### <a id="geom-payload-version"></a>The `geom-vN` literal versions the PAYLOAD, not the inputs
 
@@ -2389,6 +2427,23 @@ normalized to thousandths for comparison. The WIDTH is the scheme here, not the
 value: `0.73` is a hundredths name even though 730 sits above the
 `_SCHEME_SWITCH_MILS` (580) boundary, so it must step to `0.72`, never `0.729`
 -- a tag that names a release which never existed and 404s the download.
+
+### <a id="a-retried-push-keeps-its-tag"></a>A retried push keeps the tag it already has
+
+**Code:** `push_tag` / `code_tag_at` in `tools/navmesh/navmesh_cache_hook.py`
+
+The pre-push hook runs the cache gate first, then `publish_release.py`, which
+tags the pushed commit and creates its GitHub release before git sends a byte.
+If the push itself then fails, the tag and release already exist, but master
+on GitHub has not moved, so the next push still carries the navmesh change and
+the gate publishes again. Calling `next_tag()` there counted the new tag and
+named the cache one version too high: on 2026-11-26 the first push published
+`navmesh-cache-0.692+` and tagged 0.692, and the retry published
+`navmesh-cache-0.693+` and closed the first to `0.692-0.692`, while CI saw HEAD
+already tagged 0.692 and created nothing. No 0.693 ever existed. `push_tag()`
+uses the release tag already on HEAD (the same `code_tag_at` the release script
+uses) and falls back to `next_tag()` only for an untagged commit; republishing
+the same version leaves the open release open.
 
 ### <a id="door-triangle-tie-break"></a>The door triangle tie-break is AREA, not index
 
@@ -2477,6 +2532,53 @@ so the hook's `NAVMESH_EXCLUDE` must carry the same set. It reads
 `_TAG_EXCLUDE` from `pool.py`'s source (no import, so the pre-push hook stays
 light). A hand-kept copy once listed only `edge_links.py`, so edits to `pool.py`,
 `worker.py`, `cache_audit.py` and the rest blocked pushes for no reason.
+
+### <a id="published-cache-is-vanilla"></a>The published cache is the one a vanilla install builds
+
+**Code:** `tools/navmesh/vanilla_cache.py`, `navmesh_cache.archive` / `publish_dir` / `build_vanilla`,
+`output_layout.asset_cache_chain` (`VANILLA_ASSETS_ENV`), `source_view.ARCHIVES_ONLY_ENV` /
+`loose_overrides`, `collision_extract.overlay_mesh_caches`.
+
+Each cell's key holds the collision of every mesh it places, its doors' shapes and its references'
+bounds, all read from the converted meshes, where a loose file beats the archive. The publisher's
+install had 2,969 loose meshes replacing Oblivion's archived ones (and 13 with no archived copy): the
+local cache built from it differed from the published one in 4,162 of 28,719 cells, 4,049 of them
+placing a replaced mesh (measured 2026-12-13). Zipping the local cache shipped those builds, and a
+vanilla user hit them only while the old vanilla build happened to survive under `more`.
+
+`archive` now runs `vanilla_cache.py` and zips `export/<plugin>/_vanilla/navmesh_geom_cache/`:
+
+1. `prepare` converts the ARCHIVED version of each replaced mesh with the mesh stage's own NIF batch
+   (source views built from archives alone, `TES_SOURCE_ARCHIVES_ONLY`; the plugin's default
+   two-sided collision), scans it, measures every door mesh from the archives, and writes
+   `_vanilla/collision_cache.bin`, `mesh_bounds_cache.json` and `door_panel_axis_cache.json`: the
+   local caches with every loose key replaced by its vanilla entry, or removed when no archive holds
+   it. Masters go first. A stamp of the replaced keys, the archives and the local caches skips it
+   while they are unchanged; nothing is written outside `_vanilla/`.
+2. `build` runs the import's navmesh phase (`build_navmeshes` over `without_marker_doors`, as the
+   import calls it) with `TES_VANILLA_ASSETS=1`, so `asset_cache_chain` reads each `_vanilla/` copy and
+   the geometry cache lands beside it. The folder persists: each publish rebuilds only cells whose
+   inputs changed since the last, and it is pruned like the local one
+   ([one-file-every-build](#one-file-every-build)). A missing one starts as a copy of the local cache;
+   the vanilla builds still under `more` are adopted where the tag moved
+   ([adoption](#adoption-samples-only-stale-entries)) or hit directly where it did not.
+
+The manifest's collision hash is the vanilla collision cache's, so `install` matches a vanilla user's.
+A user with loose overrides rebuilds only the cells that place them.
+
+Speedtrees read loose files too (a Vortex mod deploys two `Trees\*.SPT` and 47 tree textures), so when
+any `trees\` or `textures\trees\` file is loose, `prepare` also converts every speedtree from the
+archives into the overlay ([dump cache](asset_convert_speedtree.md#dump-cache-keyed-by-bytes)).
+
+<a id="published-cache-not-reproducible"></a>**What the 0.696 cache could not be matched in**
+(measured 2026-12-14, vanilla build vs the published zip): Oblivion 28,081 same / 638 differ, Nehrim
+2,589 / 1,214, Morrowind_ob 5,742 / 500. Nehrim: 1,069 of its differing cells place one of 24 TREE
+records with no seed, whose published geometry came from a random engine roll
+([seed 0](asset_convert_speedtree.md#seed-0-uses-the-spt-seed)). Oblivion: the 0.696 code itself, on
+the 0.696 extract (archived bytes for all 3,023 replaced meshes) with 0.696-converted collision and
+bounds and furniture shifts loaded, rebuilds 6 differing interior cells exactly as the vanilla build
+does and not as published. Those published builds predate their inputs: the old adoption re-keyed
+every cell after proving a sample, inputs changed or not ([adoption](#adoption-samples-only-stale-entries)).
 
 ### <a id="publishable-plugins"></a>`PUBLISHABLE_PLUGINS` — why a whitelist
 
@@ -2758,8 +2860,15 @@ by construction and proves nothing about the others. A stopped Morrowind_ob
 import had rebuilt 2,508 of 5,285 cells with new code. The next import drew
 its 40-cell sample from those, found 40/40 identical, and adopted the other
 2,777 entries, which nothing had rebuilt; the navmesh step ran at 200+/s.
-`cache_audit._stale_jobs` now restricts the sample to entries whose stored
-hash differs from the one the current code would write.
+`cache_audit._stale_jobs` restricts the sample, and the re-key, to entries the
+navmesh code alone made stale: one of the file's stored builds (its newest or
+one under `more`) must have the job's key under the file's own stored tag, so
+the inputs (meshes, references, pins) are today's; that build is the one proven
+and later adopted at lookup ([adopt on lookup](#adopt-on-lookup)). An entry whose
+inputs changed is neither sampled nor adopted; it regenerates on its own. Before, both kinds were sampled, so a machine whose
+loose meshes changed 4,049 of Oblivion's cells failed nearly every adoption on
+one of them and regenerated all 28,719 cells; and a passing sample re-keyed
+those cells without proof.
 
 **Proving runs on the pool, not in the parent.**
 <a id="proving-runs-on-the-pool"></a>
@@ -3717,68 +3826,53 @@ Two details the measurement forced:
   for 42s -- which reads as a hang. It now approaches the stage boundary
   asymptotically and snaps to the true value when the stage ends.
 
-## <a id="cellview-cell-index"></a>The per-cell index (`cell_index.sqlite`)
+## <a id="cellview-cell-index"></a>The per-cell index (`_CELL_SPANS.tsv`)
 
-**Code:** `tools/navmesh/cell_index.py`, built by `audit.cell_index`.
+**Code:** `tes5_import/base/cell_spans.py` (written by the Export step),
+`tools/navmesh/cell_index.py` (`CellIndex`, read by cellview and the probe tools).
 
-`audit_index3.pkl` was one pickle of the whole plugin. Measured on
-`TR_Mainland.esm` (1098 MB): `land_by_cell` 628 MB, `refr_by_cell` 378 MB
-(**1,598,079 REFRs**), `pgrd_by_cell` 80 MB, everything else 7 MB. Reading the
-bytes cost 0.6s; the remaining ~5s warm (**~60s COLD**, page-faulting a 1.1 GB
-allocation) was Python rebuilding 1.6M dicts. Opening one cell paid for all
-21,078.
+A tool that wants one cell reads only that cell's records from the export. The
+Export step writes `_CELL_SPANS.tsv` beside the record files: one row per run of
+`REFR`, `PGRD` or `LAND` records sharing a `ParentCELL`, with its byte range. The
+export keeps the ESM's own order, so a cell's records are one run: measured on
+Oblivion, 14,901 REFR cells in 14,901 runs, 8,228 PGRD, 31,823 LAND. Morrowind
+exports split some cells (5,635 REFR cells in 6,379 runs), so a cell may have
+several rows. Oblivion's index is 1.9 MB, written in 2.4 s, reloaded in 0.06 s;
+one cell reads in 7 ms.
 
-Every heavy table is keyed by cell FormID and only ever read as `.get(fid)`, so
-it stores as one row per cell in SQLite.
+It replaced two whole-plugin copies of the same records: `cell_index.sqlite`
+(2.0 GB for Oblivion, one pickled row per cell) and the probe tools'
+`navmesh_index.pkl` (2.0 GB, the whole plugin parsed). Neither was rebuilt when
+the export changed, so both served months-old records. The index stores each
+file's size and mtime and is rebuilt on read when they differ; writing it
+deletes the old copies.
 
-**A child plugin does not copy its masters -- it reads them.** The first
-attempt merged the masters' records into the child's own index, and
-Morrowind_ob went from 379 MB to **2400 MB, 1767 MB of it duplicated LAND**.
-Each plugin now indexes only what it OWNS, and a lookup walks the chain
-(`TR_Mainland -> Morrowind_ob -> Oblivion -> ...`, resolved recursively) until
-one answers. The child's own record wins. Measured after: Morrowind_ob **383 MB**,
-TR_Mainland **725 MB**.
+The small whole-plugin tables (`base_model`, `door_fids`, `cells`) are parsed
+from their own files on first use: 1.7 s for Oblivion.
+
+**A child plugin does not copy its masters -- it reads them.** An early version
+merged the masters' records into the child's own index, and Morrowind_ob went
+from 379 MB to **2400 MB, 1767 MB of it duplicated LAND**. Each plugin answers
+only for what it OWNS, and a lookup walks the chain (`TR_Mainland ->
+Morrowind_ob -> Oblivion -> ...`, resolved recursively) until one answers. The
+child's own record wins.
 
 Everything is deferred, because each of these was separately fatal to open time
 on a four-master chain:
-
-| what | eager | lazy |
-|---|---|---|
-| open the chain | 40.1s | **0.03s** |
-| `resolve_cell` (coordinates) | 28.9s | **0.85s** |
-| merge 61,181 CELL records | (at open) | 0.09s, on first `.cells` |
 
 - **Masters open on first need**, not at construction.
 - **`base_model` / `door_fids` / `cells` are properties**, merged across the
   chain on first access. A caller that only wants one cell's geometry never
   triggers it; `NavIndex` defers its EditorID/FormID lookup tables the same way.
-- **`ensure_index` opens the index instead of calling `build_index`**, which
-  would reassemble every REFR in the chain to answer one cell. This was the
-  entire remaining 28s.
+- **`pathgrid_fids` comes from the index's PGRD rows**, not from parsing a cell.
 
-`build_index` still returns all six tables for the batch tools (`audit.py
---interiors`, `sweep.py`, `render.py`, `cell_check.py`); reassembly measured
-4.70s against the 5.81s pickle, so they lose nothing.
-
-**One connection PER THREAD.** sqlite3 refuses a connection used from a thread
-that did not create it, and the server is threaded (for the progress poll), so
-a cached index outlives the request that opened it -- the second request on a
-different thread raised `ProgrammingError`. `_Store` keeps its connection in a
-`threading.local`, which is safe because the index is read-only once built.
-
-**`pathgrid_fids` reads an indexed column**, not every cell's pickle. The cell
-search box asks which cells have a pathgrid, and unpickling the chain to answer
-measured 10.8s; the stored `has_pgrd` flag answers in 0.1s.
-
-A single file, not ~21k loose shards: 21k files per plugin is hostile to
-Windows directory listing and to any future zip of the export. The build writes
-to a temp name and renames, so an interrupted build cannot leave a partial index
-that reads as complete. `SCHEMA` bumps force a rebuild rather than serving a
-stale shape.
+`build_index` returns all six tables for the batch tools (`audit.py
+--interiors`, `sweep.py`, `render.py`, `cell_check.py`) by parsing the three
+per-cell files once in parallel.
 
 ## <a id="cellview-open-is-cached"></a>Cellview: why opening a cell was slow
 
-**Code:** `tools/navmesh/audit.py` (`_TABLES`), `tools/cellview/bake.py`.
+**Code:** `tools/navmesh/cell_index.py`, `tools/cellview/bake.py`.
 
 The generator was never the problem. Profiled on `TR_Mainland.esm`
 `wrldmorrowind -17 -51`, before -> after:
@@ -3793,10 +3887,10 @@ The generator was never the problem. Profiled on `TR_Mainland.esm`
 
 Three separate re-reads, all ours:
 
-- **`build_index` had no in-process memo.** It re-unpickled the whole index
-  from disk on EVERY call -- and `index_of` called it per request, after
-  `index_for` had already cached a `NavIndex` holding those same tables.
-  `_TABLES` keyed on the normalized export path fixes it.
+- **`build_index` re-read the whole index on EVERY call** -- and `index_of`
+  called it per request, after `index_for` had already cached a `NavIndex`
+  holding those same tables. Cellview now reads cells only through the cached
+  `NavIndex`; `build_index` is left to the batch tools.
 - **`index_of` re-ran the existence check every call.** `_READY` records the
   plugins this process already ensured.
 - **`worlds()` loaded the full master export** (476k records, 5.5s) to read
@@ -4044,7 +4138,7 @@ mesh editor is the default view.
 
 ### <a id="cellview-index-on-demand"></a>Any cell of any export
 
-A plugin used to appear only if `export/<p>/audit_index3.pkl` already existed,
+A plugin used to appear only if its whole-plugin index file already existed,
 which was true of three exports out of the fourteen that have a `CELL.txt`.
 The limit was never a whitelist — it was a missing artifact.
 
@@ -4089,9 +4183,8 @@ matters because a Morrowind-derived worldspace does not share Oblivion's cell
 size. A comma between them is accepted, since the CK prints them that way.
 
 The name-to-FormID map is read from `WRLD.txt` (84 records, 0.01s) rather than
-from the cached index: an exterior CELL record carries only a `ParentWRLD`
-FormID, and adding a seventh table to `audit_index3.pkl` would invalidate every
-index already on disk, including Oblivion's 2.1 GB one.
+from the cell index: an exterior CELL record carries only a `ParentWRLD`
+FormID, and `WRLD.txt` is small enough to read whole.
 
 A miss reports the worldspace's actual grid extent, because the common cause of
 one is a coordinate outside it. The grid is indexed once per worldspace: the
@@ -4183,8 +4276,8 @@ has rather than hiding the gap.
 
 ### <a id="editor-navindex-cache"></a>Why the editor caches the NavIndex
 
-`placed_nodes` needs the source cell's pathgrid, which lives in the audit index
-(`export/<plugin>/audit_index3.pkl`, ~2 GB). Constructing a `NavIndex` to read
+`placed_nodes` needs the source cell's pathgrid, read through the cell index
+(`CellIndex`). Constructing a `NavIndex` to read
 it measured **10.1 s** — and it was constructed on every call. The editor
 re-scores on each drag release, so an uncached index put a ten-second stall
 between letting go of a node and seeing the readout update: `POST /score`
@@ -4542,6 +4635,20 @@ The input is valid every time; only the buffered ring is (measured on 0100604B: 
 
 This is what made the pre-push gate refuse a cache the import had just written: `job_trace.load_export` parsed the export and gathered jobs directly, so Morroblivion cell 024C16D6 came to 48 refs in the checker against the import's 42 (**501 verts stored, 514 rebuilt**). The checker must run the same preparation as the import, so the filter lives here and BOTH paths call it; only the import also mints the shells. Every other step the import performs between parse and gather -- `exclude=RUNTIME_ONLY_TYPES`, `drop_author_deleted_records`, `set_namespace`, `set_formid_index_offset` -- is on the checker's path for the same reason.
 
+### <a id="tools-load-the-furniture-shift"></a>The tools load the furniture origin shifts too
+
+**Code:** `tools/navmesh/job_trace.load_records`, `record_types/items.load_furniture_models`,
+`record_types/world.shifted_position`.
+
+A re-origined furniture reference is placed lower by its model's origin shift (`shifted_position`),
+which the import fills in its pre-scan (`load_furniture_models`). The shift is not in a cell's key.
+`load_records` skipped it, so every tool built on it (`vanilla_cache.py`, cellview's builds,
+`job_trace.py`) placed furniture at its raw height. Oblivion's `010136FA` (Shivering Isles chairs)
+built 1,775 vertices that way against the import's 1,773 under the same key, so adoption's proof
+failed in `vanilla_cache.py` and its first run wrote wrong builds under correct keys (found
+2026-12-13). `load_records` now opens the master context and loads the shifts as the import does,
+and returns that context; `vanilla_cache.py` loads them from the archives.
+
 ## <a id="scripted-blockers-are-obstacles"></a>A base its script removes is an obstacle, not a wall
 
 **Code:** `tes5_import/base/obstacles.py`, `navmesh/pool.build_base_model_index`, `record_types/common._simple_object`
@@ -4582,10 +4689,35 @@ puzzle-canal stairs, which `puzzlecanal` removes when the puzzle is solved.
 Nehrim adds 58 `SchattenrufMineCollisionBox` blockers.
 
 A named call (`"x"->Disable`, `ref.Disable`) does not qualify: it names one
-placement, and the flag lives on the base. The tools that rebuild the carving
-table (`probe.py`, `audit.py`, `job_trace.py`) index the scripts first;
-`cell_index.BASES` is 3, and `navmesh_index.pkl` stores its type list so a
-cache without SCPT is re-parsed.
+placement, and the flag lives on the base. A source whose scripts are not SCPTs
+states the same rule on the base as `RemovesItself=1` (`obstacles.REMOVES_ITSELF`).
+Redguard writes it for a prop its SOUP script hides and none shows again
+([hidden objects](tes4_export_redguard.md#hidden-objects)). An authored Obstacle
+flag alone (Fallout's gates, force fields and vertibirds) does not leave a base out
+of the bake: like the path-toggling gates below, it keeps its floor. The tools that rebuild the carving
+table (`cell_index.carving_bases`, used by `probe.py` and `audit.py`, and
+`job_trace.py`) index the scripts first.
+
+### <a id="path-point-toggles-are-obstacles"></a>A base that opens and closes its own paths is an obstacle
+
+**Code:** `base/obstacles.has_obstacle_flag`, `record_types/common._simple_object`. Found by the headless
+Shivering Isles run si_6c, 2026-11-26; NOT yet confirmed in game.
+
+Oblivion's moving blockers say so in their scripts: `RuinsGATEclosedSCRIPT` runs `disableLinkedPathPoints`
+as the gate closes and `enableLinkedPathPoints` as it opens, which takes the gate's pathgrid points out of
+pathfinding while it is shut. Both commands were dropped, so a closed gate looked open to Skyrim's AI.
+In SE03, Grommok walked unloaded into the closed waiting-room exit gate (`SE03WaitingRoomExitREF`) and stood
+inside its collision for good; set 150 units off it he walked on at once.
+
+Skyrim's own mechanism is the same Obstacle flag. Skyrim.esm sets it on 38 ACTI, including every
+portcullis (`PortGatePole01`..`06`, `ImpSmallPortGate`, `NorPortcullis`), secret doors, falling rocks, and
+also drawbridges and retractable bridges (`WRDrawBridge01`, `NorRetractableBridge01`,
+`SkyHavenRetractableBridge01`). A base whose own script calls either command with no target now carries
+the flag (Oblivion.esm: 74 scripts, 88 bases, 1,119 placements in 295 cells).
+
+These bases are NOT left out of the navmesh build the way a self-removing base is: a drawbridge or rising
+stair is a floor in one of its states, and vanilla's bridges keep their navmesh and only carry the flag.
+So the generated navmesh does not change; only the base records do.
 
 ### <a id="a-removed-obstacle-is-bridged"></a>The pathgrid is bridged across a removed obstacle
 
@@ -4617,9 +4749,9 @@ The two id spaces must be aligned before they can be compared. `load_master_expo
 
 **Three tools rebuilt the carving index with `int(f, 16) & 0xFFFFFF` while the
 pipeline keys the FULL FormID**, so every lookup done through them missed on a
-plugin with masters. `audit.py:_parse_tables` and `_door_model_map` persist
-theirs into `cell_index.sqlite`, so the miss was BAKED IN rather than recomputed
-per process; `probe.py` built a third copy; and `index.py:collision_sources`
+plugin with masters. `audit.py`'s tables persisted theirs into the stored
+index, so the miss was BAKED IN rather than recomputed per process; `probe.py`
+built a third copy; and `index.py:collision_sources`
 masked the key a fourth time, one line away from the `base_fid` that
 `_placed_soup` actually resolves with.
 
@@ -4736,6 +4868,32 @@ master id replaces the result afterwards. Skipping the call instead would change
 the allocator's `_derived_taken` set, and since collisions are resolved by
 rehashing against that set, unrelated derived ids in the same plugin could move —
 drift for records that have nothing to do with navmesh.
+
+### <a id="door-edits-in-master-cells"></a>A plugin that edits a load door rebuilds that cell's navmesh
+
+**Code:** `navmesh/pool.py:door_edit_cells`, `_add_master_pgrds`.
+
+Oblivion paths actors between cells by door position, so a plugin can add, move,
+re-point or strip a load door in a master's cell without touching that cell's
+pathgrid. Skyrim needs a door triangle naming the door in that cell's navmesh. Jobs
+followed only the plugin's own pathgrids, so such a cell kept the master's navmesh:
+the plugin's doors had no triangle, and doors it stripped kept theirs.
+
+Measured on Better Cities 6.6.0 (Oblivion.esm + Resources + Full): 483 load doors
+Full.esp adds sit in cells whose navmesh came from a master (236 Oblivion, 247
+Resources), none with a door triangle; Oblivion alone has 57 such doors. One is the
+Castle Skingrad Courtyard's new door.
+
+A cell where the plugin places a teleport door, or changes a door's `XTEL.Door` or
+position, or strips a master door's teleport, now gets the masters' pathgrids as
+jobs. The existing master-cell path does the rest: the geometry merges the masters'
+references and the job adopts the master's NAVM FormID, so the rebuilt mesh
+overrides the master's.
+
+The pathgrids also join `by_type['PGRD']`, as a seeded pathgrid does. The cell
+writers and the override path's `_attach_navmesh` find a navmesh only through a
+PGRD in that list: the first build without it generated the Castle Skingrad
+Courtyard's mesh (9 door links) and wrote none of the 576 rebuilt cells.
 
 ### <a id="cross-plugin-edge-links"></a>Edge links across a plugin boundary
 
@@ -4920,12 +5078,16 @@ more, ImperialDungeon01 among them). Cellview edits the whole cell, so the
 patch packs the corrected mesh once, finds its components with the import's
 own `components`, and packs each one with `pack_component_nvnm`. Each
 component then goes to the record whose old triangles most of its own lie
-nearest, so FormIDs, EDIDs, ONAMs and NAVI's NVMI entries stay valid. The patch
-is refused, pointing at `--import-only`, when that is impossible:
-* the pieces no longer match the records one-to-one (an edit joined two pieces
-  or cut one in two), or
+nearest, so FormIDs, EDIDs, ONAMs and NAVI's NVMI entries stay valid. A record
+whose piece an edit joined to another is deleted along with its NVMI. The merged
+piece keeps the doors and outside links of every record it covers, and its doors'
+XNDP are re-aimed. Split cells are interiors only, so no other cell links to the
+deleted record. A pin is saved this way, never by an import. Example (12-06):
+the stair pin in XPCylarne01Altar joined its two records. The save deleted NAVM
+01B310AF, rewrote 01C39B30 and re-aimed 4 doors, the same records an import
+changed apart from 4 unrelated exterior NAVMs. The patch is refused when:
+* one record's triangles end up in two pieces (that needs a new FormID), or
 * a piece's doors or sibling ledge links changed, because NVMI lists both.
-Re-splitting then would mean new FormIDs, which only a real import mints.
 Fed ImperialDungeon01's own geometry back (847 + 28 + 27 triangles, 11 doors,
 one cross-piece ledge pair), all three NVNMs come back byte-identical.
 
@@ -5097,18 +5259,13 @@ and 519.09. So the door triangle shared no vertex with the frozen triangles
 around it, `split_disconnected_interiors` moved it into a one-triangle NAVM of
 its own, and no actor could reach the door.
 
-The drift itself came from cellview: its index (`tools/navmesh/audit._parse_tables`)
-built its own base-model table from STAT/CONT/FURN/ACTI/TREE/DOOR. The import's
+The drift itself came from cellview: its index built its own base-model table from STAT/CONT/FURN/ACTI/TREE/DOOR. The import's
 `pool.build_base_model_index` uses STAT/CONT/FURN/ACTI/TREE/FLOR, so cellview
 carved door meshes the import never carves and skipped flora the import does
 carve. ImperialDungeon01 had 11 door refs that differed; cellview built 877
 triangles where the import built 902. Cellview and `probe.py` now call
-`build_base_model_index`. A stored index whose `bases` meta is older than
-`cell_index.BASES` gets that one table rewritten from the six base record types
-alone (`audit._ensure_store`), in about 2s. A `SCHEMA` bump would have worked
-too, but it throws away the whole 2 GB index and re-parses every cell, reference
-and LAND record inside the cellview process. That filled the user's RAM on the
-first open.
+`build_base_model_index` (through `cell_index.carving_bases`), parsed fresh from
+the base record files on each open, so no stored copy can drift from it.
 
 **Where the new floor's edge crosses a frozen edge, the frozen edge is split**
 (`_stitch`). The refill cuts the patch out of the removed floor, so it leaves a
@@ -5407,9 +5564,42 @@ the same pins gave 143 / 170. Same code, same inputs, different answer — which
 located the difference in how the pins were fetched, not in how they were
 applied.
 
+### <a id="adopt-on-lookup"></a>Adoption happens at lookup, for every build
+
+**Code:** `geom_cache.adopt_cache`, `cached_build`, `cache_audit.adopt_if_unchanged`.
+
+Adoption used to re-key the cache up front (`rekey_cache`): for each pathgrid
+job, the hash its inputs give today replaced the old one. That covered only
+jobs that exist before generation. A seeded cell's hash comes from its
+neighbor-flood graph and a door rebuild's from the first build's result, so
+neither can be computed up front. Every seeded cell therefore regenerated after
+any navmesh code edit: 5,598 cells at about 28/s, against about 199/s on a warm
+cache (Oblivion, 2026-12-14). The re-key also left one build per file, so a
+pathgrid cell's regrow builds regenerated too.
+
+Now adoption writes `ADOPTED_TAG` into the cache directory, naming the tag it
+was proven for, once a sample has reproduced. Both the import's own check and
+the offline `tools/navmesh/navmesh_adopt.py` (which the pre-push hook runs) do
+this, and neither re-keys anything. While the current tag equals the one in
+`ADOPTED_TAG`, every lookup that misses hashes the same inputs under the tag
+its file was written with. On a hit it re-stores that build under today's hash
+and keeps the file's other builds. Pathgrid, seeded, regrown and door-rebuild
+lookups go through the same path. The marker names its tag, so after the next
+code change it serves nothing until a new sample proves that code too.
+
+An adopted build keeps its open lattice, and the proof compares it as well:
+the sampled cell's fresh base build must reproduce the stored lattice exactly
+(`cache_audit._reproduces`); a build stored before lattices were cached is
+proven on its geometry alone and keeps none. Dropping the lattice, as adoption
+first did, quietly undid [regrow reuse](#regrow-reuse): `regrow_unchanged`
+needs every build's mask, so each regrown cell ran its seeded build again, a
+build no warm run had ever stored. On Oblivion's 5,597-cell seeded wave that ran
+at 46/s against 199/s warm, and 3,103 files gained a build identical to one they
+already held (2026-12-14).
+
 ### <a id="adopt-and-pins"></a>An adopt must not re-key a cell whose pins changed
 
-**Code:** `cache_audit.rekey_cache`, `_pins_since`.
+**Code:** `geom_cache.cached_build`, `cache_audit._stale_by_code`.
 
 Pins are baked into the stored geometry at build time; a cache hit returns it
 without applying them again. The pin digest is part of the cell's hash, so a
@@ -5419,14 +5609,11 @@ now, pin digest included, so a cell pinned since the cache was built got
 today's pinned hash stamped onto its unpinned geometry and was never rebuilt.
 Seen on Nehrim: three freshly pinned SchattenrufMine cells adopted, not rebuilt.
 
-The re-key now proves a pinned cell's pins are unchanged: the OLD tag (read from
-`CACHE_TAG` before it is overwritten) with today's pins must reproduce the
-stored hash. If it doesn't, or there was no `CACHE_TAG`, the entry is left
-stale and the cell rebuilds. Only pinned cells pay the second hash, so the cost
-grows with the pin count, not the cache size, and unchanged pins stay adopted.
-
-Gap: a cell UNPINNED since the cache was built has an empty digest now, so it is
-treated as unpinned and keeps its pinned geometry through an adopt.
+Adoption now proves every input is unchanged, pins included: a build is taken
+only when the old tag with today's inputs reproduces its stored hash. If it
+doesn't, the lookup misses and the cell rebuilds. That covers a cell pinned,
+re-pinned or unpinned since the cache was built, and one whose meshes or
+references changed.
 
 ## <a id="native-port-ab"></a>Porting the generator to C++: exact parity, switchable
 

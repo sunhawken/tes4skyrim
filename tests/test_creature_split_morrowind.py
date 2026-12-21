@@ -9,6 +9,7 @@ import pytest
 
 from asset_convert.havok import creature_split_morrowind as split
 from asset_convert.havok.creature_pipeline import _creature_folders
+from asset_convert.nif.nifcore import NifFormat
 
 
 def _write_crea(export_dir, records):
@@ -36,6 +37,16 @@ def test_weapon_group_is_cut_into_equip_and_attack_clips():
     span, chop = plan['onehandattackchop']
     assert span == (2.0, 3.2, False)
     assert chop['hit'] == 2.8
+
+
+def test_bow_shoot_carries_attach_hold_and_release():
+    """The bow's shoot segment keeps Morrowind's attach, max-attack and release moments as Oblivion's bow keys."""
+    events = {'shoot start': 1.0, 'shoot attach': 1.3, 'shoot max attack': 1.8,
+              'shoot min hit': 1.85, 'shoot release': 1.9, 'shoot follow stop': 2.4}
+    plan = split._plan({'bowandarrow': events}, known_only=True)
+    span, shoot = plan['bowattackshoot']
+    assert span == (1.0, 2.4, False)
+    assert (shoot['attach'], shoot['hold'], shoot['release']) == (1.3, 1.8, 1.9)
 
 
 def test_spellcast_segments_hit_at_release():
@@ -79,7 +90,6 @@ def test_source_folder_is_not_a_creature(tmp_path):
 
 def _animated_model(path, keys):
     """A TES3 rig whose bone keeps moving after a possible held Idle."""
-    from pyffi.formats.nif import NifFormat
     data = NifFormat.Data(version=0x04000002)
     root, bone = NifFormat.NiNode(), NifFormat.NiNode()
     root.name, bone.name = b'Bip01', b'Bone'
@@ -164,6 +174,7 @@ def test_missing_idle_fails_before_creature_project_outputs(tmp_path):
 
 
 def test_scoped_creature_split_leaves_other_sources_untouched(tmp_path):
+    """A scoped split writes only the named creature, under the output root; an explicit repair redoes it whatever the dates."""
     meshes = tmp_path / 'meshes'
     records = []
     for name in ('wanted', 'other'):
@@ -171,12 +182,11 @@ def test_scoped_creature_split_leaves_other_sources_untouched(tmp_path):
         records.append({'MorrowindModel': f'{name}.nif',
                         'Model.MODL': f'{name}/skeleton.nif', 'NIFZ[0]': 'body.nif'})
     _write_crea(tmp_path, records)
-    assert split.split_creatures(tmp_path, meshes, workers=1, names=['wanted']) == 1
-    assert (meshes / 'wanted' / 'idle.kf').is_file()
-    assert not (meshes / 'other').exists()
-    # An older process may have written a skeleton after the fix was installed.
-    # An explicit repair must reconstruct its missing idle regardless of dates.
-    (meshes / 'wanted' / 'idle.kf').unlink()
-    assert split.split_creatures(tmp_path, meshes, workers=1, names=['wanted']) == 1
-    assert (meshes / 'wanted' / 'idle.kf').is_file()
-    assert not (meshes / 'other').exists()
+    out = tmp_path / '_generated' / 'meshes'
+    assert split.split_creatures(tmp_path, meshes, out, workers=1, names=['wanted']) == 1
+    assert (out / 'wanted' / 'idle.kf').is_file()
+    assert not (out / 'other').exists() and not (meshes / 'wanted').exists()
+    (out / 'wanted' / 'idle.kf').unlink()
+    assert split.split_creatures(tmp_path, meshes, out, workers=1, names=['wanted']) == 1
+    assert (out / 'wanted' / 'idle.kf').is_file()
+    assert not (out / 'other').exists()

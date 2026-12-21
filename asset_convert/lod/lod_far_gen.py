@@ -46,10 +46,9 @@ from core.worker_budget import worker_count
 
 from asset_convert.game_paths import (current_namespace,
                                       set_namespace, win_join)
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
 from asset_convert.texture.parallax import strip_alpha_to_bc1
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.sources import output_files
+from asset_convert.nif.nifcore import NifFormat
 from asset_convert.lod.mesh_decimate import (compute_tangents,
                                              is_boundary_fraction,
                                              qem_decimate, vertex_normals,
@@ -80,7 +79,7 @@ def find_texture(tex_roots, rel) -> 'Path | None':
     """
     for root in tex_roots:
         p = win_join(root, rel)
-        if p.exists():
+        if output_files.exists(p):
             return p
     return None
 
@@ -283,11 +282,22 @@ def _shape_world_transform(root, shape):
     return walk(root, np.eye(4, dtype=np.float64))
 
 
+def is_blend_only(shape) -> bool:
+    """True when `shape` is alpha-blended with no alpha test, which object LOD cannot draw.
+
+    See: docs/commentary/asset_convert_terrain.md#blended-shapes-get-no-lod
+    """
+    for prop in shape.bs_properties:
+        if isinstance(prop, NifFormat.NiAlphaProperty):
+            return bool(prop.flags & 1) and not prop.flags & 0x200
+    return False
+
+
 def _collect_decimatable(nif_data) -> List[tuple]:
     """Solid shapes worth decimating, as (shape, data, verts, tris, uvs, world).
 
-    Skips skinned shapes and anything without real geometry; `world` is the
-    shape's root-space transform, or None when no root reaches it.
+    Skips skinned and blend-only shapes and anything without real geometry;
+    `world` is the shape's root-space transform, or None when no root reaches it.
     """
     all_shapes: list = []
     for root in nif_data.roots:
@@ -300,7 +310,8 @@ def _collect_decimatable(nif_data) -> List[tuple]:
                 or not isinstance(d, NifFormat.NiTriShapeData)
                 or d.num_vertices < 3
                 or d.num_triangles < 1
-                or getattr(shape, 'skin_instance', None) is not None):
+                or getattr(shape, 'skin_instance', None) is not None
+                or is_blend_only(shape)):
             continue
         v = np.array([(p.x, p.y, p.z) for p in d.vertices], dtype=np.float64)
         t = np.array([(x.v_1, x.v_2, x.v_3) for x in d.triangles],
@@ -654,7 +665,7 @@ def generate_far_nif(src_path: Path, dst_path: Path,
     pipeline knows this file was auto-generated (and may be overwritten on
     subsequent runs) rather than being a hand-crafted LOD mesh.
     """
-    if not src_path.exists():
+    if not output_files.exists(src_path):
         return False
 
     nif_data = _read_skyrim_nif(src_path)
@@ -674,7 +685,7 @@ def _read_skyrim_nif(src_path: Path):
     """
     nif_data = NifFormat.Data()
     try:
-        with open(src_path, 'rb') as fh:
+        with output_files.open_binary(src_path) as fh:
             nif_data.inspect(fh)
             if nif_data.version != _SKYRIM_VER:
                 return None
@@ -741,7 +752,7 @@ def _write_opaque_copy(src: Path, dst: Path) -> bool:
     if dst.exists():
         return True
     try:
-        data = src.read_bytes()
+        data = output_files.read_bytes(src)
     except OSError:
         return False
     blob = strip_alpha_to_bc1(data)
@@ -854,7 +865,7 @@ def _write_decimated(nif_data, src_stem: str, dst_path: Path, tex_roots=None,
 
 def _is_generated(far_path: Path) -> bool:
     """Return True if far_path was written by generate_far_nif (has marker)."""
-    return far_path.with_suffix('.nif.generated').exists()
+    return output_files.exists(far_path.with_suffix('.nif.generated'))
 
 
 def is_tree_model(stat: dict) -> bool:
@@ -870,7 +881,22 @@ def is_tree_model(stat: dict) -> bool:
 def has_authored_lod(src_meshes_dir, far_rel) -> bool:
     """True when the source tree ships a hand-made _far/_lod here."""
     authored = win_join(src_meshes_dir, far_rel)
-    return authored.exists() and not _is_generated(authored)
+    return output_files.exists(authored) and not _is_generated(authored)
+
+
+def drop_generated(meshes_dir, far_rel) -> int:
+    """Delete a generated `far_rel` and its generated tiers from bake tree `meshes_dir`; how many went.
+
+    A plugin that ships a hand-made LOD since the last bake must not be shadowed by the old derived copy.
+    See: docs/commentary/asset_convert_terrain.md#generated-far-nif-belong-to-the-lod-mod
+    """
+    far, gone = win_join(meshes_dir, far_rel), 0
+    for path in (far, tier_path(far, TIER8['suffix']), tier_path(far, TIER16['suffix'])):
+        if _is_generated(path):
+            path.unlink(missing_ok=True)
+            path.with_suffix('.nif.generated').unlink(missing_ok=True)
+            gone += 1
+    return gone
 
 
 def _plan_far_tasks(stats, src_meshes_dir, gen_meshes_dir, referenced_models,
@@ -908,7 +934,7 @@ def _plan_far_tasks(stats, src_meshes_dir, gen_meshes_dir, referenced_models,
             continue
 
         tree = is_tree_model(stat)
-        if not src.exists() and not tree:
+        if not output_files.exists(src) and not tree:
             continue
         need8 = need16 = (not tree) and obnd_max_dim(stat) >= LOD8_MIN_SIZE
         tasks.append((src, dst, tree, stat.get('obnd'), rel, tex_roots,
@@ -1002,7 +1028,7 @@ def _render_missing_billboard(src: Path, model_rel: str, tex_roots) -> bool:
     """
     from asset_convert.lod.tree_billboard import (render_billboard, write_dds_rgba,
                                  billboard_dir)
-    if not Path(src).exists():
+    if not output_files.exists(src):
         return False
     stem = os.path.splitext(os.path.basename(
         str(model_rel).replace('\\', '/')))[0].lower()
@@ -1014,7 +1040,7 @@ def _render_missing_billboard(src: Path, model_rel: str, tex_roots) -> bool:
         parent = roots[-1].parent.parent
         if parent.is_dir():
             roots += [d / 'textures' for d in sorted(parent.iterdir())
-                      if (d / 'textures').is_dir()
+                      if output_files.is_dir(d / 'textures')
                       and (d / 'textures') not in roots]
         img = render_billboard(Path(src), roots, 512)
         if img is None:
@@ -1030,91 +1056,86 @@ def _far_nif_worker(args: tuple) -> bool:
     """Top-level worker for multiprocessing.Pool; must be picklable.
 
     A tree with no billboard gets one rendered, and is decimated only if that
-    fails. See: docs/commentary/asset_convert_terrain.md#render-a-missing-billboard
+    fails. A model that yields no `_far.nif` loses any generated one an earlier
+    bake left, so LODGen lists no stale mesh for it.
+    See: docs/commentary/asset_convert_terrain.md#render-a-missing-billboard
     """
     src, dst, tree, obnd, model_rel, tex_roots, need8, need16, overlays = args
-    if tree:
-        if generate_tree_billboard_far(dst, obnd, model_rel, tex_roots):
-            return True
-        if _render_missing_billboard(src, model_rel, tex_roots):
-            if generate_tree_billboard_far(dst, obnd, model_rel, tex_roots):
-                return True
+    if tree and _tree_billboard(src, dst, obnd, model_rel, tex_roots):
+        return True
     if not dst.exists() or _is_generated(dst):
-        if not src.exists():
+        if not output_files.exists(src):
             return False
         if not generate_far_nif(src, dst, tex_roots=tex_roots,
                                 overlays=overlays):
+            drop_generated(dst.parent, dst.name)
             return False
+    _write_tiers(dst, _tiers_to_write(dst, need8, need16), tex_roots, overlays)
+    return True
 
-    # Far-ring tiers are decimated FROM the _far.nif (also works for the
-    # hand-crafted vanilla _far meshes, which are already low-poly).
-    #
-    # Decimation mutates the parsed tree in place, so each tier needs its own
-    # parse â€” but they can all come from ONE disk read of the _far.nif we just
-    # wrote, instead of re-reading (and re-stat'ing) the file per tier.  PyFFI
-    # parsing is ~65% of this stage's runtime and 48% of all reads were these
-    # tier re-reads.
-    tiers = []
-    if need8:
-        p8 = tier_path(dst, TIER8['suffix'])
-        if not p8.exists() or _is_generated(p8):
-            tiers.append((p8, TIER8))
-    if need16:
-        p16 = tier_path(dst, TIER16['suffix'])
-        if not p16.exists() or _is_generated(p16):
-            tiers.append((p16, TIER16))
-    if not tiers:
+
+def _tree_billboard(src, dst, obnd, model_rel, tex_roots) -> bool:
+    """Write a tree's billboard `_far.nif`, rendering a missing billboard first; False when neither works."""
+    if generate_tree_billboard_far(dst, obnd, model_rel, tex_roots):
         return True
+    return (_render_missing_billboard(src, model_rel, tex_roots)
+            and generate_tree_billboard_far(dst, obnd, model_rel, tex_roots))
 
+
+def _tiers_to_write(dst, need8, need16) -> list:
+    """(path, tier) for each wanted far-ring tier of `dst` that is absent or generated."""
+    tiers = []
+    for need, tier in ((need8, TIER8), (need16, TIER16)):
+        path = tier_path(dst, tier['suffix'])
+        if need and (not path.exists() or _is_generated(path)):
+            tiers.append((path, tier))
+    return tiers
+
+
+def _parse_skyrim(blob: bytes):
+    """A parsed Skyrim-version NIF from `blob`, or None."""
+    nif_data = NifFormat.Data()
+    try:
+        fh = io.BytesIO(blob)
+        nif_data.inspect(fh)
+        if nif_data.version != _SKYRIM_VER:
+            return None
+        nif_data.read(fh)
+    except Exception:
+        return None
+    return nif_data
+
+
+def _write_tiers(dst, tiers, tex_roots, overlays) -> None:
+    """Decimate each far-ring tier from ONE read of the `_far.nif` at `dst`.
+
+    Works on hand-made vanilla `_far` meshes too. Decimation mutates the parse,
+    so each tier parses the same bytes again (PyFFI parsing is ~65% of this
+    stage). A tier keeping `_TIER_MIN_GAIN` or more of its parent's vertices
+    is not shipped and a generated copy is removed: `_lod_meshes_for` then
+    falls back to the `_far.nif`, the same geometry.
+    """
+    if not tiers:
+        return
     try:
         far_bytes = dst.read_bytes()
     except OSError:
-        return True
-
-    # Vertex count of the parent _far.nif, to decide whether a tier is worth
-    # shipping at all (see below).
-    try:
-        parent = NifFormat.Data()
-        fh = io.BytesIO(far_bytes)
-        parent.inspect(fh)
-        parent.read(fh)
-        parent_verts = _reachable_vert_count(parent)
-    except Exception:
-        parent_verts = 0
-
+        return
+    parent = _parse_skyrim(far_bytes)
+    parent_verts = _reachable_vert_count(parent) if parent is not None else 0
     for dst_tier, tier in tiers:
-        nif_data = NifFormat.Data()
-        try:
-            fh = io.BytesIO(far_bytes)
-            nif_data.inspect(fh)
-            if nif_data.version != _SKYRIM_VER:
-                continue
-            nif_data.read(fh)
-        except Exception:
+        nif_data = _parse_skyrim(far_bytes)
+        if nif_data is None or not _decimate_nif_inplace(
+                nif_data, tier['ratio'], tier['cap'], tier['dev'],
+                tier['floor']):
             continue
-        if not _decimate_nif_inplace(nif_data, tier['ratio'], tier['cap'],
-                                     tier['dev'], tier['floor']):
-            continue
-        # A tier only earns its place if it is meaningfully lighter than the
-        # mesh it would replace.  Many models are already at their floor after
-        # the base pass â€” every component is down to its minimum and the
-        # isolation guard refuses to go further â€” so asking for half of that
-        # returns the same geometry.  Writing it anyway costs generation time
-        # and ships a duplicate mesh for LODGen to bake; leaving it absent
-        # makes `_lod_meshes_for` fall back to the _far.nif, which is the same
-        # geometry by a shorter route.
-        tier_verts = _reachable_vert_count(nif_data)
-        if parent_verts and tier_verts >= parent_verts * _TIER_MIN_GAIN:
-            if dst_tier.exists() and _is_generated(dst_tier):
-                try:
-                    dst_tier.unlink()
-                    dst_tier.with_suffix('.nif.generated').unlink(
-                        missing_ok=True)
-                except OSError:
-                    pass
+        if (parent_verts and _reachable_vert_count(nif_data)
+                >= parent_verts * _TIER_MIN_GAIN):
+            if _is_generated(dst_tier):
+                dst_tier.unlink(missing_ok=True)
+                dst_tier.with_suffix('.nif.generated').unlink(missing_ok=True)
             continue
         _write_decimated(nif_data, dst.stem, dst_tier, tex_roots, overlays)
-    return True
 
 
 def _reachable_vert_count(nif_data) -> int:

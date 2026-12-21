@@ -89,11 +89,11 @@ ALLOWED = {
     ('asset_convert/ui/book_inam.py', '_out_root'): 'resolver fallback',
     ('asset_convert/sources/bsa_pack.py', '_out_root'): 'resolver fallback',
     ('core/plugin_masters.py', 'master_export_dir'): 'resolver fallback',
-    ('convert.py', 'record_dir'): 'resolver fallback',
-    ('convert.py', 'plugin_out_root'): 'resolver fallback',
+    ('convert_pipeline.py', 'record_dir'): 'resolver fallback',
+    ('convert_pipeline.py', 'plugin_out_root'): 'resolver fallback',
     ('asset_convert/sources/mod_ingest.py', 'ingest'): 'builds the group folder',
     ('asset_convert/sources/mod_ingest.py', 'remove'): 'builds the group folder',
-    ('convert.py', '_write_base_plugins'): 'builds the group folder',
+    ('convert_pipeline.py', '_write_base_plugins'): 'builds the group folder',
     ('asset_convert/sources/mod_ingest.py', 'seed_from_export'):
         'both sides are group folder names it was handed',
     ('tools/esm/migrate_group_layout.py', 'migrate'):
@@ -405,6 +405,20 @@ def test_a_plugin_name_joined_onto_a_parent_is_flagged(tmp_path):
     assert sorted(v[2] for v in found) == ['by_attr', 'by_dirname']
 
 
+def test_a_configured_game_folder_resolves_to_its_data_folder(tmp_path):
+    """Setup saves either the game folder or Data; every reader gets Data, where the BSAs are."""
+    from source_paths import find_game_path
+    from asset_convert.sources import skyrim_assets
+
+    game = tmp_path / 'Skyrim Special Edition'
+    (game / 'Data').mkdir(parents=True)
+    for cfg_path in (game, game / 'Data'):
+        assert find_game_path('skyrimse', {'tes5DataPath': str(cfg_path)}) == str(game / 'Data')
+        skyrim_assets.set_skyrim_data(cfg_path)
+        assert skyrim_assets.find_skyrim_data() == str(game / 'Data')
+    skyrim_assets.set_skyrim_data(None)
+
+
 def test_the_resolvers_agree_on_a_plugin_with_no_registry_entry(tmp_path):
     """A game-Data plugin must resolve exactly as it always did."""
     from output_layout import (asset_root, record_dir, plugin_out_root,
@@ -608,9 +622,9 @@ def test_one_mod_one_zip_named_for_the_mod(tmp_path):
     argument produced N identical archives under N different names.
     """
     import inspect
-    import convert
+    import convert_pipeline
 
-    src = inspect.getsource(convert.phase_pack_zip)
+    src = inspect.getsource(convert_pipeline.phase_pack_zip)
     # The zip name comes from the resolved folder, not the -f argument.
     assert 'src_root.name' in src, 'zip is not named for the mod folder'
     assert 'f"{file_name}.zip"' not in src, 'zip still named per plugin'

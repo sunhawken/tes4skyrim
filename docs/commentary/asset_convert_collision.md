@@ -8,14 +8,17 @@
 - [NIF dynamic clutter physics (Havok)](#nif-dynamic-clutter-physics)
 - [Morrowind dynamic clutter: synthesizing Havok from nothing](#morrowind-dynamic-clutter)
 - [Morrowind stand-in boxes: a shelf's collision that ejects its own books](#morrowind-stand-in-boxes)
+- [A hull that seals a door's pick](#hull-seals-a-door)
 - [MO_SYS_FIXED (7) statics simulated as clutter — "floating / spinning / on its side" (SOLVED 2026-07-28)](#mosysfixed-statics-simulated-as-clutter)
 - [Skyrim APPLIES rotation/translation on non-T bhkRigidBody (THE fundamental havok bug, found 2026-07-15)](#skyrim-applies-rotationtranslation-non-t)
 - [Hoisted collision dropped the child node's ROTATION (SOLVED 2026-08-27)](#hoisted-collision-dropped-child-nodes)
+- [Two-sided collision (FO3/FNV, Morroblivion, or the toggle)](#two-sided-collision)
 - [Inverted collision winding — "I fall through the floor" (SOLVED 2026-07-20; **rewritten 2026-08-20, see round 3 below**)](#inverted-collision-winding-i-fall)
 - [bhkPackedNiTriStripsShape sub-shapes MOVED between formats — load CTD (SOLVED 2026-07-28)](#bhkpackednitristripsshape-sub-shapes-moved-between)
 - [Constrained objects: chains, swinging traps, gates, trigger phantoms (2026-07-15)](#constrained-objects-chains-swinging-traps)
 - [Activation pick region (HUD rollover "too big" on clutter) — SOLVED 2026-07](#activation-pick-region)
 - [NIF bhkMultiSphereShape (dead in Skyrim, fixed 2026-07-05)](#nif-bhkmultisphereshape)
+- [FO3 bhkConvexListShape (no class in Skyrim)](#convex-list-shapes)
 - [Stepped stairs need the stairs material on their treads](#stairs-material)
 - [Held bodies: pieces a script releases to fall](#held-bodies)
 - [A STAT with a simulated body ships as MSTT](#stat-simulated-mstt)
@@ -174,6 +177,32 @@ one ramp replaced, `ex_de_shack_steps`, has an item placed on a step inside it.
   navmesh already applies to these refs; the box is taken relative to the
   converted root, whose own transform Skyrim replaces with the ref's.
 
+## <a id="hull-seals-a-door"></a>A hull that seals a door's pick
+
+**Code:** `nif_converter_morrowind._RENDER_COLLISION_MODELS`, `collision_source`
+
+Morrowind picks the activation target against RENDERED geometry (OpenMW
+`World::getFacedObject` casts `castCameraToViewportRay`, `worldimp.cpp:1725`),
+so a `RootCollisionNode` hull never hides a door. Skyrim's crosshair pick is a
+Havok ray against collision, so a hull face in front of a door makes the door
+unusable.
+
+The case: the outer door of the Palace of Vivec (Morrowind ref `00B8964A`,
+base `ex_velothi_loaddoor_01`, lock 100). `Ex_Vivec_pd_01`'s hull covers the
+alcove with a sloped face 26-42 units in front of the panel center from 35
+units below the center to the top (measured on the shipped collision, placed at
+both refs). The door's own collision, deepened by
+[`LOAD_DOOR_REACH`](asset_convert_nif.md#a-load-door-needs-reach), reaches
+18-20. In game the door showed no prompt at point blank; disabling the dome
+ref, or shipping the dome with render-geometry collision, brought it back
+(2026-12-16, headless instance; reported on Discord).
+
+No general rule was found: the furniture rule
+([stand-in boxes](#morrowind-stand-in-boxes)) tests an item inside one closed
+box, but this hull is an open shell (ray parity is mixed at the door). So the
+model is listed by hand, and a listed model
+collides with its render geometry, the path a mesh with no hull takes.
+
 ## MO_SYS_FIXED (7) statics simulated as clutter — "floating / spinning / on its side" (SOLVED 2026-07-28)
 <a id="mosysfixed-statics-simulated-as-clutter"></a>
 Third-party plugin statics (streetlights, beds, tables, shrines, chests, torches) tipped onto their sides, drifted, or spun off through the air on cell load.
@@ -240,7 +269,70 @@ The `wrapped` gate in `nif_converter.py` still skips hoisting — not because
 rotation is unsupported any more, but because that case would have to compose the
 WRAPPER's transform too.
 
+## <a id="two-sided-collision"></a>Two-sided collision (FO3/FNV, Morroblivion, or the toggle)
+
+**Code:** `cms_builder.two_sided_mesh`, `cms_builder._add_reverse_faces`, `cms.decode_cms_authored`,
+`collision_winding.authored_facing`, `core/collision_options.py`
+
+**How the source engines collide a mesh triangle.**
+
+- **FNV** (decomp): `hkPackedNiTriStripsShape_getChildShape` (0x00ca3c40) builds each triangle with the
+  constructor at 0x00ca39a0, which sets welding info 0 and welding type 6 (NONE). The file's welding
+  words are never read, and welding (0x00d203f0) returns at once for NONE, so every triangle collides
+  from both sides.
+- **Oblivion** (`Oblivion.exe`): the packed shape's child builder (vtable slot 10, 0x8c4ad0) builds an
+  `hkNormalTriangleShape` carrying the stored normal. The Havok 3 triangle has no welding fields at all.
+  The class overrides only the ray cast (0x9154e0), which drops rays arriving from behind the stored
+  normal. Contacts use the plain triangle, so they are two-sided; rays are one-sided by the stored normal.
+- **Morrowind/OpenMW**: static collision is a Bullet `btBvhTriangleMeshShape`
+  (`nifbullet/bulletnifloader.cpp`), which collides both sides.
+
+**Skyrim has no setting for it.** Its collision is one-sided by winding whatever the CMS welding byte
+says. Measured with a drop test on the headless instance (megatondecksupportmed spawned in mid-air,
+the player dropped from 60 units onto a 5x5 grid over its closed slab):
+
+| Collision | Fall-throughs of 25 |
+|---|---:|
+| raw source winding, welding type 0 | 5 |
+| raw source winding, welding type 6 + zero welding words | the same 5 |
+| the old render-mesh repair | 3, two through both skins |
+| every flat face wound outward | 0 |
+| two-sided (shipped) | 0 |
+
+**So the data carries it.** For a two-sided mesh every triangle is written twice: each chunk's (and the
+big-tri list's) first half in the authored facing, the second half reversed, with welding type NONE and
+zero welding words, FNV's own values. A face Skyrim meets from behind lets the actor through without
+pushing, so the reverse copy only adds the missing side. Measured on megatoncommonhouse too: 5 of 25
+points that dropped through an upper surface hold with it, and none lands lower.
+
+**Morroblivion, measured against the shipped repaired build** (6 meshes: inuhlaaluuroomuside,
+inuaru08, exubmutombu03, exudeuship, exuvudocku01, exudeushacku01). No
+floor that held before fails two-sided. inuhlaaluuroomuside's roof became solid from above (the
+repaired build dropped the player through it onto the floor, 18 of 25 points), as Morrowind's
+two-sided collision has it. Grid points that disagreed between the two builds (an arch rim, a dock
+end) land identically on a fresh drop: `setpos` keeps the player's fall speed, so a grid point after
+a long fall can tunnel; recheck any single-point difference from rest before calling it a regression.
+
+**Which meshes.** FO3/FNV sources (`is_fallout_source`) and Morroblivion's own meshes
+(`is_morroblivion_mesh`, wherever a hybrid build copied them) always; any other plugin only when the
+toggle is on (`--two-sided-collision`, the GUI's "Two-sided collision", default on for Morrowind_ob).
+Oblivion and Morrowind-format output is unchanged by default: no fall-through has been reported there.
+
+**The navmesh still reads one facing.** Its inside-an-object test (`native/src/navgrow/world.cpp`,
+a generalized winding number) is zero everywhere on a shell stored both ways, so
+`collision_extract` reads `decode_cms_authored`: the first half of each part when welding type is 6,
+the whole shape otherwise (vanilla writes 0). The authored facing is the stored per-triangle normal
+(`authored_facing`, the old step 0), so Oblivion and Nehrim navmesh input is unchanged.
+
+**The render-mesh winding repair is deleted** (rounds 2-4c below), with its Morrowind-original lookup,
+its audit tools (`tools/nif/collision_winding*.py`) and its toggle. It guessed a facing from the
+render mesh; on megatondecksupportmed it matched the down-facing plank underside 10 units below the
+deck top instead of the top skin. Two-sided collision makes the guess unnecessary. The sections below
+are kept as the record of why it existed.
+
 ## Inverted collision winding — "I fall through the floor" (SOLVED 2026-07-20; **rewritten 2026-08-20, see round 3 below**)
+
+> **Superseded 2026-12-04.** Only step 0 (the authored normal, `collision_winding.authored_facing`) still ships; the render-mesh repair this section describes was deleted in favor of [two-sided collision](#two-sided-collision).
 ### <a id="packed-shape-vertex-scale"></a>A packed shape stores verts at 1/7 scale
 
 `_offset_collision_shape_verts` must handle BOTH mesh shape types, and they
@@ -351,6 +443,17 @@ false**, and the gate hid a signal that was in the file the whole time.
   normals index-aligned with `_shape_tri_soup` (**same degenerate-triangle
   filtering — edit the two together or normals bind to the wrong faces**), and
   `_repair_inverted_floors` applies them before consulting the toggle at all.
+
+- **The navmesh extractor applies step 0 too** (`collision_extract._primitive_tris`,
+  2026-11-23). Every triangle it returns faces the side Havok collides on: a mesh
+  triangle by its stored normal (`_mesh_shape_tris`; per-triangle for packed data,
+  the per-vertex average with the same `_AUTHORED_NORMAL_MIN_LEN` test for strips),
+  a box, capsule, sphere or convex hull outward (`_outward`), and a mirroring
+  transform shape turned back. Its own classifier reads `abs(nz)`, so nothing here
+  changed; OBRConversion builds a one-sided Unreal navmesh from it. Over Nehrim's
+  interior collision meshes the topmost flat face mixed up and down faces in 1,629
+  of 3,926 meshes before, 25 after; built two-sided, the navmesh had walkable
+  floors inside every solid taller than an actor (`test_collision_extract_winding.py`).
 
 - **Steps 1-3 are INFERENCE and stay gated, because inference costs false
   positives.** Step 1 seeds each welded component from an arbitrary triangle and
@@ -786,6 +889,37 @@ Three crashes in converted Morrowind_ob traced to one mesh, named directly in th
 - **Scale of the bug**: 3 meshes in Morrowind_ob, 4 in Oblivion.esm; 0 in Nehrim/SI. After the fix the paintbrushes and `crescentblade` get real MOPP+CMS (collision preserved), the two `inucaveuplant` hulls are dropped, and the only remaining packed shape is `gnarlspawner.nif`'s **`bhkSPCollisionObject` trigger phantom** — a deliberately-preserved type (see the constrained-objects section) that goes through `_convert_shape`, not the rebuilder. It now ships `data.num_sub_shapes = 1`, so it is structurally safe even though it keeps the fallback shape. **SUPERSEDED 2026-08-22:** keeping the fallback shape at all was wrong -- Skyrim never loads that type, and it caused the 2 GB-memcpy heap corruption documented below. `gnarlspawner`'s phantom now carries MOPP+CMS (the `bhkSPCollisionObject` / `bhkSimpleShapePhantom` types are still preserved; only the shape inside changed, geometry exact at 120->120 and 124->124 triangles), and the packed shape is no longer emitted anywhere.
 - **Verify**: `python tools/nif/nif_block_scan.py output/<plugin>/meshes --has bhkPackedNiTriStripsShape`; any hit must have `data.num_sub_shapes >= 1` covering all vertices. Note the scanner reads the header block-type *table*, so it flags a file whose table still lists the type — confirm with a block walk before concluding a real shape is present.
 
+<a id="mopp-bridge-job-loop"></a>
+
+## The MOPP bridge job loop (2026-12-14)
+
+**Code:** `asset_convert/collision/mopp_bridge.py` (`LOOP_PATCH`), `core/job_loop.py`.
+
+A bridge launch costs ~20 ms before any work: a trivial `whoami.exe` takes 18.9 ms on
+the same machine, the bridge's `--help` 20.0 ms, a one-triangle job 20.8 ms. It is
+Windows process creation, not Havok start-up. The source needs the Havok SDK (not
+available), so the 32-bit exe (SHA-1 `1419672e…`) is patched instead; a copy goes in
+`<data>/temp/moppbridge_loop_<hash>.exe` and each converter process keeps one live.
+
+- The CRT's `call main` at `0x43cb72` calls a cave in the `.text` slack at `0x4620e0`
+  (`.text` VirtualSize raised to `0x61200`): it reads frames from stdin (u32 length,
+  then `input\0report\0`, at most `0xbc0` bytes, into `.data` slack at `0x47a440`;
+  `.data` VirtualSize raised to `0x4000`), calls `main(6, {argv0, --input, in,
+  --output, out, --no-stdout}, envp)`, and writes `\n@0\n` or `\n@1\n` to stdout.
+  EOF or an oversized frame returns 0. `DYNAMIC_BASE` is cleared so the cave's
+  absolute addresses hold. Progress text goes to stderr, so stdout carries only the
+  done lines.
+- `main` wraps the job in a try/catch and initializes and quits Havok per call; a
+  failing job (missing input) answers `@1` and the next job runs normally.
+
+Measured on 75 captured jobs from two Oblivion samples: every report from one looping
+process equals the fresh-process report (paths aside); 304 jobs (4 passes plus a
+failing job per pass) ran in one process with private memory flat at ~2 MB; 27 ms per
+job against 42 ms fresh. Tiny hulls that crash the bridge (see above) end the live
+process; the next job starts a new one, and all 75 real jobs still matched when 30
+crashing jobs were mixed in. Another thread, a path outside the ANSI code page, or
+an unknown build runs one process per job as before.
+
 ## Constrained objects: chains, swinging traps, gates, trigger phantoms (2026-07-15)
 <a id="constrained-objects-chains-swinging-traps"></a>
 Besides the non-T rotation root cause above, the "chains/traps look right but never move when touched/grabbed" cluster had four more independent causes, all in `asset_convert/collision/collision.py`:
@@ -814,6 +948,26 @@ Besides the non-T rotation root cause above, the "chains/traps look right but ne
 <a id="nif-bhkmultisphereshape"></a>
 - **0 of 17,216 vanilla Skyrim meshes ship bhkMultiSphereShape** (deprecated Havok path). The only Oblivion source that has one is `clutter\magesguild\apparatusalembicnovice.nif`, and shipping it converted CRASHES SSE at cell load (Anvil Mages Guild) with no crash log. Vanilla expresses the same thing as ConvexTransform+Sphere children in a list shape (`clutter\kitchen\woodenladle01.nif`).
 - `_expand_multisphere()` in collision.py expands it: each sphere → a `bhkSphereShape` (radius ×0.1) wrapped in a `bhkConvexTransformShape` (identity rotation, sphere center ×0.1 in the 4th column, 4th matrix row all zeros incl. m_44 — matches vanilla). 1 sphere → bare wrapper, N → bhkListShape. `_convert_shape`'s bhkListShape branch now FLATTENS a nested list produced by the expansion (a list shape has no transform of its own so flattening is safe; vanilla never nests list shapes).
+
+## FO3 bhkConvexListShape (no class in Skyrim)
+<a id="convex-list-shapes"></a>
+
+**Code:** `collision._convex_list_to_list`, `collision_hulls.list_shape_over` (ported from the ThyMrMan fork, `3f8d112c`)
+
+`bhkConvexListShape` has no RTTI in SkyrimSE 1.6.1170 (its `bhk*Shape` class
+names list no such class), and 0 of 17,216 vanilla meshes carry it, so the
+engine cannot construct it. A mesh that carries one fails to load, and the game
+draws its red missing-model marker in its place. Nothing converted the block,
+so it passed through unchanged. The fork counted 51 of Fallout3.esm's 11,148
+converted meshes with one, none in FalloutNV.esm: the Overseer's desk
+`VRmOverseerDesk01.nif`, the party hat `PartyHatGO.nif`, `VDoor01.nif`,
+`OperatingLight01.nif` and the Megaton walkway ramps. It holds a list of convex
+shapes, as `bhkListShape` does, so it is rebuilt as one over the same pieces,
+keeping its material. The list converter then converts each piece.
+
+`_convert_shape` looks the converter up by class name along the shape's MRO
+(`_SHAPE_CONVERTERS`), so a subclass takes its parent's converter as the old
+`isinstance` chain did.
 
 ## Constraint descriptor conversion
 <a id="constraint-descriptors"></a>
@@ -1125,6 +1279,32 @@ unhoisted through the separate `has_constraints` gate, not this one.
 This was found while chasing the Bosmora Temple doorway CTD but did NOT cause
 it; the cause is [float32-collinear triangles](#float32-collinear-triangles).
 
+## <a id="animated-ancestor"></a>A body rides the clip that moves any node above it
+
+**Code:** `asset_convert/collision/collision_anim.py` (`moving_ancestor`, `node_moves_with_clip`),
+`collision._node_is_animated`, `nif_converter._hoist_root_collision`
+
+A body sits in the world at its node's WORLD transform, so a clip that moves a
+parent carries every collision object below it, in the source game and in Skyrim
+(a keyframed body follows its node each frame). Both tests asked only whether the
+owner node ITSELF had keys: the hoist moved such a body onto the static root, and
+the motion-system rule turned its keyframed body static.
+
+FO3's sliding utility door (`dungeons/utility/rooms/utldoor01.nif`) hangs a
+128 x 14 x 189 slab across the doorway on `UtlDoor01@#1`, a child of
+`IKTrainMain`, which the `Open` sequence drops 181.6 units below the floor. Hoisted
+onto the root, the slab stayed in the open doorway: Doctor Li walked into it at
+the Taft Tunnel door (MQ05) for minutes, and disabling the door freed her. Now the
+slab stays on `UtlDoor01@#1` as a keyframed body (flags 137, motion 4, like the
+panels; vanilla `farmhousejaildoor01` / `orcdoor01` keep a keyframed CMS on a child
+node the same way). In game (fo3 full_j) Li walked through to Garza.
+
+An ancestor counts only when its keys really move it (`clip_moves_node`), so
+[keyless stubs](#keyless-transform-stubs) on `NonAccum` still do not. Census over
+every source NIF (temp/fo3_end/anim_ancestor_census.py): FO3 8 meshes change, FNV 13,
+Oblivion 25, Nehrim 32, each a body under a moving parent (doors, gates,
+drawbridges, torture cages, traps, Rivet City's bridge, the Liberty Prime elevator).
+
 ## <a id="float32-collinear-triangles"></a>A triangle collinear at float32 precision crashes the crosshair pick
 
 **Code:** `asset_convert/collision/cms_builder.py` (`_float32_collinear`, called from `_quantize_bucket` and `_add_big_tris`)
@@ -1149,6 +1329,29 @@ them keep a positive float32 det.
 The builder drops such a triangle where it already drops ones collapsed by
 quantization, testing the vertices as the engine decodes them. The hole is
 narrower than the 0.005 hu shell radius.
+
+The determinant test alone misses an exactly collinear triangle: Redguard's
+`island\jfrbook.nif` (J'ffer's counter book) kept chunk 0 triangle 97, three
+vertices on one vertical line at (1.0289, 1.9860), whose float32 replay rounds
+the determinant to a small POSITIVE value at all three corners, while the edge
+cross product is exactly (0, 0, 0). A linear cast against it returns a NaN
+contact (dump 2026-12-15: key `0x40123`, position and normal NaN, distance NaN
+among 27 sane hits), the hit sort's pivot landed on it and the scan ran
+79,000 elements below the array: the same `+0x7D4C4B` crash, each time the
+crosshair came to rest on the book (3 of 3 runs that turned the camera onto it,
+0 of 2 that did not). `float32_collinear` therefore also drops a triangle whose
+float32 edge cross product is zero. Redguard: 44 shipped meshes were rebuilt;
+afterwards no chunk triangle of any Redguard mesh fails the test. Oblivion's
+output before the fix: 12 such triangles in 3 of 11,495 meshes
+(`leyawiinroominterior01`/`02`, `weaponrackwide01`).
+
+Verified on Oblivion (2026-12-15, headless instance, BravilFightersGuild, player
+at 340,-150, view turned down onto the shipped `weaponrackwide01`'s end corner):
+the game crashed at `+0x7D4C4B` 2 of 2 times; the dump's two NaN hits were shape
+key `0x40282` (triangle 642/3 = 214, one of the 8) on a compressed mesh whose
+bounds are the rack's plus the 0.005 shell. The rack rebuilt with this test
+(412 triangles, the shipped 420 less exactly those 8), loaded loose, survived
+the same view and a sweep of the pitch over 40 to 70 degrees.
 
 ### How the bad triangle becomes a crash
 
@@ -1425,3 +1628,58 @@ existing save loaded cleanly in-game (2026-09-26). So the 2026-08-18 crash came
 from something specific to that BGED set (its quest-referenced refs such as
 NightMotherBaseRef, or the animation graphs themselves), not from the record
 type change. Its cause is still unisolated.
+
+## <a id="script-moved-stat-mstt"></a>A STAT a script moves ships as MSTT
+
+**Code:** `tes5_import/record_types/script_moved.py`, `items.convert_STAT`.
+
+Both runtimes turn and slide a script-moved object with `TranslateTo` glides
+(`docs/commentary/morrowind_runtime.md#move-and-rotate-are-rates`). The CK
+wiki's TranslateTo page: the collision box "is properly updated for moveable
+statics" and "is not moved for other static objects". Arkngthand's gate shows
+it: the crank's `Arkn_doors` script turns `arkn_door00`/`arkn_door01` (STATs on
+`door_dwrv_main00.nif`, whose body is already keyframed) through a gap the
+player must run through, and the closed dome's collision stayed put while the
+halves turned. The settle `SetAngle` at the end of a glide only fixes the pose
+it comes to rest in.
+
+A STAT base is written as MSTT (same FormID) when EVERY placement of it is
+moved by name: `id->Rotate`/`RotateWorld`/`Move`/`MoveWorld`/`SetPos`/
+`SetAngle` (TES3, SCPT and dialogue results) or `RefId.SetPos`/`SetAngle`
+(TES4). A shared base keeps STAT, so unmoved placements never change type.
+
+| Export | Bases retyped | Placements |
+|---|---|---|
+| Morrowind.esm | 7: `arkn_door00/01`, `akula_door00/01`, `dagoth_door00/01` (`door_dwrv_main00.nif`), `in_dwrv_wall_nchuleftingth1` (`in_dwrv_wall10.nif`) | 7 |
+| Morrowind_ob.esm | 6: the same three gates' halves | 6 |
+| Oblivion, Nehrim, Knights, Tribunal, Bloodmoon, Arktwend | 0 | 0 |
+
+Redguard's scripts are translated Papyrus, not TES3/TES4 text, so its export
+marks the placement itself: a prop some script moves or turns (its own
+program, or another's by name, `redguard_attach.moved_objects`) with no
+activation label keeps its STAT and carries `ScriptMoved=1`, which counts as
+moved here. START's `SBOAT` and ISLAND's `BOATSTAR` ship are such props: as
+activators their decks stayed where they were placed while the ships sailed
+(2026-12-15: after ISLAND's ship reached its berth the player still stood at
+z 214 over open water where its deck had been).
+
+The every-placement rule is what keeps it narrow: counting any moved
+placement would retype Nehrim's `XMarkerHeading` (13,418 placements) and
+Oblivion's `GrommiteStatue` (64) because one named reference of each is moved.
+
+### <a id="moved-body-keyframed"></a>Its mesh gets a keyframed body
+
+**Code:** `door_anim_morrowind.keyframe_moved_body`, `nif_converter_morrowind.keyframe_moved`,
+`fixture_plan.build_moved_models`.
+
+MSTT alone is not enough: `TranslateTo` carries collision only when the body is keyframed. Redguard's
+`boat2up.nif` was written with a static body (motion_system 5, quality 0, BSX 130), and its MSTT ship
+still left its deck behind (2026-12-15). Vanilla's moving machinery shows the shape to copy:
+`mrkmillgearassembly01.nif` has a root body with motion_system 4 (keyframed), quality 1, layer 2
+(ANIMSTATIC), collision flags 137, BSX 131, and no controller. So the mesh stage looks up every STAT
+model the import retypes (`script_moved.moved_models`, the same rule), and keyframes that mesh's root body
+and sets BSX's animated bit. Measured: Redguard 264 models, Morrowind 2. `door_dwrv_main00.nif` (Arkngthand's
+gate) is already keyframed and rebuilds byte-identical. `in_dwrv_wall10.nif` (Nchuleftingth, Test of Pattern) turns
+keyframed and behaves the same in game, old mesh and new: after its crank slides it 400 units, a player dropped
+over its old spot lands on the floor (z 192.35) and one dropped over its new spot on top of it (z 463.98). The
+Morrowind runtime's moves already land its collision where it ends.

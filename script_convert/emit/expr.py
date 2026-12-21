@@ -280,31 +280,56 @@ def _number(text: str) -> str:
 #: WHOLE, because a numeric comparand is a package TYPE code that has to be
 #: expanded into one equality per package of that type.
 _PACKAGE_READS = frozenset({'getcurrentaipackage', 'getcurrentpackage'})
+#: The running AI procedure read; only its Dialogue value converts.
+_PROCEDURE_READS = frozenset({'getcurrentaiprocedure'})
+#: The Dialogue procedure's number in Oblivion's and FO3/FNV's procedure lists.
+_DIALOGUE_PROCEDURE = '4'
+
+
+def _read_receiver(conv, lhs: N.Expr, names: frozenset):
+    """(True, receiver or None) when `lhs` is a zero-argument read named in `names`, else (False, None)."""
+    if isinstance(lhs, N.Member) and lhs.name.lower() in names:
+        return True, emit_bare(conv, lhs.owner)
+    if isinstance(lhs, N.Ident) and lhs.name.lower() in names:
+        return True, None
+    if isinstance(lhs, N.Call) and lhs.name.lower() in names and not lhs.args:
+        return True, emit_bare(conv, lhs.receiver) if lhs.receiver else None
+    return False, None
 
 
 def _package_comparison(conv, node: N.BinOp, extends: str):
-    """`GetCurrentAIPackage == <PACK|type>` -> Papyrus, or None.
+    """`GetCurrentAIPackage == <PACK|type>` (or `GetCurrentAIProcedure == 4`) -> Papyrus, or None.
 
     Skyrim exposes no way to read a Package's TYPE from Papyrus, but the set
     of packages an actor can be running is fixed at conversion time by its own
     AIPackage list -- so `!= 5` becomes "is none of this actor's Wander
     packages".  Emitting the number instead produced the constant `If 0 != 5`
     and the whole test, plus its Package properties, vanished.
+    See: docs/commentary/script_convert.md#the-dialogue-procedure
     """
     if node.op not in ('==', '!='):
         return None
-    lhs = node.left
-    if isinstance(lhs, N.Member) and lhs.name.lower() in _PACKAGE_READS:
-        recv = emit_bare(conv, lhs.owner)
-    elif isinstance(lhs, N.Ident) and lhs.name.lower() in _PACKAGE_READS:
-        recv = None
-    elif isinstance(lhs, N.Call) and lhs.name.lower() in _PACKAGE_READS \
-            and not lhs.args:
-        recv = emit_bare(conv, lhs.receiver) if lhs.receiver else None
-    else:
+    procedure, recv = _read_receiver(conv, node.left, _PROCEDURE_READS)
+    if procedure:
+        return _dialogue_procedure_test(conv, recv, node, extends)
+    package, recv = _read_receiver(conv, node.left, _PACKAGE_READS)
+    if not package:
         return None
     return conv.emit_package_test(recv, node.op, emit_source(node.right),
                                   extends)
+
+
+def _dialogue_procedure_test(conv, recv, node: N.BinOp, extends: str):
+    """`GetCurrentAIProcedure ==/!= 4` (Dialogue): the actor is in a scene or a conversation with the player.
+
+    None for any other procedure, which stays an inert read.
+    See: docs/commentary/script_convert.md#the-dialogue-procedure
+    """
+    if not isinstance(node.right, N.Literal) or node.right.text.strip() != _DIALOGUE_PROCEDURE:
+        return None
+    actor = conv._resolve_self_ref(recv, extends, actor_func=True)
+    talking = f'({actor}.GetCurrentScene() != None || {actor}.IsInDialogueWithPlayer())'
+    return talking if node.op == '==' else f'!{talking}'
 
 
 def _form_typed(conv, node: N.Expr) -> bool:
@@ -395,15 +420,14 @@ def _self_cast(conv, a, b, node, extends):
     change which branch runs.
     See: docs/commentary/script_convert.md#self-compared-to-a-script-typed-ref
     """
-    if not (isinstance(a, N.Ident) and a.name.lower() in _SELF_SPELLINGS):
+    if not (isinstance(a, N.Ident) and a.name.lower() in _SELF_SPELLINGS) \
+            or a.name.lower() in conv.sc.local_vars or conv._self_reference(extends) != 'Self':
         return None
     base = b.owner if isinstance(b, N.Member) else b
     if not isinstance(base, N.Ident):
         return None
     otype = conv.type_of(base.name, locals_first=False)
-    if is_generated_script_type(otype) \
-            and not isinstance(b, N.Member) \
-            and conv._self_reference(extends) == 'Self':
+    if is_generated_script_type(otype) and not isinstance(b, N.Member):
         return ('(Self as ObjectReference)',
                 f'({emit(conv, b, extends)} as ObjectReference)')
     if otype != 'Actor' and not (isinstance(b, N.Member)
@@ -496,6 +520,14 @@ def _inert_note(conv, mark: int, value: str):
     return ' '.join(conv._line_comments[mark:]).replace(';NE:', ';', 1)
 
 
+def _as_number(inner: str, right) -> str:
+    """A Bool read as its 0/1 number against any other numeric literal (`GetLocked == 2`).
+
+    See: docs/commentary/script_convert.md#a-bool-against-another-number
+    """
+    return f'({inner} as Int)' if _is_number(right) and inner.strip() != '0' else inner
+
+
 def _bool_literal_cmp(conv, left, right, op: str, extends: str,
                       in_chain: bool = False) -> str:
     """`<expr> == <number>` -- TES4's bool test, its negation, and the rest.
@@ -517,9 +549,10 @@ def _bool_literal_cmp(conv, left, right, op: str, extends: str,
             return 'false'
         del conv._line_comments[mark:]
         return inert
-    if (not isinstance(right, N.Literal) or right.text.strip() not in ('0', '1')
-            or not _is_bool_valued(conv, left)):
+    if not _is_bool_valued(conv, left):
         return f'{inner} {op} {emit(conv, right, extends)}'
+    if not isinstance(right, N.Literal) or right.text.strip() not in ('0', '1'):
+        return f'{_as_number(inner, right)} {op} {emit(conv, right, extends)}'
     if (op == '==') == (right.text.strip() == '1'):
         return inner
     if inner.startswith('(') and L.unwrap_parens(inner) == inner[1:-1].strip():
@@ -539,17 +572,7 @@ def _binop(conv, node: N.BinOp, extends: str) -> str:
     if fixed is not None:
         return fixed
 
-    # `GetDistance Player <= Player 500` -- Oblivion's parser reads the
-    # comparand as the trailing NUMBER and ignores the leading name, so the
-    # reference token is redundant.  The tree sees it as a Call (`Player 500`),
-    # which emitted `Player(500)` and failed to compile.  Only a bare name
-    # applied to a single numeric literal; anything else is a real call.
-    if (isinstance(right, N.Call) and len(right.args) == 1
-            and right.receiver is None
-            and isinstance(right.args[0], N.Literal)
-            and not right.args[0].is_string
-            and not conv._is_known_command(right.name)):
-        right = right.args[0]
+    right = _bare_comparand(conv, op, right)
 
     if op in ('==', '!='):
         # TES4's null test.  `ref == 0` must become `ref == None`, in either
@@ -587,6 +610,24 @@ def _binop(conv, node: N.BinOp, extends: str) -> str:
     if numeric is not None:
         return numeric
     return _plain_binop(conv, left, right, op, node, extends)
+
+
+def _bare_comparand(conv, op: str, right):
+    """A comparison's right side with a redundant leading name dropped (`GetDistance Player <= Player 500`).
+
+    Oblivion's parser reads such a comparand as its trailing NUMBER; the tree
+    sees `Player 500` as a call. Only a bare unknown name applied to one numeric
+    literal, and only under a comparison: under `||` / `&&` (`IsLimbGone 0 ||
+    IsLimbGone 1`) it is a real call, which must stay inert, not become its
+    argument.
+    """
+    if (op in _MIRROR_OP and isinstance(right, N.Call) and len(right.args) == 1
+            and right.receiver is None
+            and isinstance(right.args[0], N.Literal)
+            and not right.args[0].is_string
+            and not conv._is_known_command(right.name)):
+        return right.args[0]
+    return right
 
 
 def _plain_binop(conv, left, right, op: str, node: N.BinOp, extends: str) -> str:

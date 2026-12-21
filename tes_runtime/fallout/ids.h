@@ -77,7 +77,75 @@ constexpr std::uint64_t kPlayerSingleton = 403521;
 // each read off its registration site's function pointer
 // (docs/commentary/tes_runtime_guns.md#ammo-restriction).
 constexpr std::uint64_t kEquipItemNative = 54661;
+// Actor.UnequipItem(form, preventEquip, silent), the same shape.
+constexpr std::uint64_t kUnequipItemNative = 54774;
 constexpr std::uint64_t kGetItemCountNative = 56173;
+// Projectile::Launch(handle* out, LaunchData&) (0x7e46c0 on 1.6.1170), the call
+// TESObjectWEAP::Fire makes at +0xe60. An alt-trigger projectile counts its float
+// at +0x1a8 down each update and explodes at 0 (0x7ed986); the float there is
+// the "not counting" sentinel until something arms it.
+// See: docs/commentary/tes_runtime_guns.md#thrown
+constexpr std::uint64_t kProjectileLaunch = 44108;
+constexpr std::size_t kOffProjectileCountdown = 0x1a8;
+constexpr std::size_t kOffProjectileBeep = 0x1ac;
+// A thrown round's flight (docs/commentary/tes_runtime_guns.md#flight): Skyrim's
+// GrenadeProjectile never moves itself, so its 3D gets the sequence the engine runs
+// when an arrow drops (0x7df504..0x7df5af): 77867 (3D, true, true), SetMotionType
+// 77866 (3D, 1 dynamic, true, true, true), 77875 (3D, true, true, false) and
+// SetLinearVelocity 26008 (3D, game-unit velocity, true), after TESObjectREFR::InitHavok
+// 19718 puts the body in the cell's world; the round's velocity sits at +0x104.
+constexpr std::uint64_t kRefInitHavok = 19718;
+constexpr std::uint64_t kNodeHavokFlag = 77867;
+constexpr std::uint64_t kNodeSetMotionType = 77866;
+constexpr std::uint64_t kNodeHavokEnable = 77875;
+constexpr std::uint64_t kNodeSetLinearVelocity = 26008;
+constexpr std::size_t kOffProjectileVelocity = 0x104;
+constexpr std::uint32_t kMotionDynamic = 1;
+// The mine trigger (docs/commentary/tes_runtime_guns.md#mines): the proximity
+// check (0x7edef0) the projectile update calls, which arms +0x1a8 on an actor in
+// range; BGSProjectile proximity (+0xa4) and timer (+0xa8); the round's shooter
+// handle (+0x128); the ProcessLists singleton, high actor handles at +0x30, count +0x40.
+constexpr std::uint64_t kProjectileProximityCheck = 44217;
+constexpr std::size_t kOffProjectileProximity = 0xa4;
+constexpr std::size_t kOffProjectileTimer = 0xa8;
+constexpr std::size_t kOffProjectileShooter = 0x128;
+// A beam's fade (docs/commentary/tes_runtime_guns.md#beams): BeamProjectile's vtable
+// (0x18bf090 on 1.6.1170); its slot 192 (0x7cba10), run once the 3D loads, sets the
+// fade flag (bit 5 of +0x1d4) only for a spell (+0x160) cast fire-and-forget.
+constexpr std::uint64_t kBeamProjectileVtable = 209914;
+constexpr std::size_t kBeamOnLoadedSlot = 192;
+constexpr std::size_t kBeamOnLoadedSlotVr = 193;  // VR inserts a slot before it (0x75ed50)
+constexpr std::size_t kOffProjectileFlags = 0x1d4;
+constexpr std::uint32_t kProjectileFading = 0x20;
+constexpr std::size_t kOffProjectileSpell = 0x160;
+constexpr std::uint64_t kProcessListsSingleton = 400315;
+constexpr std::size_t kOffHighActorHandles = 0x30;
+constexpr std::size_t kOffHighActorCount = 0x40;
+// Papyrus natives the trigger calls as (vm, stack, self, ...): Actor.IsDead,
+// GetFactionReaction(other) -> 0 Neutral 1 Enemy 2 Ally 3 Friend, IsChild,
+// IsFlying, IsGhost, Cell.IsInterior.
+constexpr std::uint64_t kActorIsDeadNative = 54705;
+constexpr std::uint64_t kActorFactionReactionNative = 54687;
+constexpr std::uint64_t kActorIsChildNative = 54936;
+constexpr std::uint64_t kActorIsFlyingNative = 54940;
+constexpr std::uint64_t kActorIsGhostNative = 54942;
+constexpr std::uint64_t kCellIsInteriorNative = 56056;
+// Actor.IsSneaking and Actor.IsRunning, the same (vm, stack, self) shape: the
+// gun spread's crouch and run terms.
+constexpr std::uint64_t kActorIsSneakingNative = 54953;
+constexpr std::uint64_t kActorIsRunningNative = 54952;
+// The FNV gun spread formula Skyrim compiles and never calls (0x418a20 on
+// 1.6.1170; every fGunSpread* setting), and the skill read it makes at +0x70
+// (0x43fd00, (avOwner, av)). Projectile::LaunchData's yaw and pitch, which
+// TESObjectWEAP::Fire stores at +0x48/+0x4c before its Launch call (0x287a84).
+// See: docs/commentary/tes_runtime_guns.md#spread
+constexpr std::uint64_t kGunSpreadFormula = 26440;
+constexpr std::uint64_t kWeaponSkillValue = 27284;
+constexpr std::size_t kOffLaunchYaw = 0x48;
+constexpr std::size_t kOffLaunchPitch = 0x4c;
+// TESObjectREFR position triple and parent cell.
+constexpr std::size_t kOffRefPosition = 0x54;
+constexpr std::size_t kOffRefCell = 0x60;
 
 // The camera FOV path the console `fov` command takes (0x32ed80):
 // PlayerCamera singleton (0x2f59608), the render camera state pointer
@@ -91,6 +159,17 @@ constexpr std::uint64_t kRenderSetFov = 106461;
 constexpr std::uint64_t kFovRecompute = 105655;
 constexpr std::uint64_t kCachedWorldFov = 388785;
 constexpr std::uint64_t kCachedFirstFov = 388788;
+// VR's `fov` handler (22949; VR 0x328930) writes PlayerCamera +0x158/+0x15c and, after storing each cached
+// default (the value of the fDefaultWorldFOV / fDefault1stPersonFOV:Display settings, 8 into each), hands the
+// setting to the setting-changed dispatcher (VR 0xd70210) with the calls at +0x140 and +0x154.
+constexpr std::uint64_t kFovCommand = 22949;
+constexpr std::size_t kVrFovNotifyWorldCall = 0x140;
+constexpr std::size_t kVrFovNotifyFirstCall = 0x154;
+constexpr std::size_t kOffSettingValue = 8;
+// PlayerCamera::Update (0x8e29a0, four callers): its TESCamera::Update call
+// (0x8e2b46) is where a camera mod rewrites the FOV each frame, so the zoom
+// writes its own after the whole update (docs/commentary/tes_runtime_guns.md#zoom-camera-mods).
+constexpr std::uint64_t kPlayerCameraUpdate = 50784;
 
 // Actor::PerformAction (0x674eb0): resolves a BGSAction (ActorActionData:
 // actor +8, BGSAction* +0x18 whose formEditorID sits at +0x20) through the
@@ -109,6 +188,12 @@ constexpr std::uint64_t kObjectByName = 76207;
 // callers (Fire, aim, combat) are patched to a gun's ProjectileNode
 // (docs/commentary/tes_runtime_guns.md#firing-node).
 constexpr std::uint64_t kCrossbowFiringNode = 39834;
+
+// NiAVObject* BowNockNode(AIProcess*, holder** 3D) (0x70e8c0): the "WEAPON"
+// node a bow's arrow is nocked in, which the arrow detach (38541) empties
+// when the current ammo is an arrow; under a gun it is the gun's firing node
+// (docs/commentary/tes_runtime_guns.md#arrow-detach).
+constexpr std::uint64_t kBowNockNode = 39828;
 
 // Gun parts play their in-mesh sequence through common/gamebryo_sequence.*,
 // whose ids are in common/engine_ids.h
@@ -130,10 +215,49 @@ constexpr std::uint64_t kGfxSetString = 51740;
 // void Actor::ApplyHit(Actor*, HitData*) (0x65d8c0): every melee and
 // projectile hit lands here (8 callers, all patched).
 constexpr std::uint64_t kApplyHit = 38586;
+// bool ShouldQueue3DTask() (0x6d1ee0): true on a thread that must hand 3D work
+// to the main thread; Actor::ApplyHit then queues the hit (0x655390) and returns,
+// and the queued task calls ApplyHit again with a copy.
+constexpr std::uint64_t kShouldQueue3DTask = 39033;
 
 // void ReapplyDismemberment(Actor*) (0x62be90): the engine re-applies its
 // ExtraDismemberedLimbs when an actor's 3D loads; both callers patched.
 constexpr std::uint64_t kReapplyDismember = 37644;
+
+// The severed-limb drop (legacy/sever_limb.cpp), each call as the engine's own
+// dismember (id 37640, AE 0x685200; FNV Actor::DismemberLimb) makes it on its
+// cloned limb. AE addresses:
+//   NiObject* NiObject::Clone(NiObject*) (0xd17e90), its own cloning process
+//   void Actor::FillBoneArray(Actor*, NiNode* limb, bool recursing) (0x684960)
+//   bool Actor::IsSkinnedToLimb(Actor*, NiAVObject* geometry, NiNode* limb) (0x684840)
+//   MemoryManager* GetSingleton() (0x11bba0), void* Allocate(mm, size, align, aligned) (0xcc40c0)
+//   NiNode::NiNode(void* memory, u16 capacity) (0xd1cf40), NiObjectNET::SetName(obj, BSFixedString*) (0xd26280)
+//   NiAVObject::Update(obj, NiUpdateData*) (0xd1bf70)
+//   bhkWorld* TESObjectCELL::GetbhkWorld(cell) (0x2b8d30)
+//   TESHavokUtilities::AddVelocity(obj, NiPoint3* game units, bool set) (0x3fdc20; kNodeSetLinearVelocity sets)
+//   collision object of (0x3fe6e0), its rigid body (0x2f3b90), the body reset (0xe94850)
+//   collision enable (0xea5980), the call with (obj, 0x20, true) (0xe8d740), kNodeSetMotionType (obj, 1 dynamic, ...)
+//   on the body's limb children: remove (child, 1, 1) (0xe87150), disable (child, 1, 1, 1) (0xe879e0)
+constexpr std::uint64_t kNiObjectClone = 70187;
+constexpr std::uint64_t kFillLimbBones = 37635;
+constexpr std::uint64_t kSkinnedToLimb = 37634;
+constexpr std::uint64_t kMemoryManager = 11141;
+constexpr std::uint64_t kMemoryAllocate = 68115;
+constexpr std::uint64_t kNiNodeCtor = 70287;
+constexpr std::uint64_t kNiSetName = 70507;
+constexpr std::uint64_t kNiUpdate = 70251;
+constexpr std::uint64_t kCellHavokWorld = 18995;
+constexpr std::uint64_t kHavokAddVelocity = 26010;
+constexpr std::uint64_t kCollisionObjectOf = 26022;
+constexpr std::uint64_t kRigidBodyOf = 20014;
+constexpr std::uint64_t kRigidBodyReset = 78105;
+constexpr std::uint64_t kCollisionEnable = 78383;
+constexpr std::uint64_t kLimbHavokSetup = 78000;
+constexpr std::uint64_t kHavokRemove = 77864;
+constexpr std::uint64_t kHavokDisable = 77878;
+// BSModelDB::Demand(path, entry**, args) (0xe03c00): loads "meshes\<path>" into the model database;
+// 0 on success, the entry's NiNode at +0x28. Borrowed gore caps (sever_limb.cpp).
+constexpr std::uint64_t kModelDemand = 75781;
 
 // BGSBodyPartData* GetBodyPartData(Actor*) (0x604e00): the race's GNAM, or
 // the default, exactly as the hit code resolves it.
@@ -153,5 +277,71 @@ constexpr std::uint64_t kDismemberSkinRtti = 410521;
 constexpr std::uint64_t kPlaceAtMe = 56203;
 constexpr std::uint64_t kSetPosition = 56234;
 constexpr std::uint64_t kApplyHavokImpulse = 56147;
+
+// The gore effects (registered at 0xa361f7 / 0xa352fa in 1.6.1170):
+//   SetScale(VM*, stack, TESObjectREFR* self, float scale)
+//   PlayImpactEffect(VM*, stack, TESObjectREFR* self, BGSImpactDataSet*, BSFixedString* node,
+//                    float pickX, float pickY, float pickZ, float pickLength, bool applyNodeRotation,
+//                    bool useNodeLocalRotation)
+constexpr std::uint64_t kSetScale = 56240;
+constexpr std::uint64_t kPlayImpactEffect = 56208;
+// float ObjectReference.GetMass(VM*, stack, TESObjectREFR* self) (0xa2d290): the 3D's havok mass.
+constexpr std::uint64_t kGetMass = 56176;
+
+// ---------------------------------------------------------------------------
+// The terminal screen (terminal.cpp)
+// ---------------------------------------------------------------------------
+
+// TESCondition::IsTrue(this, TESObjectREFR* subject, TESObjectREFR* target)
+// (0x49f8f0 on 1.6.1170). Message.Show's native (0xa01620) walks the message's
+// button list from +0x50 (BSSimpleList nodes {item, next}) and calls this on
+// each button's conditions at +8 with the player as subject.
+// See: docs/commentary/tes_runtime_terminals.md#conditions
+constexpr std::uint64_t kConditionIsTrue = 29888;
+constexpr std::size_t kOffMessageButtons = 0x50;
+constexpr std::size_t kOffButtonConditions = 0x8;
+
+// TESObjectREFR's base object.
+constexpr std::size_t kOffRefBase = 0x40;
+
+// A locked terminal's crosshair text (terminal_lock.cpp,
+// docs/commentary/tes_runtime_terminals.md#lock-on-the-hud). Slot 76 of a base
+// form's vtable is bool GetActivateText(base, TESObjectREFR*, BSString&):
+// the activator's (0x274b60 on 1.6.1170) reads no lock; the door's (0x27e0d0)
+// never uses its `this` and words a locked placement as "Unlock", its name and
+// the lock level (sLockLevelName*), the same shape on 1.5.97 and VR.
+constexpr std::uint64_t kActivatorVtable = 189485;
+constexpr std::uint64_t kActivatorActivateText = 17703;
+constexpr std::uint64_t kDoorVtable = 189666;
+constexpr std::uint64_t kDoorActivateText = 17923;
+constexpr std::size_t kActivateTextSlot = 76 * sizeof(void*);
+
+// REFR_LOCK* TESObjectREFR::GetLock(ref) (0x2fad60): the placement's own lock,
+// whose flags byte at +0x10 has 0x01 while locked (the door's text tests it).
+constexpr std::uint64_t kRefGetLock = 20223;
+constexpr std::size_t kOffLockFlags = 0x10;
+constexpr std::uint8_t kLockLocked = 0x01;
+
+// ---------------------------------------------------------------------------
+// Pip-Boy sleeves (pipboy.cpp, docs/commentary/asset_convert_falloutnv.md#pipboy-sleeves)
+// ---------------------------------------------------------------------------
+
+// void Biped::Update(Biped*, float, bool) (0x213580 on 1.6.1170): walks the 42
+// entries, attaches each worn model and refreshes its partitions (the call
+// to 0x218120 at +0x1ea passes the entry's model at entry +0x20). Two
+// callers (0x3be272, 0x3be46d), both patched.
+constexpr std::uint64_t kBipedUpdate = 15678;
+
+// void Biped::PlaceAddon(Biped*, TESObjectARMO*, TESObjectARMA*, TESModel*,
+// BGSTextureSet* skin) (0x213210 on 1.6.1170): files one armature into the
+// entries of its slots. An ARMO claiming a slot itself evicts another ARMO there;
+// an armature overwrites an ARMO-filed entry whatever its priority. One caller
+// (0x277791), patched. (docs/commentary/asset_convert_falloutnv.md#worn-item-wins)
+constexpr std::uint64_t kBipedPlaceAddon = 15677;
+
+// Biped::AttachObject(Biped*, NiAVObject* model, part, int slot) (0x2166c0):
+// a queued model load's completion (0x18d290, id 13001) attaches each of the
+// 42 slots whose file has loaded through it. One caller, patched.
+constexpr std::uint64_t kBipedAttachObject = 15701;
 
 }  // namespace tesruntime::ids

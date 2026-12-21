@@ -63,18 +63,27 @@ until 300 GetStage MQ06 >= 60
 end
 
 # Out of the caverns (70, MQ06Script) and back to Cloud Ruler Temple; the ride is the player's travel. Jauffre's
-# greeting (INFO 00020073, MQ06 >= 60) sets 80 and offers "No. Mankar Camoran escaped with it."; Martin: "No. But I
+# greeting (INFO 00020073, MQ06 >= 60) sets 80 and offers "No. Mankar Camoran escaped with it.", whose answer offers
+# "Maybe. I have the Mysterium Xarxes." (Goodbye stays locked until it is answered); its answer INFO 0008B617 is a
+# two-response Goodbye line that lists a choice, so Goodbye stays locked until its second response; Martin: "No. But I
 # have the Mysterium Xarxes." offers "Can the Xarxes lead us to Camoran?" (INFO 0008B619), which sets 100.
 case mq06_return_martin
 defend
+# MQ06Script sets 70 once the player is outdoors at 60: leave the caverns by their exit (0001E902, Tamriel) first;
+# at night Jauffre is indoors, and a teleport straight to him never stands the player outside.
+run
+player.moveto 0001E902
+until 900 GetStage MQ06 >= 70
 run
 player.moveto JauffreRef
-until 900 GetStage MQ06 >= 70
 approach JauffreRef
 talk JauffreRef
 until 300 GetStage MQ06 >= 80
 ask "No. Mankar Camoran escaped with it."
-bye if open
+ask "Maybe. I have the Mysterium Xarxes."
+hear 300 JauffreRef He'll be in the Great Hall
+# a Goodbye line that lists its own topic: the exit hold refuses Tab while it plays, and it closes the talk itself
+until 600 GetGlobalValue TES4DialogueOpen == 0
 run
 player.moveto MartinRef
 wait 120

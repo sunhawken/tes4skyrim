@@ -12,6 +12,7 @@ The dependency runs one way -- dialogue reads `compute_quest_priorities`,
 See: docs/commentary/tes5_import_quest.md#quest-conversion
 """
 
+import itertools
 import re
 import struct
 
@@ -22,11 +23,14 @@ from ..base.conditions import (CTDA_OR, CTDA_RUN_ON_TARGET,
                                 convert_ctda,
                                 convert_ctda_list_with_strings,
                                 convert_script_var_ctda)
+from .converter import bind_script_properties
 from .objective_text import short_objective
+from ..packages.continue_in_combat_falloutnv import ecor_subrecord
 from ..packages.hosts import host_record
 from .quest_falloutnv import authored_objectives, has_authored_objectives
 from ..base.text_reader import get_formid_index_offset, remap_formid
 from ..base.vanilla_quests import engine_quest_edid
+from ..record_types.world_falloutnv import is_fallout_source
 from ..record_types.common import (
     get_formid,
     get_int,
@@ -170,17 +174,21 @@ def quest_stage_fragments(rec: dict) -> list:
     return frags
 
 
+def stage_log_texts(rec: dict, i: int) -> list:
+    """Stage `i`'s log texts in record order; all '' for an FO3/FNV source.
+
+    See: docs/commentary/tes5_import_quest.md#fallout-stage-log-text
+    """
+    texts = [get_str(rec, f'Stage[{i}].Log[{j}].Text')
+             for j in range(get_int(rec, f'Stage[{i}].LogCount'))]
+    return [''] * len(texts) if is_fallout_source() else texts
+
+
 def _quest_has_journal(rec: dict) -> bool:
     """True if any stage carries journal log text (the quest is a real,
     player-visible quest rather than a dialogue/control quest)."""
-    stage_count = get_int(rec, 'StageCount')
-    for i in range(stage_count):
-        log_count = get_int(rec, f'Stage[{i}].LogCount')
-        if log_count > 0:
-            for j in range(log_count):
-                if get_str(rec, f'Stage[{i}].Log[{j}].Text'):
-                    return True
-        elif get_str(rec, f'Stage[{i}].LogEntry'):
+    for i in range(get_int(rec, 'StageCount')):
+        if any(stage_log_texts(rec, i)) or get_str(rec, f'Stage[{i}].LogEntry'):
             return True
     return False
 
@@ -363,28 +371,53 @@ def _any_reveal_path_is_ungated(revealer_gates: list) -> bool:
     return any(len(g) == 0 for g in revealer_gates)
 
 
+def _or_chain(pairs: list) -> bytes:
+    """`pairs` packed as one OR group: the OR flag on all but the last."""
+    return b''.join(_pack_gate_pair((bytes([c[0] | CTDA_OR if i < len(pairs) - 1 else c[0] & ~CTDA_OR]) + c[1:], cis2))
+                    for i, (c, cis2) in enumerate(pairs))
+
+
+def _shared_and_rest(revealer_gates: list) -> tuple:
+    """(conditions every revealer has, [each revealer's other conditions])."""
+    shared = [p for p in revealer_gates[0] if all(p in g for g in revealer_gates[1:])]
+    return shared, [[p for p in g if p not in shared] for g in revealer_gates]
+
+
+#: Most OR groups a revealer gate may expand into; past it the first revealer's group stands.
+MAX_GATE_CLAUSES = 16
+
+
+def _or_groups(rests: list) -> list:
+    """The OR groups whose AND equals "any revealer's rest holds" (one pick per rest, absorbed)."""
+    groups = []
+    for pick in itertools.product(*rests):
+        group = tuple(dict.fromkeys(pick))
+        if not any(set(g) <= set(group) for g in groups):
+            groups = [g for g in groups if not set(group) <= set(g)] + [group]
+        if len(groups) > MAX_GATE_CLAUSES:
+            return None
+    return groups
+
+
 def bark_choice_gate_bytes(revealer_gates: list) -> bytes:
-    """Packed CTDA bytes gating a bark on its revealers, as one OR-chain.
+    """Packed CTDA bytes gating a bark on its revealers: any revealer's AND group may hold.
+
+    Written as the shared conditions, then one OR group per pick across the revealers' other
+    conditions (the exact product form). A revealer with nothing else needs only the shared ones.
 
     See: docs/commentary/tes5_import_quest.md#conditions-a-choice-target-inherits
     """
-    from ..base.conditions import CTDA_OR
-    if not revealer_gates:
+    if not revealer_gates or _any_reveal_path_is_ungated(revealer_gates):
         return b''
-    if _any_reveal_path_is_ungated(revealer_gates):
-        return b''
-    if len(revealer_gates) == 1:
-        return b''.join(_pack_gate_pair(p) for p in revealer_gates[0])
-    if all(len(g) == 1 for g in revealer_gates):
-        out = b''
-        n = len(revealer_gates)
-        for idx, g in enumerate(revealer_gates):
-            c, cis2 = g[0]
-            is_last = (idx == n - 1)
-            tb = c[0] | CTDA_OR if not is_last else c[0] & ~CTDA_OR
-            out += _pack_gate_pair((bytes([tb]) + c[1:], cis2))
+    first = b''.join(_pack_gate_pair(p) for p in revealer_gates[0])
+    if len(revealer_gates) == 1 or any(c[0] & CTDA_OR for g in revealer_gates for c, _ in g):
+        return first
+    shared, rests = _shared_and_rest(revealer_gates)
+    out = b''.join(_pack_gate_pair(p) for p in shared)
+    if not all(rests):
         return out
-    return b''.join(_pack_gate_pair(p) for p in revealer_gates[0])
+    groups = _or_groups(rests)
+    return first if groups is None else out + b''.join(_or_chain(g) for g in groups)
 
 
 _QUEST_PRIORITY_OVERRIDE: dict = {}
@@ -546,8 +579,7 @@ def stage_objective_text(rec: dict, i: int, script_vars: dict = None) -> str:
     log_count = get_int(rec, f'Stage[{i}].LogCount')
     if log_count <= 0:
         return get_str(rec, f'Stage[{i}].LogEntry')
-    texts = pc_stage_texts([get_str(rec, f'Stage[{i}].Log[{j}].Text')
-                            for j in range(log_count)])
+    texts = pc_stage_texts(stage_log_texts(rec, i))
     for j, text in enumerate(texts):
         if text and not _gate_cannot_pass(rec, i, j, script_vars or {}):
             return text
@@ -609,6 +641,7 @@ def _quest_vmad_properties(rec, edid, fid_to_edid, well_known_props,
             prop_vals[name] = fid
     if xref is not None:
         _bind_placed_references(prop_vals, declared, xref)
+        _bind_unnamed(prop_vals, declared, xref, well_known_props)
     if unlock_plan and unlock_globals:
         ql = edid.lower()
         for (qkey, _stage), gnames in unlock_plan['stage_reveals'].items():
@@ -618,6 +651,16 @@ def _quest_vmad_properties(rec, edid, fid_to_edid, well_known_props,
                 if n in unlock_globals:
                     prop_vals[n] = unlock_globals[n]
     return prop_vals
+
+
+def _bind_unnamed(prop_vals: dict, declared: dict, xref, well_known_props) -> None:
+    """Bind each declared property no SCRO named (a `pme` effect's shader) by its EditorID, as INFO scripts do.
+
+    See: docs/commentary/tes5_import_quest.md#vmad-property-binding
+    """
+    have = {k.lower() for k in prop_vals}
+    missing = {n: t for n, t in declared.items() if n.lower() not in have}
+    prop_vals.update(bind_script_properties(missing, xref, well_known_props))
 
 
 def _drop_case_variants(prop_vals: dict, name: str) -> None:
@@ -686,9 +729,7 @@ def _quest_stages(rec: dict, stage_count: int,
             '<HBB', get_int(rec, f'Stage[{i}].Index'), 0, 0))
         log_count = get_int(rec, f'Stage[{i}].LogCount')
         if log_count > 0:
-            stage_texts = pc_stage_texts(
-                [get_str(rec, f'Stage[{i}].Log[{j}].Text')
-                 for j in range(log_count)])
+            stage_texts = pc_stage_texts(stage_log_texts(rec, i))
             for j in range(log_count):
                 subs += _stage_log_entry(rec, i, j, stage_texts[j],
                                          script_vars or {})
@@ -798,9 +839,10 @@ def _quest_alias_packages(pack_plan, qfid: int, alias_by_fid: dict) -> dict:
 
 
 def quest_aliases(alias_by_fid: dict, alias_packages: dict,
-                   fid_to_edid: dict) -> bytes:
-    """Forced-reference aliases: ALST ALID FNAM ALFR [ALPC...] VTCK ALED.
+                   fid_to_edid: dict, qfid: int = 0) -> bytes:
+    """Forced-reference aliases: ALST ALID FNAM ALFR [ECOR] [ALPC...] VTCK ALED.
 
+    `qfid` keys an alias's combat override list (continue_in_combat_falloutnv).
     See: docs/commentary/tes5_import_quest.md#forced-reference-alias-layout
     """
     subs = b''
@@ -810,6 +852,7 @@ def quest_aliases(alias_by_fid: dict, alias_packages: dict,
                                                           fid_to_edid))
         subs += pack_uint32_subrecord('FNAM', 0x00000292)
         subs += pack_formid_subrecord('ALFR', tfid)
+        subs += ecor_subrecord((qfid, tfid), alias_packages.get(alias_id, ()))
         for pfid in alias_packages.get(alias_id, ()):
             subs += pack_formid_subrecord('ALPC', pfid)
         subs += pack_formid_subrecord('VTCK', 0)
@@ -828,7 +871,7 @@ def package_host(pack_plan, fid_to_edid: dict) -> bytes:
     sources = {alias_id: sorted({pack_plan.source_quest[p] for p in pkgs if p in pack_plan.source_quest})
                for alias_id, pkgs in alias_packages.items()}
     return host_record(host_fid, sources, len(alias_by_fid),
-                       quest_aliases(alias_by_fid, alias_packages, fid_to_edid))
+                       quest_aliases(alias_by_fid, alias_packages, fid_to_edid, host_fid))
 
 
 def convert_QUST(rec: dict, fid_to_edid: dict = None,
@@ -867,7 +910,7 @@ def convert_QUST(rec: dict, fid_to_edid: dict = None,
     subs += _quest_stages(rec, get_int(rec, 'StageCount'), script_vars)
     subs += objectives
     subs += pack_uint32_subrecord('ANAM', len(alias_by_fid))
-    subs += quest_aliases(alias_by_fid, alias_packages, fid_to_edid)
+    subs += quest_aliases(alias_by_fid, alias_packages, fid_to_edid, qfid)
     return pack_record('QUST', qfid, get_int(rec, 'RecordFlags'), subs)
 
 
@@ -879,7 +922,10 @@ def _quest_vmad(rec: dict, edid: str, alias_packages: dict, prop_args: tuple) ->
     this module through overrides.builder.
     See: docs/commentary/script_convert.md#setstage-re-evaluates-alias-packages
     """
-    from ..base.object_scripts import get_quest_script
+    from ..base.object_scripts import authored_vmad, get_quest_script
+    authored = authored_vmad(rec, quest=True)
+    if authored:
+        return authored
     qfid = get_formid(rec, 'FormID')
     stage_frags = quest_stage_fragments(rec)
     attached = get_quest_script(qfid)

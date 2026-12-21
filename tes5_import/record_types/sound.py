@@ -7,7 +7,10 @@ no dialogue at all.
 import os
 import struct
 
+from asset_convert.sources import source_files
+
 from ..base.tes5_reader import REC_HDR, decompress, first_sub
+from .sound_falloutnv import MENU_SOUNDS
 from .common import (
     prefix_path,
     get_formid,
@@ -25,8 +28,10 @@ from .common import (
 #: TES4 SNDX/SNDD flag bits (xEdit wbDefinitionsTES4, SOUN).
 _TES4_SND_RANDOM_FREQ_SHIFT = 0x0001
 _TES4_SND_LOOP              = 0x0010
-_TES4_SND_MENU_SOUND        = 0x0020
 _TES4_SND_2D                = 0x0040
+
+#: Skyrim.esm AudioCategoryUI: menu sounds. See: docs/commentary/tes_runtime_terminals.md#sounds
+_AUDIO_CATEGORY_UI = 0x00064451
 
 
 #: SOMDialogue2D: non-attenuating, menu/2D only. See: docs/commentary/tes5_import_sound.md#sopm-defaults
@@ -93,6 +98,19 @@ def set_sound_source_dir(asset_root: str) -> None:
 #: TES4 SOUN FormID (low 24) -> its SNDR; filled during Phase 3. See: docs/commentary/tes5_import_sound.md#sndr-map-phase-3
 
 _SNDR_FOR_SOUN = {}
+
+
+#: SOUN FormIDs (low 24 bits) a WEAP names as its attack loop (NAM7), which FO3/FNV loops whatever its own flags.
+_ATTACK_LOOPS = set()
+
+
+def note_attack_loops(weapons) -> None:
+    """Record the SOUNs `weapons` play as their attack loop (NAM7), so their SNDRs loop.
+
+    See: docs/commentary/tes_runtime_guns.md#attack-loop-sound
+    """
+    _ATTACK_LOOPS.clear()
+    _ATTACK_LOOPS.update(get_formid(w, 'NAM7') & 0x00FFFFFF for w in weapons if get_formid(w, 'NAM7'))
 
 
 def reset_sound_descriptors() -> None:
@@ -189,11 +207,7 @@ def _sound_anam_paths(filename: str) -> list:
 
     rel = filename.replace('/', '\\').strip('\\')
     src = os.path.join(_SOUND_SOURCE_DIR, 'sound', *rel.split('\\'))
-    try:
-        entries = sorted(os.listdir(src))
-    except OSError:
-        return literal
-
+    entries = source_files.listdir(src)
     variants = [_sound_path(f'{rel}\\{e}') for e in entries
                 if e.lower().endswith(_AUDIO_EXTS)]
     return variants or literal
@@ -216,7 +230,8 @@ def _sndr_record(rec: dict, writer, edid: str, filename: str) -> tuple:
     min_dist = (get_int(rec, f'{pfx}.MinAttDist') or 0) * 5.0
     max_dist = (get_int(rec, f'{pfx}.MaxAttDist') or 0) * 100.0
     static_atten = get_int(rec, f'{pfx}.StaticAttenuation') or 0
-    is_2d = bool(tes4_flags & _TES4_SND_2D)
+    menu = edid in MENU_SOUNDS
+    is_2d = menu or bool(tes4_flags & _TES4_SND_2D)
 
     fid = get_formid(rec, 'FormID')
     sndr_fid = writer.derive_formid('SNDR', fid)
@@ -224,11 +239,12 @@ def _sndr_record(rec: dict, writer, edid: str, filename: str) -> tuple:
 
     subs = pack_string_subrecord('EDID', sndr_editor_id(edid, fid))
     subs += pack_uint32_subrecord('CNAM', 0x1EEF540A)
-    subs += pack_formid_subrecord('GNAM', _sndr_gnam(tes4_flags, is_2d))
+    subs += pack_formid_subrecord('GNAM', _AUDIO_CATEGORY_UI if menu else _sndr_gnam(tes4_flags, is_2d))
     for anam in _sound_anam_paths(filename):
         subs += pack_string_subrecord('ANAM', anam)
     subs += pack_formid_subrecord('ONAM', _sndr_onam(writer, is_2d, min_dist, max_dist))
-    lnam_value = 0x00000800 if (tes4_flags & _TES4_SND_LOOP) else 0
+    looped = bool(tes4_flags & _TES4_SND_LOOP) or (fid & 0x00FFFFFF) in _ATTACK_LOOPS
+    lnam_value = 0x00000800 if looped else 0
     subs += pack_subrecord('LNAM', struct.pack('<I', lnam_value))
     freq_adj = get_int(rec, f'{pfx}.FreqAdj') or 0
     freq_var = 0 if not (tes4_flags & _TES4_SND_RANDOM_FREQ_SHIFT) else 10

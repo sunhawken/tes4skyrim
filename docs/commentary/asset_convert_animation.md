@@ -285,7 +285,7 @@ lit as bent.
    node's own controller chain, a `NiBlendBoolInterpolator`, and step-keyed
    `NiBoolInterpolator` data in the sequence.
 2. **The clone gets its OWN shader property and texture set.**
-   `_copy_block_fields` copies reference fields as pointers, so the first cut
+   `copy_block_fields` copies reference fields as pointers, so the first cut
    had both ropes wearing the same `BSLightingShaderProperty` (block 29).  The
    engine keeps per-shape render state inside the shader property, so a shape
    made visible mid-view drew through its hidden twin's state: it showed
@@ -584,6 +584,15 @@ Left on Skyrim's default idles: `AM_Alchemist` (the vanilla alchemy idles need t
 
 The bridge is **`BGSGamebryoSequenceGenerator`**, whose `pSequence` names a NIF `NiControllerSequence`. Each sequence becomes one state AND one same-named event, so `PlayAnimation("Forward")` sends `Forward` and lands on the generator bound to the `Forward` sequence, plus a synthetic **`Rest`** start state. BSX bit 0 (Animated) must also be set or the graph loads and never ticks.
 
+<a id="is-anim-playing-variables"></a>
+Each sequence's generator sits under an `hkbModifierGenerator` whose `BSIsActiveModifier` binds `bIsActive0` to
+a graph bool **`TES4IsAnimPlaying<sequence>`**, true while that state is the active one (vanilla
+`0_master.hkx`: `Jump_BSIsActiveModifier` drives `bInJumpState` the same way). Fallout's
+`IsAnimPlaying <group>` asks whether one named sequence is active (FNV 0x005c14a0, `GetState()` of the sequence
+found by name), so the converted call reads that bool with `GetAnimationVariableBool`, answered by the engine
+from the graph. A state stays active after a clamped sequence ends until another event moves the machine, as a
+clamped Gamebryo sequence stays active in Fallout. The `Rest` state has no variable.
+
 ### 🛑 A NIF CANNOT BE HOT-RELOADED — the engine caches it for the whole process
 
 Skyrim parses each NIF once and keeps it in its model cache for the lifetime of
@@ -662,6 +671,36 @@ type is not the animation gate; retyping itself is save-safe, see
 `selfTransitionMode` FORCE_TRANSITION_TO_START_STATE (looping is the
 sequence's); a generated per-mesh graph instead of the shared one (works, but
 the shared one is what vanilla ships and what is verified live).
+
+### <a id="kf-decode"></a>KF decoding (`kf_decode.py`)
+
+Oblivion's creature and actor clips are mostly `NiBSplineCompTransformInterpolator`s. Their control points
+lie off the curve, so the curve is evaluated exactly as NifSkope's `glcontroller.cpp` does (degree 3,
+clamped integer knots, Cox–de Boor) and sampled at 30 fps. `basis_rows` computes the basis for every
+sample of a channel at once with `basis_weights`' arithmetic per element (a zero-width span adds
+nothing, as the scalar code skips it); each row is then multiplied into the control points one at a
+time, the same `w @ ctrl` call on a freshly allocated row, so the result does not depend on how BLAS
+handles a strided or batched operand. Measured 2026-12-14 on 406 KFs (goblin, grummite, horse, dog,
+minotaur, skeleton, imp, spriggan): every decoded array bit-identical to the per-sample loop, 32.6 s
+to 12.7 s. The loop was 30 of the 48 s that goblin and grummite spent in the creature stage, the
+stage's tail.
+
+`NiVisController` channels are kept as `vis_tracks` (the show/hide curve per node), never bone tracks:
+`hkx_behavior.detect_dissolve` reads them to recognise a creature whose death hides the body (ghost,
+wraith), which is then reproduced with Skyrim's own ash pile.
+
+### `NiPathInterpolator`: a node moved along a curve (2026-11-22)
+
+Nehrim's circling seagulls and ravens (`mr_siika/seagulls/seagullcircle*.nif`, `mr_siika/raven/*`) move
+their bird node with a `NiPathInterpolator`: path keys (`NiPosData`, quadratic: Hermite with each key's
+forward/backward tangents) and a percent curve (`NiFloatData`, 0 -> 1 over the sequence). Flags 56 =
+Bank | ConstantVelocity | Follow, follow axis Y: the bird flies at constant speed, nose along the path.
+Skyrim's NIFs keep the interpolator as authored, so nothing here sampled it; `kf_decode._sample_path`
+does now (for OBRConversion, which needs per-bone tracks): arc-length walk for ConstantVelocity, key
+times otherwise, Follow as a heading with Z kept up. A closed curve (no CurveTypeOpen flag) wraps its
+percent: the clockwise circler runs 0 -> -0.993 (flags 120, with Flip), which clamped would stand still. Banking is not applied (Gamebryo's bank formula
+is not in the references). pyffi names the fields `unknown_short` (flags), `unknown_short_2` (follow
+axis), `pos_data`, `float_data`.
 
 **`sae <event>` is the fastest first diagnostic** for any "animated object does
 nothing": empty reply = the graph is bound and knows the event; *"not processed

@@ -14,7 +14,7 @@ See: docs/commentary/asset_convert_nif.md#morrowind-door-animation
 
 import math
 
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 from asset_convert.collision.cms import decode_cms_materials
 from asset_convert.collision.cms_builder import (GAME_UNITS_PER_HAVOK,
@@ -184,6 +184,23 @@ def _move_collision(root, hinge) -> bool:
     collision.flags = ANIMATED_COLLISION_FLAGS
     if collision.body is not None:
         _keyframe_body(collision.body)
+    return True
+
+
+def keyframe_moved_body(data) -> bool:
+    """Make a script-moved static's root body keyframed, as vanilla's script-turned gear is; did it change?
+
+    See: docs/commentary/asset_convert_collision.md#moved-body-keyframed
+    """
+    root = data.roots[0] if data.roots else None
+    collision = getattr(root, 'collision_object', None)
+    if collision is None or collision.body is None or collision.body.motion_system == 4:
+        return False
+    _keyframe_body(collision.body)
+    collision.flags = ANIMATED_COLLISION_FLAGS
+    for extra in root.extra_data_list:
+        if isinstance(extra, NifFormat.BSXFlags):
+            extra.integer_data |= 0x01
     return True
 
 

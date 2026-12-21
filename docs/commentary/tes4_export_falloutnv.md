@@ -85,12 +85,20 @@ masters' records too, so a DLC list naming a FalloutNV.esm record keeps it.
 
 Writing those 203 verbatim produces a dangling FormID, which the engine treats
 as a broken reference rather than a bad value. `index_convertible_records`
-indexes every source FormID whose own type is in `IMPORT_DISPATCH` and not
-skipped, and `convert_FLST` drops any member missing from it.
+indexes every source FormID whose own type is in `IMPORT_DISPATCH` or is
+written outside it (`registry.SPECIAL_TYPES`: SOUN, DIAL, REFR, ACHR, CELL and
+the rest) and not skipped, and `convert_FLST` drops any member missing from it.
+Indexing dispatch types alone dropped every SOUN member: Redguard's `RGLines`
+(1098 members, 302 of them SOUN) came out with 1001, so every line after the
+first sound shifted onto the wrong entry and Brennan's lines fell through to
+notifications (2026-12-16). FalloutNV.esm and Fallout3.esm lists name none of
+these types, so their output is unchanged.
 
-Dropping rather than NULL-ing is safe here because nothing reads these lists
-positionally: TES5 indexes a FLST only where a script does, and every list a
-converted script touches is homogeneous.
+Dropping rather than NULL-ing is safe for FO3/FNV because nothing reads their
+lists positionally: TES5 indexes a FLST only where a script does, and every list
+a converted script touches is homogeneous. Redguard's `RGLines` IS read by
+position (`RG.Lines.GetAt(line)`), which is why a member that converts must
+never be dropped.
 
 ### <a id="texture-sets"></a>Texture sets
 
@@ -176,7 +184,7 @@ deliberate Skyrim.esm marker references (`XMarker`, `XMarkerHeading`,
 | `NOTE` note | 51 | 54 | ACTI |
 | `ASPC` acoustic space | 32 | 49 | STAT |
 | `TACT` talking activator | 31 | 43 | ACTI |
-| `PWAT` placeable water | 28 | 102 | STAT |
+| `PWAT` placeable water | 28 | 102 | ACTI with `WNAM` ([placeable water](#placeable-water)) |
 
 Every one carries `MODL` and `OBND`, which is all a Skyrim STAT needs; the
 named, scriptable ones (`TERM`, `NOTE`, `TACT`) additionally carry `FULL`
@@ -250,9 +258,21 @@ and fires a projectile flat, where a bow is drawn and arced.
 | 2 | Melee 2 Hand | TwoHandSword (5) |
 | 3, 4 | Pistol — Ballistic / Energy | Crossbow (9) |
 | 5, 6, 7 | Rifle — Ballistic / Automatic / Energy | Crossbow (9) |
-| 8 | Handle (2 Hand) | TwoHandSword (5) |
+| 8 | Handle (2 Hand) | Crossbow (9) |
 | 9 | Launcher (2 Hand) | Crossbow (9) |
 | 10–13 | Grenade / mine / thrown | Crossbow (9) |
+
+A gun is a WEAP whose anim type has a gun class (`ANIM_TYPE_CLASS`, the map
+FalloutRuntime's sidecar routes by), so the record and the runtime cannot
+disagree. They did: Handle (2 Hand) was missing from the importer's own list
+and became TwoHandSword while the sidecar routed it as a `2hh` gun. All 21
+of them are heavy guns (FNV's flamer, minigun, Gatling laser, plasma caster,
+incinerators, grenade machinegun; FO3's flamer, minigun, Gatling laser,
+Rock-It Launcher and uniques). The engine's `TESObjectWEAP::Fire` on a sword
+unhooks the model from the hand: on the first shot the model left both
+WEAPON bones (parent null, reference count 2 to 1, still equipped and drawn),
+so every heavy gun vanished when it fired, and it took the sword's speed
+instead of its shots per second.
 
 Types 10–13 have no Skyrim equivalent at all — a thrown grenade is not an
 animation the engine has. They take Crossbow so they remain usable ranged
@@ -283,6 +303,36 @@ The importer sets Non-Bolt (0x04) on every TES4 arrow, and a crossbow-type
 WEAP can only load bolts, so a converted gun could never equip its rounds
 and `arrowRelease` had nothing to spend. A Fallout-sourced AMMO leaves that
 bit clear.
+
+### <a id="embedded-weapons"></a>Embedded weapons
+
+Ported from the ThyMrMan fork (`3f8d112c`).
+
+**Code:** `falloutnv.py` `_emit_weap_fire` (NNAM), `equipment_falloutnv.py`
+`weapon_flags`, `embedded_node_subs`
+
+A robot's flamer or a turret's gun is part of the creature's own mesh. FO3
+marks such a weapon Embedded (DNAM Flags1 `0x20`) and names in `NNAM` the node
+it fires from (`ProjectileNode_HeadLaser`, or `Weapon` for the Mister Handy
+buzzsaw). Fallout3.esm has 31 embedded weapons, all with an `NNAM`, and 29 of
+them have no model. We used to drop both the flag and the node, so Skyrim
+treated `MisterHandyFlamer2HL` as an ordinary weapon without a mesh. It drew
+the red missing-model marker where Andy stood behind the diner counter at the
+birthday party.
+
+Skyrim keeps the mechanism. Its DNAM Flags word has the same bit layout as FO3
+Flags1, and 1.6.1170 tests the bit at weapon offset 0x19E in ten places:
+
+- `0x286330` returns the embedded weapon actor value only when the bit is set.
+- `0x286b00` looks up the `NNAM` node (offset 0x210) in a 3D root.
+- `0x3bf2ca` drops an embedded weapon from an actor's list when that node is
+  not in the actor's 3D.
+
+Vanilla uses it for the Dwemer ballista traps (flags `0xA8`, `NNAM`
+`BoltNode01`-`03`). The importer now keeps Flags1's meaningful bits (ignores
+resistance, can't drop, embedded, non-playable; xEdit marks the others unused)
+and writes `NNAM`. The converted Mister Gutsy meshes keep their
+`ProjectileNode_*` nodes.
 
 ### <a id="projectiles"></a>Projectiles and the gun's fire fields
 
@@ -344,6 +394,19 @@ the layer every vanilla spell missile flies on. The converter now drops
 Hitscan and keeps the FNV speed with no gravity, so a bullet is an ordinary
 straight-flying Missile (23,680 units/s for the 9mm), which hits at range
 in game.
+
+<a id="no-tracers"></a>**A converted PROJ is never a tracer.** FO3 gives its
+10mm round tracer chance 1.0, and in Skyrim a tracer round does not hit
+actors. In ThyMrMan's shot traces (fork commit `85b0baf0`) no 10mm round hit
+Officer Kendall, Gomez, Lydia or a radroach, while the rounds stopped on the
+walls behind them. Projectile type (Arrow instead of Missile), speed (3,600),
+the Alt. Trigger flag and the model (`IronArrowFlight.nif`) were each ruled
+out by patching the built plugin; with only the tracer chance set to 0, 17 of
+19 rounds hit. Vanilla agrees: 0 of Skyrim.esm's 50 Missiles has a tracer
+chance (one Beam does). Reproduced on the headless instance at the CG02
+radroach: 10 aimed 10mm shots, none hit, while the BB gun (tracer chance 0,
+otherwise the same PROJ) hit from the same spot. The converter writes tracer
+chance 0 on every PROJ.
 
 <a id="no-muzzle-flash-light"></a>**No muzzle-flash light on a converted
 PROJ.** Keeping FNV's Muzzle Flash flag with its `MuzzleFlashLight`
@@ -435,6 +498,12 @@ record is otherwise the same in both games (model, sound as SNDR, `DNAM`
 particle cap u16 + flags u16); FNV's one flags-0 record (`FireSmall01`)
 becomes 1, since all 89 vanilla ADDNs carry 1 or 3.
 
+A node's name keeps whatever follows its index (`AddOnNode27@#0`, the second node of
+that index in `effects/fxartillerystrike01.nif`, becomes `AddOnNode20027@#0`), and a
+sequence entry naming a renamed node is renamed with it: the name used to collapse to
+`AddOnNode20027`, so the shell's `Forward` entry for its second smoke trail named a
+node that no longer existed.
+
 Where the flash sits: the projectile's muzzle-flash setup (id 44056,
 0x7e0b40) takes the flash 3D the projectile loaded from `NAM1` and attaches
 it to the firing weapon's `ProjectileNode` (the static-init string at
@@ -464,6 +533,20 @@ navmeshes were never read. Symptom: NPCs cannot path anywhere.
 
 This is a **read-and-repack**, not a generation problem, so it needs none of
 the pathgrid machinery and none of the cache.
+
+### <a id="navmesh-join-on-the-real-index"></a>The repacked meshes join the cells' own index
+
+The CELL/WRLD builders read a cell's navmesh source from `by_type['PGRD']`
+(`_children_by_cell`). FO3/FNV have no PGRD, so the authored NAVM records have
+to join that list. That used to happen inside `precompute_fallout_navmeshes`,
+as `by_type.setdefault('PGRD', []).extend(navms)`; since the navmesh phase was
+handed `_without_marker_doors(st.by_type)` (a shallow copy, 2026-11-15), the
+new list lived only in the copy. Every FO3/FNV build from then on repacked
+its 4,771 (FNV) navmeshes and wrote **none**: 0 NAVM records in
+`output/FalloutNV.esm/FalloutNV.esm` and in Fallout3.esm. Found when the player's
+walk to Doc Mitchell's vigor tester never started (GSDocMitchellHouse, authored
+NAVM 00108724, 123 triangles). `join_authored_navmeshes` now adds them to the
+real `st.by_type` after the navmesh phase, explicitly.
 
 ### The format gap
 
@@ -527,6 +610,58 @@ Two reductions cover the model-shaped ones. `export_STATIC_BASE` (MSTT, SCOL,
 PWAT, IDLM, ASPC) keeps model plus bounds; without it the 10,000+ REFRs those
 base is null and the engine faults promoting them into their location.
 `export_ACTIVATOR_BASE` (TERM, NOTE, TACT) adds a display name and the script.
+
+<a id="placeable-water"></a>**Placeable water** (`export_PLACEABLE_WATER`, `convert_ACTI`). A
+PWAT is a model plus `DNAM` (u32 reflect/refract flags, then the WATR FormID; xEdit
+`wbRecord(PWAT)`). Its mesh has no texture of its own: the quad carries FO3/FNV's
+`WaterShaderProperty` and the look comes from the WATR. Written as a STAT, every PWAT (29 in
+FalloutNV.esm, 56 in Fallout3.esm) rendered as a flat lit white sheet. Skyrim does the same thing
+with an ACTI: 62 Skyrim.esm activators carry `WNAM` (Water Type), over meshes such as
+`Water\Water1024.nif` that carry `BSWaterShaderProperty`. So a PWAT imports as ACTI with the vanilla fields in TES5 order,
+`PNAM` `00334CCC` (58 of the 62), `WNAM` the remapped WATR, `FNAM` 0 (every flat
+`Water\Water*.nif` plane; 1 is "No Displacement", used on puddles and streams). The DNAM
+reflection flags have no ACTI field and are only exported. The FormID is unchanged, so no save drift.
+The mesh side is in [asset_convert_shader.md](asset_convert_shader.md#placeable-water).
+
+<a id="terminals"></a>**Terminals** (`terminal_falloutnv.py`, `export_TERMINAL`, ported from the
+ThyMrMan fork). A TERM used to be only its activator fields, so no Fallout terminal could show a
+menu, and CG04's escape through the Overseer's terminal (its "Open Overseer's Tunnel" item opens
+the secret door) could not finish. The TERM body (xEdit `wbRecord(TERM)`) is now written too:
+- the welcome text (`DESC`), the looping sound (`SNAM`) and the password note (`PNAM`);
+- `DNAM.Difficulty` (0 Very Easy to 4 Very Hard, 5 Requires Key), `DNAM.Flags` (0x02
+  Unlocked) and `DNAM.Server`;
+- one `Item[i]` run per menu item: `Text` (ITXT), `Result` (RNAM), `Flags` (ANAM: 0x01 Add
+  Note, 0x02 Force Redraw), `Note` (INAM, the note it displays), `SubMenu` (TNAM, another
+  TERM), `Script` (SCTX), `SCRO[k]` and `Condition[k].Raw`.
+
+An item opens on ITXT, or on an RNAM after an item that already has one, since ITXT is
+optional. The fork's census: Fallout3.esm 378 terminals (147 locked, 11 requiring a key, 10
+over nine items), FalloutNV.esm 344. The conversion is
+[script_convert.md#terminals](script_convert.md#terminals).
+
+<a id="notes"></a>**Notes** (`export_NOTE`). A NOTE used to be only its activator fields, so a
+terminal item that displays one (`Item[i].Note`) had nothing to show. Its body (xEdit
+`wbRecord(NOTE)`) is now written: `DATA.Type` (0 Sound, 1 Text, 2 Image, 3 Voice), `ONAM[i]` (the
+quests it belongs to), `XNAM` (an image note's texture), `TNAM` (the text; a Voice note's DIAL
+FormID instead) and `SNAM` (a Sound note's SOUN; a Voice note's speaking NPC). The terminal shows a
+text note in its own screen, as the game's terminal does
+([tes_runtime_terminals.md](tes_runtime_terminals.md#notes-on-the-screen)).
+
+<a id="activate-parents"></a>**Linked references and activate parents** (`_emit_activate_parents`,
+ported from the ThyMrMan fork). A placed reference's `XLKR.LinkedRef` (the reference `GetLinkedRef`
+reads) and its activate parents (`XAPD.ParentActivateOnly`, `XAPR[i].Ref` / `.Delay`: activating
+a parent also activates this reference after the delay) share Skyrim's layout. The linked ref was
+exported but never imported, and activate parents were not exported at all, so Fallout 3's CG04
+escape had two dead links: the control pod opens the vault door through `GetLinkedRef`, and the
+Overseer's secret door `CG04SecretDoorREF` (000521A3) opens because the wall switch 00057AE9 is
+its activate parent. The importer writes XLKR (`npc_markers_morrowind.linked_ref_subrecord`, which
+keeps the enable-parent mirror as its fallback) and XAPD/XAPR after XSCL on REFR and ACHR
+(`world_falloutnv.activate_parent_subrecords`).
+
+<a id="talking-activators"></a>`export_TALKING_ACTIVATOR` adds a TACT's own fields (xEdit
+`wbRecord(TACT)`): `SNAM` (looping sound), `VNAM` (voice type) and FNV's `INAM` (radio
+template). Without `VNAM` the importer had no voice to give an intercom
+([talking activators](tes5_import_dialogue.md#fallout-talking-activators)).
 
 ### MESG — the record a converted `ShowMessage` binds to
 <a id="mesg-export"></a>
@@ -652,10 +787,96 @@ the outfit's boots (the Caravaneer Outfit, flags 4, as do 222 of the 380 FNV
 ARMO records). `biped_slot_tables` therefore adds 37-Feet to Upper Body for a
 Fallout source, and `ARMA_BODY_COVERAGE_EXTRA` then brings in Calves.
 
+It adds 49-LowerBody too. The body-slot patch draws the skin's pelvis, thighs
+and calves as their own addon on 49 + 38
+([body slots](asset_convert_armor.md#body-slot-layout)), and an outfit
+claiming 32/34/37/38 left it drawing: with the patch loaded, the Skyrim
+body's loincloth and thighs showed over the seat of the Vault 101 jumpsuit
+(test instance, `Body Slots Patch.esp` last). FO3/FNV has no lower-body slot,
+so nothing authored conflicts with it.
+
 The mesh side keeps a single 32 partition for the whole outfit
 (`wearable_plan_falloutnv.FNV_BIPED_BIT_BODY_PART`): a partition renders
 wherever the ARMA claims its slot, and letting the bone-mass resolver split
 the pants shape between 32 and 37 gains nothing.
+
+## <a id="biped-addons"></a>Biped model lists: gauntlets, backpacks and decals
+
+**Code:** `falloutnv._emit_armo_deltas` (export), `equipment_falloutnv.register_biped_addons` /
+`biped_addons` and `equipment._addon_armas` (import), `wearable_plan._wearables` (meshes).
+
+A FO3/FNV ARMO names extra models through `BIPL` (xEdit `wbBIPL`, a FormID to a
+FLST), whose entries are ARMA records laid out like an ARMO (EDID, OBND, FULL,
+BMDT, the male/female biped and world models, ETYP, DATA, DNAM). That is how an
+outfit gets its gloves: `ArmorPower`'s list holds `PowerArmorDecalBoS` (Body
+AddOn 1), `PowerArmorRightHand` / `PowerArmorLeftHand` (the right and left hand
+bits) and `PowerArmorBackPack` (Backpack). Census: 75 of 237 Fallout 3 ARMO and
+119 of 393 New Vegas ARMO carry a `BIPL`; Fallout 3 has 92 ARMA. The exporter
+wrote neither (an ARMA exported as "Unknown record type"), so every power armor
+showed the Skyrim body's bare hands and a hole in its back where the backpack
+mounts.
+
+Each listed ARMA becomes a Skyrim ARMA on the ARMO's `MODL` list, built like
+the ARMO's own addon from the ARMA's own fields and slots. Two rules make it
+draw beside the outfit:
+
+- Each addon keeps its own slots and the ordinary item priority: a power
+  armor's gauntlets are 33/59 gauntlets of the
+  [shared layout](asset_convert_armor.md#body-slot-layout), its backpack and
+  decal take 46 and 47. The ARMO claims its own slots and its addons'
+  (`armo_slots`) EXCEPT the left hand, 33: that is the Pip-Boy glove's slot,
+  and claiming it made every left gauntlet (the Pip-Boy glove, a Morrowind
+  gauntlet) take the whole power armor off.
+- An addon on a slot its ARMO does not claim is filed under the bare addon:
+  the placement (Biped 15677, 0x213210 on 1.6.1170) asks the ARMO's
+  `BGSBipedObjectForm` whether it has the slot and on "no" stores the ARMA,
+  not the ARMO, as the entry's form, as for skin. FalloutRuntime hooks that one
+  call ([pipboy.h](../../tes_runtime/legacy/pipboy.h)): an outfit the
+  `<plugin>.armor.json` sidecar lists answers "yes" for its unclaimed addon
+  slots (`unclaimed_addon_slots`), so the left gauntlet draws as the outfit's
+  gear and a worn left gauntlet still takes the hand on priority. The call is
+  found by its bytes, unique in every build (1.5.97 0x1c6e7e, 1.6.659
+  0x1d3ded, 1.6.1170 0x2134cd, 1.7.104 0x218d9d, VR 0x1d732c).
+  Three attempts failed first: addons sharing the outfit's own slots (every
+  addon's lowest slot became 32; the whole power armor drew nothing), all of
+  them sharing slot 61 (the outfit drew, but no gauntlet), and the ARMO
+  claiming every addon slot including 33 (drew, but any left gauntlet took the
+  armor off).
+- One record per (listed ARMA, owner's authored biped flags), keyed
+  `derive_formid('ARMA_BIPL', (addon FormID, owner flags))`; six power armors
+  share one set of gauntlets.
+
+The meshes stage reads ARMA records as wearables too, so the gauntlets get the
+weight pair and the partition of their own biped bits.
+
+## <a id="armor-dr"></a>Armor: DR, value, weight and enchantment
+
+**Code:** `falloutnv._emit_armo_deltas`, `equipment.emit_biped_data`,
+`common.emit_enchantment` (export); `equipment_falloutnv.armor_rating` (import).
+
+Until 2026-11-29 a FO3/FNV ARMO exported only its models and flags, read
+through Oblivion's layout: no value, weight, condition, armor or enchantment
+(all 237 Fallout 3 and 380 New Vegas ARMO records converted at 0 armor and
+0 value), and the heavy flag read from the wrong byte. The layouts
+(xEdit wbDefinitionsFO3/FNV):
+
+| Field | Oblivion | FO3/FNV |
+|---|---|---|
+| Enchantment | ENAM, ANAM | EITM, EAMT (`wbEnchantment`) |
+| BMDT | u16 biped, u8 general, 1 unused | u32 biped (20 bits), u8 general, 3 unused |
+| DATA | u16 armor x100, u32 value, u32 health, f32 weight | s32 value, s32 health, f32 weight |
+| Armor | in DATA | DNAM s16 DR x100 (FNV: then f32 DT) |
+
+The enchantment fix is in the shared `emit_enchantment`, so a Fallout
+weapon's object effect (EITM) comes across too.
+
+**DR to armor rating.** Fallout takes DR percent off a hit (capped at
+fMaxArmorRating 85); Skyrim takes fArmorScalingFactor 0.12 percent per armor
+point (capped at 80). The Skyrim rating is DR / 0.12, so each piece takes the
+same share off a hit as in the source game (Fallout 3's combat armor, DR 32, becomes 267).
+Both games store the value x100, so `armor_rating` divides the raw numbers.
+New Vegas's damage threshold (DT) has no Skyrim counterpart and is exported
+but not converted.
 
 ## <a id="child-worldspaces"></a>Child worldspaces: the engine defaults PNAM to *everything*
 
@@ -752,6 +973,25 @@ ethnicity; it needs `HeadGhoul.NIF` registered as a `head_fit.py` race pack.
 Child likewise: FNV children are a 0.8-scale variant with `DATA.Flags` bit 2 and
 child head/body meshes, and Skyrim's child races carry their own skeleton and
 armor-race handling.
+
+### <a id="fallout-children"></a>Children take Skyrim's child races
+
+**Code:** `race_falloutnv.fallout_child_race`, `register_child_wear`,
+`equipment._arma_races` (ported from the ThyMrMan fork, `3f8d112c`)
+
+FO3/FNV children are a 0.8-scale race variant (`...Child`, `DATA.Flags` bit 2)
+with child meshes. The suffix was stripped with the others, so each child took
+its ethnicity's adult race and Fallout 3's birthday party (CG02: `CG02Amata`
+`HispanicChild`, `CG02Butch` `CaucasianChild`) was a room of adults. Each child
+race now takes its ethnicity's Skyrim child race: `ImperialRaceChild`
+`0002C659`, `RedguardRaceChild` `0002C65A`, `NordRaceChild` `0002C65B`,
+`BretonRaceChild` `0002C65C` (checked against `references/Skyrim.esm`).
+Skyrim's child races share the adult skeleton, so converted clothing needs no
+retarget, only a race: an ARMA lists the ten adult races, and a child wearing it
+renders nothing. `register_child_wear` records every item a child-race NPC
+carries (`KIDVaultSuitChild101`, `KIDHatPartyChild`, ...), and those ARMAs add
+the four child races. Items children get only from leveled lists are not
+covered.
 
 ## <a id="voice-files"></a>Voice files: no gender level, Ogg Vorbis
 
@@ -1018,3 +1258,41 @@ FO3/FNV lines are now `ANAM.Parent`, `ANAM.Previous`, `DATA.AnimGroupSection`,
 TES4-layout lines are dropped for these sources. No importer read the old
 keys; `furniture_travel` walks the tree to find a sit entry's enter
 animation ([stool entries](asset_convert_falloutnv.md#stool-entries)).
+
+## <a id="package-scripts"></a>Package section scripts (POBA / POEA / POCA)
+
+**Code:** `tes4_export/record_types/package_falloutnv.py`
+
+A FO3/FNV package runs an embedded script, plays an idle and says a topic when it
+begins, ends or changes. TES4 packages have none of this, so the TES4 PACK export
+dropped all three sections. Fallout 3's tutorial depends on it: CG01DadCloseGate's
+OnEnd is `setstage CG01 16`, so without it "Baby Steps" stops at stage 14.
+Each section is a marker (POBA, POEA, POCA) followed by INAM (idle), SCHR / SCDA /
+SCTX and the SCRO list, then TNAM (topic) (xEdit wbDefinitionsFNV PACK). The
+export walks the subrecords in order and writes `OnBegin.Idle`, `OnBegin.Script`,
+`OnBegin.SCRO[i]`, `OnBegin.Topic` (and the same for OnEnd / OnChange). Fallout3.esm:
+3,266 packages; 144 / 223 / 143 OnBegin / OnEnd / OnChange scripts, 85 / 28 / 67 topics.
+Ported from the ThyMrMan fork (commit be001f2bc); its PKW3 / PLD2 / PTD2 / PKDD
+lines are not ported yet.
+
+## <a id="destruction-data"></a>Destruction data (DEST)
+
+**Code:** `tes4_export/record_types/destruction_falloutnv.py`, `tes5_import/record_types/destruction.py`.
+
+FO3/FNV and Skyrim share one destruction layout: DEST (Health s32, stage count u8, VATS
+targetable u8, 2 unused), then per stage DSTD (Health % u8, Index u8, Model Damage Stage
+u8, Flags u8, Self Damage per Second s32, Explosion, Debris, Debris Count s32), an
+optional DMDL/DMDT model and the DSTF end marker (xEdit `wbDEST` in both games'
+definitions). The exporter dropped it, so nothing converted was destructible: MQ11's
+Enclave vertibirds (ACTI `MQ11vertibirdPartyBus`, script `OnDestructionStageChange`)
+could never be shot down, and Liberty Prime stood at stage MQ11LD 20.
+
+Every FO3/FNV record with DEST exports `DEST.Health`, `DEST.Count`, `DEST.Flags` and
+`DEST.Stage[i].{Health, Index, DamageStage, Flags, SelfDamage, Explosion, Debris,
+DebrisCount, Model}`. The importer inserts the block into the converted record after the
+subrecords its Skyrim type puts first (ACTI, TACT, DOOR, MSTT, PROJ, FURN after the
+model; CONT after its items; MISC / WEAP after icon and enchantment; LIGH before FULL;
+NPC_ after its spells). Debris is nulled: DEBR records are not converted.
+
+Census of records carrying DEST: Fallout3.esm ACTI 29, MSTT 28, CREA 25, PROJ 12, TACT 1,
+DOOR 1, WEAP 1; FalloutNV.esm CREA 55, ACTI 34, PROJ 25, MSTT 21, CONT 12, NPC_ 7, WEAP 3.

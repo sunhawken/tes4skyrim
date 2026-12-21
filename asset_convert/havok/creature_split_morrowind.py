@@ -13,14 +13,13 @@ See: docs/commentary/tes4_export_morrowind.md#creatures
 
 import os
 import re
+import shutil
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 from asset_convert import paths
 from asset_convert.character.morrowind_armor import (shape_normals,
@@ -39,7 +38,8 @@ from asset_convert.nif.timeline_morrowind import (chain, clip_range, groups,
                                                    interp, key_arrays,
                                                    text_keys)
 from asset_convert.nif.sse_nif import read_nif
-from asset_convert.sources import base_plugins
+from asset_convert.sources import base_plugins, source_files
+from asset_convert.sources.hybrid_assets import is_hybrid
 from asset_convert.sources.morrowind_assets import resolve_mesh
 from core.worker_budget import worker_count
 from tes5_import.base.text_reader import parse_export_file
@@ -68,12 +68,16 @@ _SEGMENTS = {
     'unequip': ('unequip start', 'unequip stop', None),
     **{a: (f'{a} start', f'{a} large follow stop', f'{a} hit')
        for a in ('chop', 'slash', 'thrust')},
-    'shoot': ('shoot start', 'shoot follow stop', 'shoot release'),
+    'shoot': ('shoot start', 'shoot follow stop', None),
     **{d: (f'{d} start', f'{d} stop', f'{d} release')
        for d in ('self', 'target', 'touch')},
     'blockidle': (None, 'block hit', None),
     'blockhit': ('block hit', 'block stop', None),
 }
+
+#: Segment -> {group event: clip event} for the bow's draw, hold and release moments.
+_MARKERS = {'shoot': {'shoot attach': 'attach', 'shoot max attack': 'hold',
+                      'shoot release': 'release'}}
 
 #: The shared humanoid animation a bipedal creature plays under its own.
 BASE_ANIM = 'xbase_anim.kf'
@@ -84,8 +88,8 @@ _BIPEDAL = 0x01
 #: `SoundGen:` cue -> the Oblivion footfall text key.
 _FOOTFALLS = {'left': 'Enum: Left', 'right': 'Enum: Right'}
 
-#: Group events that survive as Oblivion text keys.
-_EVENTS = {'hit': 'hit'}
+#: Group events that survive as Oblivion text keys; the bow's are Oblivion's bow-clip vocabulary.
+_EVENTS = {'hit': 'hit', 'attach': 'Attach', 'detach': 'Detach', 'hold': 'Hold', 'release': 'Release'}
 
 #: The record line naming the source creature NIF.
 SOURCE_KEY = 'MorrowindModel'
@@ -140,13 +144,16 @@ def _segment_stem(group: str, segment: str) -> str:
     return prefix + 'attack' + segment
 
 
-def _segment_events(events: dict, start, stop: str, hit) -> dict:
-    """A segment's events renamed to the start/stop/hit a single-action group carries."""
+def _segment_events(events: dict, segment: str) -> dict:
+    """A segment's events renamed to the start/stop/hit (and bow markers) a single-action group carries."""
+    start, stop, hit = _SEGMENTS[segment]
     end = events[stop]
     out = {'start': end - 1.0 / DEFAULT_FPS if start is None else events[start],
            'stop': end}
     if hit in events:
         out['hit'] = events[hit]
+    out.update({name: events[key] for key, name in _MARKERS.get(segment, {}).items()
+                if key in events})
     return out
 
 
@@ -162,10 +169,10 @@ def _plan(groups: dict, known_only: bool) -> dict:
         stem = GROUP_STEMS.get(group) or (
             '' if known_only else ''.join(ch for ch in group if ch.isalnum()))
         found = [(stem, events)] if stem else []
-        for segment, (start, stop, hit) in _SEGMENTS.items():
+        for segment, (start, stop, _hit) in _SEGMENTS.items():
             seg_stem = _segment_stem(group, segment)
             if seg_stem and stop in events and (start is None or start in events):
-                found.append((seg_stem, _segment_events(events, start, stop, hit)))
+                found.append((seg_stem, _segment_events(events, segment)))
         for clip_stem, clip_events in found:
             span = clip_range(clip_events) or _held_idle_span(clip_stem, clip_events)
             if span is not None:
@@ -360,15 +367,20 @@ def _animation_kf(model_path: Path) -> Path:
 def _anim_sources(model_path: Path) -> tuple:
     """(animation file, mesh file): the `x` pair when its .kf exists, else the model itself."""
     animated = _animation_kf(model_path)
-    if not animated.is_file():
+    if not source_files.exists(animated):
         return model_path, model_path
     animated_model = model_path.with_name(_ANIMATED_PREFIX + model_path.name)
-    return animated, animated_model if animated_model.is_file() else model_path
+    return animated, animated_model if source_files.exists(animated_model) else model_path
+
+
+def _read_source_nif(path):
+    """The NIF or KF at `path`, wherever the plugin's source really keeps it."""
+    return read_nif(source_files.read_bytes(path))
 
 
 def write_skeleton(mesh_source, out_dir: str) -> tuple:
     """Write a model's bones as `skeleton.nif` with a NonAccum root child; (path, root bone name)."""
-    skeleton = read_nif(str(mesh_source))
+    skeleton = _read_source_nif(mesh_source)
     root_name = _insert_nonaccum(skeleton)
     _strip(skeleton, keep_geometry=False)
     path = os.path.join(out_dir, SKELETON_NIF)
@@ -385,7 +397,7 @@ def group_clips(kf_path, root_name: str, wanted, unless: str = '',
     is its Start is a held pose and ships as one frame's worth.
     See: docs/commentary/asset_convert_animation.md#morrowind-npc-animation-files
     """
-    anim = read_nif(str(kf_path))
+    anim = _read_source_nif(kf_path)
     found, cues = groups(text_keys(anim))
     tracks = _tracks(anim, root_name)
     out = {}
@@ -400,6 +412,31 @@ def group_clips(kf_path, root_name: str, wanted, unless: str = '',
     return out
 
 
+def segment_clips(kf_path, root_name: str, group: str, stems: dict, markers: dict,
+                  fps: float = DEFAULT_FPS) -> dict:
+    """{stem: DecodedClip} for the segments of one multi-action group; `stems` maps segment -> stem.
+
+    Each clip is cut as a bipedal creature's would be; `markers` adds
+    {segment: {group event: clip event}} text keys beyond the shared ones.
+    See: docs/commentary/tes_runtime_guns.md#morrowind-thrown
+    """
+    anim = _read_source_nif(kf_path)
+    found, cues = groups(text_keys(anim))
+    events, tracks = found.get(group, {}), _tracks(anim, root_name)
+    out = {}
+    for segment, stem in stems.items():
+        start, stop, _hit = _SEGMENTS[segment]
+        if not tracks or stop not in events or (start is not None and start not in events):
+            continue
+        clip_events = _segment_events(events, segment)
+        clip_events.update({name: events[key] for key, name in markers.get(segment, {}).items()
+                            if key in events})
+        span = clip_range(clip_events)
+        if span is not None:
+            out[stem] = _clip(stem, span, tracks, clip_events, cues, fps)
+    return out
+
+
 def split_creature(model_path, out_dir: str, body_name: str, base_anim=None,
                    fps: float = DEFAULT_FPS) -> list:
     """Write skeleton.nif, the body NIF and one .kf per clip; the stems written.
@@ -410,7 +447,7 @@ def split_creature(model_path, out_dir: str, body_name: str, base_anim=None,
     """
     anim_path, mesh_source = _anim_sources(Path(model_path))
     root_name = write_skeleton(mesh_source, out_dir)[1]
-    body = read_nif(str(mesh_source))
+    body = _read_source_nif(mesh_source)
     _insert_nonaccum(body)
     _strip(body, keep_geometry=True)
     _skin_rigid_parts(body)
@@ -419,7 +456,7 @@ def split_creature(model_path, out_dir: str, body_name: str, base_anim=None,
     layers = [(base_anim, True)] if base_anim else []
     clips = {}
     for path, known_only in layers + [(anim_path, False)]:
-        anim = read_nif(str(path))
+        anim = _read_source_nif(path)
         found, cues = groups(text_keys(anim))
         tracks = _tracks(anim, root_name)
         if tracks:
@@ -482,17 +519,38 @@ def source_dirs(rec_dir) -> set:
             for s in _sources(rec_dir)}
 
 
+def remove_stale_splits(rec_dir, out_root, live: set, log=print) -> int:
+    """Delete the split folders under `out_root` an earlier hybrid build left that no CREA in `live` names now; how many.
+
+    A split folder is named for its source model, `r/guar/` for `r/guar.nif`.
+    See: docs/commentary/tes4_export_morrowind.md#hybrid-creatures
+    """
+    root = Path(out_root)
+    if not is_hybrid(rec_dir) or not root.is_dir():
+        return 0
+    gone = 0
+    for skeleton in sorted(root.rglob(SKELETON_NIF)):
+        folder = skeleton.parent
+        if folder.relative_to(root).as_posix().lower() not in live:
+            shutil.rmtree(folder)
+            gone += 1
+    if gone:
+        log(f'  Morrowind creatures: removed {gone} split folders no record names any more')
+    return gone
+
+
 def _up_to_date(model_path: Path, out_dir: str, base_anim) -> bool:
     """Whether the folder's skeleton postdates the source model, its animations and the code that writes the folder."""
     skeleton = os.path.join(out_dir, SKELETON_NIF)
     if not os.path.isfile(skeleton):
         return False
-    stamp = os.path.getmtime(skeleton)
+    stamp = os.stat(skeleton).st_mtime_ns
     inputs = [model_path, Path(__file__),
               Path(find_skeleton_root.__code__.co_filename),
               Path(write_skyrim_kf.__code__.co_filename),
               _animation_kf(model_path)] + ([Path(base_anim)] if base_anim else [])
-    return all(p.stat().st_mtime <= stamp for p in inputs if p.is_file())
+    sigs = (source_files.signature(p) for p in inputs)
+    return all(sig[1] <= stamp for sig in sigs if sig is not None)
 
 
 def _split_pool(todo: list, workers: int, log) -> int:
@@ -511,17 +569,18 @@ def _split_pool(todo: list, workers: int, log) -> int:
     return failed
 
 
-def split_creatures(rec_dir, meshes_root, log=print, workers: int = None,
+def split_creatures(rec_dir, meshes_root, out_root, log=print, workers: int = None,
                     names: list = None) -> int:
     """Split every Morrowind creature the export names; how many folders were written.
 
-    Runs at the head of the creature stage so the folders exist when it scans.
-    Source meshes resolve through this plugin's mesh tree, its masters', then
-    the vanilla Morrowind install; a folder already newer than its inputs is
-    kept. An explicit `names` selection rebuilds those sources even if an old
-    running converter wrote a newer skeleton after the code was updated.
+    Runs at the head of the creature stage; the folders go under `out_root`
+    (the asset root's `_generated`). Sources resolve through this plugin's
+    mesh tree, its masters', then the vanilla install; a folder newer than its
+    inputs is kept, unless `names` asks for those sources again.
     """
     sources = _sources(rec_dir)
+    if names is None:
+        remove_stale_splits(rec_dir, out_root, {f.lower() for f, _b, _p in sources.values()}, log)
     if names is not None:
         wanted = {n.lower() for n in names}
         sources = {src: row for src, row in sources.items()
@@ -536,7 +595,7 @@ def split_creatures(rec_dir, meshes_root, log=print, workers: int = None,
     todo, failed, kept = [], 0, 0
     for source, (folder, body, biped) in sorted(sources.items()):
         path = resolve_mesh(roots, source, paths.EXPORT)
-        out_dir = os.path.join(str(meshes_root), folder)
+        out_dir = os.path.join(str(out_root), folder)
         layered = base if biped else None
         if path is None:
             failed += 1

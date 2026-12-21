@@ -15,11 +15,12 @@ under 2.2.
 See: docs/commentary/tes4_export_morrowind.md#morroblivion-origin-shift
 """
 
+import io
 import os
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
+from asset_convert.sources import source_files
 from asset_convert.sources.morrowind_assets import find_archived_mesh
 
 #: Below this a difference is authoring noise, not a displaced mesh.
@@ -55,10 +56,8 @@ def _lowest(node, acc: float, collision: set, found: dict) -> None:
 
 def _bottoms(path) -> tuple:
     """(render bottom, collision bottom) in model space; None where absent."""
-    apply_patches()
     data = NifFormat.Data()
-    with open(path, 'rb') as handle:
-        data.read(handle)
+    data.read(io.BytesIO(source_files.read_bytes(path)))
     found = {'rend': None, 'coll': None}
     for root in data.roots:
         _lowest(root, 0.0, _collision_ids(root), found)
@@ -98,7 +97,7 @@ class OriginShifts:
         rel = replacement.replace('/', os.sep).replace(chr(92), os.sep).lstrip(os.sep)
         for root in self._roots:
             path = os.path.join(root, rel)
-            if os.path.isfile(path):
+            if source_files.exists(path):
                 return path
         return None
 

@@ -10,7 +10,7 @@ affected — they keep the Skyrim playable-race override system.
 Record layouts are mirrored from a real Skyrim.esm dump of DogRace
 (000131EE) / SkinDog (0004B2C9) / NakedDogAA (0004B2CA):
 
-  RACE: EDID FULL DESC WNAM BOD2 KSIZ KWDA DATA(164) MNAM ANAM MODT FNAM
+  RACE: EDID FULL DESC [SPCT SPLO*] WNAM BOD2 KSIZ KWDA DATA(164) MNAM ANAM MODT FNAM
         ANAM MODT MTNM*5 VTCK PNAM UNAM [ATKD ATKE]* NAM1 MNAM INDX MODL
         MODT FNAM INDX MODL MODT GNAM NAM3 MNAM MODL MODT FNAM MODL MODT
         NAM4 NAM5 ONAM LNAM NAME*32 VNAM QNAM UNES
@@ -24,28 +24,30 @@ damage) and 100 (unarmed reach). One race is created per unique
 folder/project but list different NIFZ parts — get separate races that
 reference the same generated behavior project.
 
-Deliberate v1 simplifications (documented in docs/commentary/asset_convert_creature.md):
-GNAM points at the vanilla canine body-part data (bone names won't match
-the Oblivion skeleton — hits still register, dismember targeting is off),
-and ARMA has no footstep SNDD yet.
+GNAM is written as the vanilla canine body part data and patched at the end
+to a generated one (creature_body_parts).
 """
 
-from asset_convert.game_paths import find_nocase
 from asset_convert.havok.behavior_vocabulary import movement_type_names
 import os
 import struct
 
 from ..base.master_export import records_of, values_of
+from ..base.owned_records import FALLOUT_VTYP_BY_SOURCE
 from ..base.writer import (pack_record, pack_subrecord, pack_string_subrecord,
                      pack_formid_subrecord, pack_obnd)
 from ..base.text_reader import get_float, get_formid, get_int, get_str
 from ..overrides.adoption import generated_formid
-from ..record_types.equipment import attack_spell
+from ..record_types.bodypart_falloutnv import record_formid
+from ..record_types.equipment import HAND_CAST_POWER_TYPES, attack_spell, weapon_anim_type
+from .creature_dissolve import dissolve_abilities
+from .creature_dissolve import reset as reset_dissolve_abilities
 from .creature_projects import (bodies_of, folder_of,
                                 folders_built_by_master, load_projects)
 from .creature_speakers import talking_creatures
 from .creature_unarmed import build_unarmed_abilities, race_unarmed_damage
 from .creature_unarmed import reset as reset_unarmed_abilities
+from .vanilla_creature_swap import BY_FOLDER, START_HEALTH, VANILLA_SWAP
 
 # GMST fNPCHealthLevelBonus (Skyrim.esm) — health the engine grants per level
 # above 1. Defined here rather than imported from record_types.actors because
@@ -93,22 +95,14 @@ _ROT_WALK, _ROT_RUN = 3.14159265, 4.71238898
 _MOVT_INAM = bytes.fromhex('FFFF7F7FFFFF7F7FFFFF7F7F')
 
 
-def _movt_sped(speeds: dict) -> bytes:
-    """Commanded speed == the shipped animation's root-motion speed, at
-    playback rate 1.0 — the invariant every vanilla creature holds (chaurus:
-    MOVT run 350.267 == blend top anchor == run clip natural speed; sabrecat
-    563, wolf 555 likewise).  Oblivion's faster attribute-formula ground
-    speed is BAKED into the clips by the creature pipeline
-    (hkx_anim.timescale_clip), so `speeds` here are already final; a runtime
-    MOVT raise above the clips' real speed was tried twice (2026-07-16 and
-    after) and the lion still ran in slow motion in game."""
+def movt_sped(speeds: dict) -> bytes:
+    """Default SPED: the shipped clips' root-motion speeds at rate 1.0; strafe 0 without strafe clips.
+
+    See: docs/commentary/asset_convert_creature.md#8-ground-speed-baked-not
+    """
     walk = speeds.get('walk') or _DOG_WALK
     run = speeds.get('run') or walk
     back = speeds.get('back') or walk * 0.8
-    # Strafe columns: 0 while the creature ships no Left/Right clip (the
-    # vanilla dog case, and what every creature used to get).  Once a strafe
-    # STATE exists in the graph the clip's root motion is real, so commanding
-    # 0 sideways makes the actor glide -- same invariant as forward/back.
     left = speeds.get('left') or 0.0
     right = speeds.get('right') or 0.0
     return struct.pack('<11f', left, left, right, right, walk, max(run, walk),
@@ -125,6 +119,16 @@ def _movt_sped_swim(speeds: dict) -> bytes:
                        back, back, _ROT_WALK, _ROT_RUN, _ROT_RUN)
 
 
+def movt_sped_magic(speeds: dict) -> bytes:
+    """SPED for the generated <base>Magic movement type: Default's, strafing at the forward walk/run.
+
+    See: docs/commentary/asset_convert_creature.md#caster-strafe-speeds
+    """
+    sped = list(struct.unpack('<11f', movt_sped(speeds)))
+    sped[0:4] = sped[4:6] * 2
+    return struct.pack('<11f', *sped)
+
+
 _MTNM_CODES = (b'WALK', b'RUN1', b'SNEK', b'BLDO', b'SWIM')
 _EGT_MALE = 'Actors\\Character\\UpperBodyHumanMale.egt'
 _EGT_FEMALE = 'Actors\\Character\\UpperBodyHumanFemale.egt'
@@ -133,42 +137,13 @@ _NAM4_IMPACT_MAT = 0x0005A28F
 _NAM5_IMPACT_SET = 0x000A956F
 _ONAM_OPEN_SND = 0x000A5013
 _LNAM_CLOSE_SND = 0x000A5014
-# RACE VNAM 'Equipment Flags' — which weapon classes this race may EQUIP.
-# Bit 0 Hand To Hand, 1 1H Sword, 2 1H Dagger, 3 1H Axe, 4 1H Mace,
-# 5 2H Sword, 6 2H Axe, 7 Bow, 8 Staff, 9 Spell, 10 Shield, 11 Torch,
-# 12 Crossbow (wbDefinitionsTES5.pas:9510).  The engine refuses to equip a
-# class whose bit is clear, so this is a hard gate in front of the actor's
-# inventory — not a hint.
-#
-# The template value below is DogRace's: hand-to-hand ONLY.  Every generated
-# creature race inherited it, which is why armed creatures (goblins, dremora,
-# skeletons) carried their weapons but fought bare-handed — the weapon was in
-# CNTO and combat AI wanted it, but the race forbade the equip.  Weapon-using
-# vanilla creature races set the bits they need instead: FalmerRace FFFFEE8B,
-# DraugrRace/SkeletonRace FFFFE6FF, NordRace FFFFFFFF.
-#
-# Bits 13+ are set in every vanilla race (the high FFFFE… pattern is universal,
-# including DogRace), so they carry over unchanged and only the low 13 vary.
-_VNAM_BASE = 0xFFFFE000          # the always-set high bits, no weapon class
+#: VNAM bits every vanilla race sets (docs/commentary/tes5_import_actors.md#race-weapon-bits).
+_VNAM_BASE = 0xFFFFE000
 _VNAM_HAND_TO_HAND = 1 << 0
 _VNAM_SPELL = 1 << 9
 _VNAM_SHIELD = 1 << 10
 _VNAM_TORCH = 1 << 11
 
-# TES4 WEAP DATA.Type → the VNAM bit that lets the race equip it.
-# (wbDefinitionsTES4 WEAP: 0 Blade1H, 1 Blade2H, 2 Blunt1H, 3 Blunt2H,
-# 4 Staff, 5 Bow.)  Oblivion has no separate dagger/axe/mace class, so a 1H
-# blade opens Sword+Dagger and 1H blunt opens Axe+Mace — the converted WEAP
-# records pick one of those Skyrim types per weapon, and the race must permit
-# whichever the converter chose or that weapon alone stays unequipped.
-_TES4_WEAP_TYPE_VNAM = {
-    0: (1 << 1) | (1 << 2),      # Blade 1H  → 1H Sword + 1H Dagger
-    1: (1 << 5) | (1 << 6),      # Blade 2H  → 2H Sword + 2H Axe
-    2: (1 << 3) | (1 << 4),      # Blunt 1H  → 1H Axe + 1H Mace
-    3: (1 << 5) | (1 << 6),      # Blunt 2H  → 2H Sword + 2H Axe
-    4: 1 << 8,                   # Staff
-    5: (1 << 7) | (1 << 12),     # Bow       → Bow + Crossbow
-}
 
 # EQUP equip slots (Skyrim.esm EQUP dump).  A race lists the slots it can fill;
 # DogRace names only RightHand, so even with the VNAM bits set an armed
@@ -248,154 +223,6 @@ def get_creature_arma_folders() -> dict:
     return _CREA_ARMA_FOLDER
 
 
-# Vanilla Skyrim ACTI DefaultAshPileGhost (Effects\\AshPileGhost01.nif) -- a
-# ghost-tinted pile of goo, which is exactly Oblivion's ectoplasm.  Vanilla
-# also ships DefaultAshPileDarkGhost (0x0010C649) and DefaultAshPileGhostBlack
-# (0x0010D6EF); the plain ghost pile is the right default for both the ghost
-# and the wraith.  Master
-# index 0, written unremapped (same convention as the AACT ids in
-# creature_idles).
-DEFAULT_ASH_PILE_GHOST = 0x00101048
-
-
-# folder -> generated pile ACTI FormID (one per dissolving creature folder)
-_CREA_PILE_ACTI = {}
-
-
-def _pile_mesh_bounds(proj, pile_name):
-    """Integer OBND bounds of an emitted death-pile NIF, or None.
-
-    Read from the shipped mesh rather than assumed: the two piles differ by
-    4x in size, and the activation target the engine builds from OBND has to
-    cover the geometry the player is looking at.
-    """
-    import os
-
-    rel = ('meshes', proj.get('body_dir', ''), pile_name)
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    out = os.path.join(root, 'output')
-    plugins = sorted(os.listdir(out)) if os.path.isdir(out) else []
-    found = (find_nocase(os.path.join(out, plugin), *rel) for plugin in plugins)
-    path = next((p for p in found if p), None)
-    if path is None:
-        return None
-    try:
-        from asset_convert.nif.pyffi_monkey_patch import apply_patches
-        apply_patches()
-        from pyffi.formats.nif import NifFormat
-        data = NifFormat.Data()
-        with open(path, 'rb') as f:
-            data.read(f)
-    except Exception:
-        return None
-    lo = [float('inf')] * 3
-    hi = [float('-inf')] * 3
-    seen = set()
-    for r in data.roots:
-        if r is None:
-            continue
-        for blk in r.tree():
-            if not isinstance(blk, NifFormat.NiTriBasedGeom) or \
-                    id(blk) in seen:
-                continue
-            seen.add(id(blk))
-            geom = getattr(blk, 'data', None)
-            verts = getattr(geom, 'vertices', None) if geom else None
-            if not verts:
-                continue
-            s = float(getattr(blk, 'scale', 1.0) or 1.0)
-            t = blk.translation
-            base = (t.x, t.y, t.z)
-            for v in verts:
-                for i, c in enumerate((v.x, v.y, v.z)):
-                    w = c * s + base[i]
-                    if w < lo[i]:
-                        lo[i] = w
-                    if w > hi[i]:
-                        hi[i] = w
-    if lo[0] > hi[0]:
-        return None
-    import math
-    return ([int(math.floor(v)) for v in lo],
-            [int(math.ceil(v)) for v in hi])
-
-
-def build_creature_death_piles(writer) -> int:
-    """One ACTI per dissolving creature, pointing at its EXTRACTED pile mesh.
-
-    The pile an Oblivion ghost leaves is authored geometry inside its own
-    skeleton.nif, which asset_convert lifts into `<folder>deathpile.nif` next
-    to the creature project (see nif_converter.extract_death_pile).  This
-    wraps that mesh in a record `Actor.AttachAshPile` can place -- Oblivion's
-    own ectoplasm rather than Skyrim's DefaultAshPileGhost.
-
-    ACTI, NOT STAT: a static cannot be activated.  All six `DefaultAshPile*`
-    records in Skyrim.esm are ACTI.  Layout copied from DefaultAshPileGhost
-    (0x00101048): EDID OBND FULL MODL PNAM FNAM.  OBND is read from the
-    shipped mesh (`_pile_mesh_bounds`) because the ghost's pile is ~21 units
-    across and the wraith's ~92; FULL is the crosshair prompt, PNAM the
-    marker color (xEdit: SetRequired) and FNAM a zero U16 flag word.
-
-    Creatures whose skeleton carries no pile keep the vanilla fallback.
-
-    See: docs/commentary/asset_convert_creature.md#pile-acti-record-fields
-    """
-    _CREA_PILE_ACTI.clear()
-    for folder in sorted(_PROJECTS):
-        proj = _PROJECTS[folder]
-        if not proj.get('dissolves_on_death'):
-            continue
-        pile = proj.get('death_pile')
-        if not pile:
-            continue
-        edid = f'TES4Cr{folder.capitalize()}DeathPile'
-        fid = generated_formid(writer, 'ACTI', edid, 'CREA_PILE', folder)
-        subs = pack_string_subrecord('EDID', edid)
-        bounds = _pile_mesh_bounds(proj, pile)
-        if bounds is None:
-            subs += pack_obnd(-24, -24, -4, 24, 24, 16)
-        else:
-            (x1, y1, z1), (x2, y2, z2) = bounds
-            subs += pack_obnd(x1, y1, z1, x2, y2, z2)
-        subs += pack_string_subrecord('FULL', 'Ectoplasm')
-        subs += pack_string_subrecord(
-            'MODL', f"{proj['body_dir']}\\{pile}")
-        subs += pack_subrecord('PNAM', b'\x00\x00\x00\x00')
-        subs += pack_subrecord('FNAM', struct.pack('<H', 0))
-        writer.add_record('ACTI', pack_record('ACTI', fid, 0, subs))
-        _CREA_PILE_ACTI[folder] = fid
-    return len(_CREA_PILE_ACTI)
-
-
-def creature_dissolve_info(crea_fid: int):
-    """(ash pile FormID, death-clip seconds) when this CREA dissolves on death.
-
-    None for every ordinary creature.  The trigger is the AUTHORED animation,
-    never a name: asset_convert.havok.hkx_behavior.detect_dissolve marks a project
-    whose death.kf hides the actor's own skin holder (`SkinAttachment`) with a
-    NiVisController instead of dropping the body.  Measured over every creature
-    folder in all three test plugins, that fires on exactly four -- ghost and
-    wraith in Oblivion and Nehrim -- and correctly rejects willothewisp, which
-    has a `Bip01 ContainerGoo01` node but never hides its body.
-
-    Those visibility channels have no destination in a Havok clip (and ghosts
-    have no ragdoll to collapse them either), so without this the corpse stands
-    upright in mid-air for ever.  Skyrim's own mechanism for the same effect is
-    Actor.AttachAshPile -- see script_convert/static_scripts/TES4_GhostDissolve.psc.
-    """
-    folder = _CREA_FOLDER_MAP.get(crea_fid & 0x00FFFFFF)
-    if not folder:
-        return None
-    proj = _PROJECTS.get(folder)
-    if not proj or not proj.get('dissolves_on_death'):
-        return None
-    # This creature's OWN extracted ectoplasm when it has one; vanilla's
-    # ghost pile only as a fallback for a creature whose skeleton carries
-    # no authored pile.
-    pile = _CREA_PILE_ACTI.get(folder) or DEFAULT_ASH_PILE_GHOST
-    return pile, float(proj.get('death_duration') or 0.0)
-
-
 def build_creature_voice_types(writer) -> int:
     """Phase LAST: one VTYP per creature folder.
 
@@ -414,127 +241,29 @@ def build_creature_voice_types(writer) -> int:
     return len(_CREA_VOICE_MAP)
 # folder → project summary (attacks etc.) for anything else that needs it
 _PROJECTS = {}
+#: The exported CREA field naming its FO3/FNV body part data (TES4 creatures have none).
+_PARTS_KEY = 'PNAM.BodyPartData'
+#: Generated race FormID -> (folder, authored BPTD FormID or 0), read by creature_body_parts.
+_RACE_BODY_PARTS = {}
 
 
-# folder → generated BPTD FormID, filled by build_creature_body_parts()
-# at the END of the import run (allocation-last contract, like the VTYPs).
-_CREA_BPTD_MAP = {}
-
-# Vanilla DogBodyPartData (0x0004FBF5) BPND payloads, verbatim. Torso is
-# part type 0, Head part type 1; everything else in the struct is the
-# vanilla default block.
-_BPND_TORSO = bytes.fromhex(
-    '0000803F000005FF640000000000000000000000000000000000803F00000000000000'
-    '00000000000000803F00000000000000000000000000000000000000000000000000000'
-    '00000000000000000000000803F')
-_BPND_HEAD = bytes.fromhex(
-    '0000803F000105FF640000000000000000000000000000000000803F00000000000000'
-    '00000000000000803F00000000000000000000000000000000000000000000000000000'
-    '00000000000000000000000803F')
-_BPTD_MODT = bytes.fromhex('020000000000000000000000')
+def creature_project(folder: str):
+    """The converted creature project for a model folder, or None."""
+    return _PROJECTS.get(folder)
 
 
-def build_creature_body_parts(writer) -> int:
-    """Phase LAST: one BPTD (body part data) per creature folder.
-
-    Every generated creature RACE was pointing its GNAM at the vanilla
-    CANINE body part data, whose part node names (Canine_Pelvis,
-    Canine_Head) exist in no converted skeleton — so the engine's
-    ragdoll/hit binding had nothing to attach to: corpses could not be
-    grabbed with havok and sank through the floor. Each folder now gets a
-    BPTD in the vanilla dog LAYOUT (Head part + Torso part) but with THIS
-    skeleton's actual ragdoll part bones as the node names.
-
-    Allocated last so no other generated FormID moves; the RACE GNAM slots
-    are byte-patched afterwards (patch_creature_bptd).
-    """
-    _CREA_BPTD_MAP.clear()
-    for folder in sorted({f for _r, f in _CREA_RACE_MAP.values()}):
-        proj = _PROJECTS.get(folder) or {}
-        part_bones = proj.get('ragdoll_bones') or []
-        if not part_bones:
-            continue
-        skel = proj['skeleton_nif']
-        base_path = f'BASE Meshes\\{skel}'
-        torso_node = part_bones[0]
-        spine = next((b for b in part_bones
-                      if 'spine' in b.lower() or 'chest' in b.lower()),
-                     torso_node)
-        # Oblivion rigs name the head bone 'Bip01 Head' OR 'Bip01 Skull';
-        # vanilla BPTDs match ('Canine_Head', cow 'Scull')
-        head = next((b for b in part_bones
-                     if 'head' in b.lower() or 'skull' in b.lower()
-                     or 'scull' in b.lower()), None)
-
-        def _part(name, node, target, bpnd):
-            s = pack_string_subrecord('BPTN', name)
-            s += pack_string_subrecord('BPNN', node)
-            s += pack_string_subrecord('BPNT', target)
-            s += pack_string_subrecord('BPNI', base_path)
-            s += pack_subrecord('BPND', bpnd)
-            # NAM1 is the Limb Replacement Model *path*. All 76 vanilla body
-            # parts write it as the empty string (a lone NUL). Writing '0'
-            # here made it a 1-character filename, so the engine took the
-            # "has a replacement mesh" branch and fed "0" into the archive
-            # path-hash lookup, faulting during load. NAM5 (wbModelInfo) is
-            # zero-length in vanilla, not a NUL-terminated empty string.
-            s += pack_string_subrecord('NAM1', '')
-            s += pack_string_subrecord('NAM4', base_path)
-            s += pack_subrecord('NAM5', b'')
-            return s
-
-        edid = f'TES4{folder.capitalize()}BodyPartData'
-        fid = generated_formid(writer, 'BPTD', edid, 'CREA_BPTD', folder)
-        subs = pack_string_subrecord('EDID', edid)
-        subs += pack_string_subrecord('MODL', skel)
-        subs += pack_subrecord('MODT', _BPTD_MODT)
-        # vanilla dog order: Head part first, Torso second
-        if head:
-            subs += _part('Head', head, head, _BPND_HEAD)
-        subs += _part('Torso', torso_node, spine, _BPND_TORSO)
-        writer.add_record('BPTD', pack_record('BPTD', fid, 0, subs))
-        _CREA_BPTD_MAP[folder] = fid
-    return len(_CREA_BPTD_MAP)
-
-
-def patch_creature_bptd(writer) -> int:
-    """Point every generated creature RACE's GNAM at its folder's BPTD
-    (same placeholder-then-patch approach as the voice types)."""
-    if not _CREA_BPTD_MAP:
-        return 0
-    race_bptd = {}
-    for _crea_fid, (race_fid, folder) in _CREA_RACE_MAP.items():
-        b = _CREA_BPTD_MAP.get(folder)
-        if b:
-            race_bptd[race_fid] = b
-    patched = 0
-    records = writer._top_groups.get('RACE') or []
-    for i, blob in enumerate(records):
-        if len(blob) < 24:
-            continue
-        fid = struct.unpack_from('<I', blob, 12)[0]
-        bptd = race_bptd.get(fid)
-        if not bptd:
-            continue
-        at = blob.find(b'GNAM', 24)
-        if at < 0 or struct.unpack_from('<H', blob, at + 4)[0] != 4:
-            continue
-        records[i] = blob[:at + 6] + struct.pack('<I', bptd) + blob[at + 10:]
-        patched += 1
-    return patched
+def race_body_parts() -> dict:
+    """{generated race FormID: (folder, authored BPTD FormID or 0)}."""
+    return _RACE_BODY_PARTS
 
 
 def patch_creature_voices(writer) -> int:
-    """Point every converted creature's VTCK at its generated creature voice.
+    """Point every converted creature's VTCK at its generated creature voice; returns how many records changed.
 
-    Creature NPC_ records carry a 4-byte VTCK and the generated RACE an 8-byte
-    male+female pair; both were written with the humanoid fallback voice before
-    the creature VTYPs existed (build_creature_voice_types runs last so it
-    cannot disturb any other FormID). This rewrites those slots in the packed
-    bytes — the same placeholder-then-patch approach used for actor sounds and
-    ForceGreet topics.
-
-    Returns the number of records patched.
+    Creature NPC_ records and generated RACEs were written with the humanoid fallback voice before the creature
+    VTYPs existed (they are made last so no FormID moves). A creature already on its own FO3/FNV voice type
+    (the robobrain's RobotRoboBrain) keeps it: its dialogue is gated and voiced on that type.
+    See: docs/commentary/tes5_import_actors.md#fallout-creature-voices
     """
     if not _CREA_VOICE_MAP:
         return 0
@@ -552,6 +281,7 @@ def patch_creature_voices(writer) -> int:
         if voice:
             race_voice[race_fid] = voice
 
+    authored = set(FALLOUT_VTYP_BY_SOURCE.values())
     patched = 0
     for sig, table, size in (('NPC_', actor_voice, 4), ('RACE', race_voice, 8)):
         records = writer._top_groups.get(sig) or []
@@ -563,7 +293,8 @@ def patch_creature_voices(writer) -> int:
             if not voice:
                 continue
             at = blob.find(b'VTCK', 24)
-            if at < 0 or struct.unpack_from('<H', blob, at + 4)[0] != size:
+            if at < 0 or struct.unpack_from('<H', blob, at + 4)[0] != size or (
+                    sig == 'NPC_' and struct.unpack_from('<I', blob, at + 6)[0] in authored):
                 continue
             off = at + 6
             new = (struct.pack('<I', voice) if size == 4
@@ -609,6 +340,12 @@ def creature_race_health(rec: dict) -> float:
     return CREATURE_RACE_BASE_HEALTH
 
 
+def _start_health(rec: dict) -> float:
+    """The starting health of the race a CREA wears: a vanilla race's own, else the generated base."""
+    entry = _CREA_RACE_MAP.get(get_formid(rec, 'FormID') & 0x00FFFFFF)
+    return START_HEALTH.get(entry[0], CREATURE_RACE_BASE_HEALTH) if entry else CREATURE_RACE_BASE_HEALTH
+
+
 def creature_health_offset(rec: dict) -> int:
     """ACBS.HealthOffset for a CREA — carries the creature's whole TES4 pool.
 
@@ -624,7 +361,7 @@ def creature_health_offset(rec: dict) -> int:
     health = get_int(rec, 'DATA.Health', 50)
     if health <= 0:
         return -32768
-    base = CREATURE_RACE_BASE_HEALTH
+    base = _start_health(rec)
     if get_int(rec, 'ACBS.Flags') & 0x80:
         # PC Level Mult: the level term is a runtime multiplier, not authored.
         return max(-32768, min(int(health - base), 32767))
@@ -645,7 +382,7 @@ def creature_capped_level(rec: dict) -> int:
     if get_int(rec, 'ACBS.Flags') & 0x80:
         return 1000
     health = get_int(rec, 'DATA.Health', 50)
-    surplus = health - CREATURE_RACE_BASE_HEALTH
+    surplus = health - _start_health(rec)
     # Lower bound: the offset must be able to cancel the level term.
     max_level = int((surplus + 32768) // TES5_HEALTH_LEVEL_BONUS) + 1
     level = max(1, min(level, max_level))
@@ -665,11 +402,8 @@ def creature_capped_level(rec: dict) -> int:
     return int(level)
 
 
-# Built by build_creature_races from this plugin (+ its masters'): the item
-# graph a CREA inventory can reach.  Phase 0f runs BEFORE outfits.load_item_index
-# (Phase 0i), so the race builder cannot use that index and keeps its own —
-# it only needs weapon/armor types, not the outfit slot machinery.
-_WEAP_TYPE = {}      # fid_low24 → TES4 WEAP DATA.Type
+#: fid_low24 -> the converted weapon's TES5 AnimationType (build_creature_races' own item index, before outfits').
+_WEAP_TYPE = {}
 _ARMOR_FIDS = set()  # fid_low24 of ARMO records (shield detection)
 _SHIELD_FIDS = set() # fid_low24 of ARMO records occupying the shield slot
 _LVLI_REC = {}       # fid_low24 → LVLI record dict
@@ -711,7 +445,7 @@ def load_creature_item_index(by_type: dict, master_export: dict = None) -> None:
         except (ValueError, TypeError):
             return
         if sig == 'WEAP':
-            _WEAP_TYPE[fid] = get_int(rec, 'DATA.Type')
+            _WEAP_TYPE[fid] = weapon_anim_type(rec)
         elif sig == 'ARMO':
             _ARMOR_FIDS.add(fid)
             if get_int(rec, 'BMDT.BipedFlags') & (_TES4_BIPED_SHIELD
@@ -742,9 +476,9 @@ def _item_vnam_bits(fid: int, depth: int = 0, path=()) -> int:
     fid &= 0x00FFFFFF
     if fid in path or depth > _MAX_LVLI_DEPTH:
         return 0
-    wtype = _WEAP_TYPE.get(fid)
-    if wtype is not None:
-        return _TES4_WEAP_TYPE_VNAM.get(wtype, 0)
+    anim_type = _WEAP_TYPE.get(fid)
+    if anim_type is not None:
+        return 1 << anim_type
     if fid in _SHIELD_FIDS:
         return _VNAM_SHIELD
     if fid in _ARMOR_FIDS:
@@ -766,7 +500,7 @@ def _item_vnam_bits(fid: int, depth: int = 0, path=()) -> int:
 def _creature_equip_flags(recs: list) -> int:
     """VNAM 'Equipment Flags' for a generated race: the union over every CREA
     sharing it of the weapon classes they carry, plus hand-to-hand always, plus
-    Spell only when one of them knows a castable spell (SPIT.Type 0).
+    Spell only when one of them knows a castable spell, Power or Lesser Power.
 
     See: docs/commentary/tes5_import_actors.md#caster-race-needs-a-castable-spell
     """
@@ -874,11 +608,8 @@ def _race_data(rec: dict, race_recs: list = None, reach: int = None,
     return bytes(data)
 
 
-# TES4 SPIT.Type: 0 = castable Spell, 1 = Disease, 2 = Power,
-# 3 = Lesser Power, 4 = Ability, 5 = Poison. Only a castable Spell is an
-# ATTACK; Abilities/Diseases are passive racial traits and must never be
-# fired at a target (the scamp's AbDaedricResistWeak is a self-buff).
-_TES4_SPIT_SPELL = 0
+#: TES4 SPIT.Type an actor casts: Spell, Power, Lesser Power (not Disease 1, Ability 4, Poison 5).
+_TES4_CAST_TYPES = frozenset({0}) | HAND_CAST_POWER_TYPES
 
 # TES4 effect target types (as the export writes them): Self, Touch, Target.
 _TES4_EFFECT_SELF = 'Self'
@@ -888,7 +619,7 @@ _TES4_EFFECT_TARGET = 'Target'
 
 def _spell_effect_ranges(fid: int, depth: int = 0) -> set:
     """The effect delivery ranges a TES4 spell can produce ('Self'/'Touch'/
-    'Target'), castable spells (SPIT.Type 0) only.
+    'Target'), of spells an actor casts (Spell, Power, Lesser Power) only.
 
     A leveled spell resolves through its entries — the scamp's fireball
     arrives as LVSP LL2CreatureScampStunted100 -> SPEL Flare — so a leveled
@@ -899,7 +630,7 @@ def _spell_effect_ranges(fid: int, depth: int = 0) -> set:
     fid &= 0x00FFFFFF
     rec = _SPEL_REC.get(fid)
     if rec is not None:
-        if get_int(rec, 'SPIT.Type') != _TES4_SPIT_SPELL:
+        if get_int(rec, 'SPIT.Type') not in _TES4_CAST_TYPES:
             return set()
         return {rec.get(f'Effect[{i}].Type')
                 for i in range(get_int(rec, 'EffectCount'))
@@ -917,17 +648,14 @@ def _spell_effect_ranges(fid: int, depth: int = 0) -> set:
 
 
 def _spell_is_offensive(fid: int) -> bool:
-    """Would this TES4 spell be aimed at an enemy?  Castable spells with at
-    least one non-Self effect; Abilities/Diseases/Powers are passive racial
-    traits (the scamp's AbDaedricResistWeak is a self-buff) and never
-    qualify."""
+    """Would this TES4 spell be aimed at an enemy?  A cast one with at least one non-Self effect."""
     return bool(_spell_effect_ranges(fid) - {_TES4_EFFECT_SELF})
 
 
 def creature_touch_attack_spell(recs: list, writer=None) -> int:
     """The spell the race's MELEE attacks cast as ATKD 'Attack Spell', or 0.
 
-    The first castable spell (SPIT.Type 0), in (record, slot) order, with a
+    The first cast spell (Spell, Power, Lesser Power), in (record, slot) order, with a
     Touch effect and no Target one; aimed spells go through the graph's cast
     chain instead.  The attack names the spell's Contact copy (`attack_spell`).
     See: docs/commentary/tes5_import_magic.md#creature-attack-spells
@@ -964,11 +692,14 @@ def _atkd(damage_mult: float = 1.0, spell: int = 0, chance: float = 1.0,
 
 
 def _race_head_subs(rec, folder: str, proj: dict, skin_fid: int, edid: str,
-                    full: str, data: bytes) -> bytes:
-    """A creature race's EDID through MTNM: names, skin, keywords, DATA, skeleton."""
+                    full: str, data: bytes, abilities: list) -> bytes:
+    """A creature race's EDID through MTNM: names, SPLO `abilities`, skin, keywords, DATA, skeleton."""
     subs = pack_string_subrecord('EDID', edid)
     subs += pack_string_subrecord('FULL', full)
     subs += pack_subrecord('DESC', b'\x00')
+    if abilities:
+        subs += pack_subrecord('SPCT', struct.pack('<I', len(abilities)))
+        subs += b''.join(pack_formid_subrecord('SPLO', fid) for fid in abilities)
     subs += pack_formid_subrecord('WNAM', skin_fid)
     subs += pack_subrecord('BOD2', struct.pack('<II', 0, 2))
     keywords = _FOLDER_KEYWORDS.get(folder, [_KW_CREATURE])
@@ -1026,7 +757,8 @@ def _build_race(writer, rec, folder: str, bodies: list, proj: dict,
                 vnam_flags: int = None, race_recs: list = None,
                 reach: int = None, talks: bool = False) -> None:
     subs = _race_head_subs(rec, folder, proj, skin_fid, edid, full,
-                           _race_data(rec, race_recs, reach, talks))
+                           _race_data(rec, race_recs, reach, talks),
+                           dissolve_abilities(writer, folder, proj))
     from ..record_types.actor_common import resolve_actor_voice
     subs += pack_subrecord('VTCK', struct.pack(
         '<II', resolve_actor_voice(rec, 'Male'),
@@ -1093,15 +825,12 @@ def _build_movts(writer, folder: str, proj: dict) -> None:
     manifest so graph and records agree by construction (like ATKE)."""
     names = proj.get('movement_types') or movement_type_names(folder)
     speeds = proj.get('speeds') or {}
-    sped = _movt_sped(speeds)
-    sped_swim = _movt_sped_swim(speeds)
+    by_kind = {'Swim': _movt_sped_swim(speeds), 'Magic': movt_sped_magic(speeds)}
     for mnam in names:
         subs = pack_string_subrecord('EDID', f'{mnam}_MT')
         subs += pack_string_subrecord('MNAM', mnam)
-        # the generated Swim movement type carries the water speeds; the
-        # graph switches iState onto it while the engine sets isSwimming
-        subs += pack_subrecord('SPED',
-                               sped_swim if mnam.endswith('Swim') else sped)
+        kind = next((k for k in by_kind if mnam.endswith(k)), None)
+        subs += pack_subrecord('SPED', by_kind[kind] if kind else movt_sped(speeds))
         subs += pack_subrecord('INAM', _MOVT_INAM)
         writer.add_record('MOVT', pack_record(
             'MOVT', writer.derive_formid('MOVT', (folder, mnam)),
@@ -1172,8 +901,7 @@ def _race_groups(creatures: list) -> dict:
     """
     race_recs = {}
     for rec in creatures:
-        folder = folder_of(rec)
-        proj = _PROJECTS.get(folder)
+        folder, proj = _project_of(rec)
         if proj is None:
             continue
         bodies = bodies_of(rec, proj)
@@ -1188,16 +916,35 @@ def _race_is_armed(vnam: int) -> bool:
     return bool(vnam & ~(_VNAM_BASE | _VNAM_HAND_TO_HAND | _VNAM_SPELL))
 
 
+def _race_shape(rec: dict) -> tuple:
+    """(attack reach, authored body part data source FormID or 0): what splits a race."""
+    return _attack_reach(rec), int(get_str(rec, _PARTS_KEY, '0'), 16)
+
+
+def _variant_suffix(shape: tuple, founder: tuple) -> str:
+    """The EDID suffix of a variant race: Reach<r> and/or Parts<source BPTD>; '' for the founder."""
+    reach = f'Reach{shape[0]}' if shape[0] != founder[0] else ''
+    return reach + (f'Parts{shape[1]:08X}' if shape[1] != founder[1] else '')
+
+
+def _variant_race(writer, edid: str, key, shape: tuple, founder: tuple) -> int:
+    """A variant race's FormID; a reach-only variant keeps its (key, reach) id."""
+    edid += _variant_suffix(shape, founder)
+    if shape[1] == founder[1]:
+        return generated_formid(writer, 'RACE', edid, 'CREA_RACE_REACH', (key, shape[0]))
+    return generated_formid(writer, 'RACE', edid, 'CREA_RACE_PARTS', (key, shape))
+
+
 def _build_race_chain(writer, rec, folder: str, bodies: list, proj: dict,
                       key, race_recs: dict, talkers: set) -> tuple:
     """Emit the RACE + skin ARMA/ARMO pair for one (folder, bodies) key.
 
-    The race takes the founding record's attack reach; every other authored
-    reach among the CREA sharing it gets a variant race, identical but for
-    that reach, keyed on (key, reach) and sharing the skin.  FormIDs derive
-    from authored data, never walk order.  Every race allows PC dialogue when
+    The race takes the founding record's shape (attack reach, authored body
+    part data); every other shape among the CREA sharing it gets a variant
+    race, identical but for that, sharing the skin.  FormIDs derive from
+    authored data, never walk order.  Every race allows PC dialogue when
     any sharing CREA is in `talkers`.  Returns
-    ``(race FormID, {reach: variant race FormID}, VNAM equipment flags)``.
+    ``(race FormID, {shape: variant race FormID}, VNAM equipment flags)``.
     See: docs/commentary/tes5_import_actors.md#reach-variant-races
     """
     edid = get_str(rec, 'EditorID') or folder
@@ -1209,16 +956,17 @@ def _build_race_chain(writer, rec, folder: str, bodies: list, proj: dict,
     full = get_str(rec, 'FULL') or edid
     recs = race_recs.get(key, [rec])
     vnam = _creature_equip_flags(recs)
-    variants = {r: generated_formid(writer, 'RACE', f'TES4{edid_base}RaceReach{r}',
-                                    'CREA_RACE_REACH', (key, r))
-                for r in sorted({_attack_reach(x) for x in recs})
-                if r != _attack_reach(rec)}
+    founder = _race_shape(rec)
+    variants = {s: _variant_race(writer, f'TES4{edid_base}Race', key, s, founder)
+                for s in sorted({_race_shape(x) for x in recs} - {founder})}
+    parts = {_race_shape(x)[1]: record_formid(x, _PARTS_KEY) for x in recs}
     talks = any(get_formid(x, 'FormID') in talkers for x in recs)
-    for reach, fid in [(None, race_fid)] + sorted(variants.items()):
-        suffix = f'Reach{reach}' if reach else ''
+    for shape, fid in [(founder, race_fid)] + sorted(variants.items()):
         _build_race(writer, rec, folder, bodies, proj, fid, skin_fid,
-                    f'TES4{edid_base}Race{suffix}', full,
-                    vnam_flags=vnam, race_recs=recs, reach=reach, talks=talks)
+                    f'TES4{edid_base}Race{_variant_suffix(shape, founder)}', full,
+                    vnam_flags=vnam, race_recs=recs,
+                    reach=shape[0] if shape != founder else None, talks=talks)
+        _RACE_BODY_PARTS[fid] = (folder, parts[shape[1]])
     build_unarmed_abilities(writer, key, recs, f'TES4{edid_base}')
     _build_skin(writer, folder, bodies, race_fid, skin_fid,
                 edid_base, proj['body_dir'], list(variants.values()))
@@ -1239,24 +987,44 @@ def _index_crea_folders(by_type: dict) -> None:
             _CREA_FOLDER_MAP[get_formid(rec, 'FormID') & 0x00FFFFFF] = folder
 
 
-def _reset_tables() -> None:
+def _map_vanilla_swaps(by_type: dict) -> None:
+    """Map each CREA the export marks with `VANILLA_SWAP` to that vanilla creature's race.
+
+    See: docs/commentary/tes4_export_morrowind.md#hybrid-creatures
+    """
+    for rec in by_type.get('CREA', []):
+        swap = BY_FOLDER.get(get_str(rec, VANILLA_SWAP) or '')
+        if swap is not None:
+            _CREA_RACE_MAP[get_formid(rec, 'FormID') & 0x00FFFFFF] = (swap.race, '')
+
+
+def _project_of(rec) -> tuple:
+    """(folder, the project a CREA's race is generated from, or None: none, or a vanilla race)."""
+    folder = folder_of(rec)
+    return folder, None if get_str(rec, VANILLA_SWAP) else _PROJECTS.get(folder)
+
+
+def _reset_tables(out_root: str = None) -> None:
     """Forget the previous plugin's creature race, folder, ARMA and ability tables."""
     _CREA_RACE_MAP.clear()
     _CREA_FOLDER_MAP.clear()
+    _RACE_BODY_PARTS.clear()
     _CREA_ARMA_FOLDER.clear()
     reset_unarmed_abilities()
+    reset_dissolve_abilities(out_root)
 
 
 def build_creature_races(by_type: dict, writer, export_dir: str,
-                         master_export: dict = None) -> None:
+                         master_export: dict = None, out_root: str = None) -> None:
     """Phase 0f: one generated RACE + skin ARMO/ARMA per unique
     (creature folder, body-part set) among CREA records with a converted
     project. Populates the crea→race map used by convert_CREA."""
     global _PROJECTS
-    _reset_tables()
+    _reset_tables(out_root)
     load_creature_item_index(by_type, master_export)
     _load_magicka_return(by_type, master_export)
     _index_crea_folders(by_type)
+    _map_vanilla_swaps(by_type)
 
     _PROJECTS, owner_slot = load_projects(export_dir)
     if not _PROJECTS:
@@ -1288,8 +1056,7 @@ def _build_all_races(writer, by_type: dict, race_recs: dict, talkers: set,
     """
     made = {}
     for rec in by_type.get('CREA', []):
-        folder = folder_of(rec)
-        proj = _PROJECTS.get(folder)
+        folder, proj = _project_of(rec)
         if proj is None:
             continue
         fid = get_formid(rec, 'FormID') & 0x00FFFFFF
@@ -1310,6 +1077,6 @@ def _build_all_races(writer, by_type: dict, race_recs: dict, talkers: set,
                                           bodies, proj, key, race_recs,
                                           talkers)
         race_fid, variants, _vnam = made[key]
-        _CREA_RACE_MAP[fid] = (variants.get(_attack_reach(rec), race_fid),
+        _CREA_RACE_MAP[fid] = (variants.get(_race_shape(rec), race_fid),
                                folder)
     return made

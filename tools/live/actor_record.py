@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, __file__.rsplit('tools', 1)[0])
 from tools.esm.tes5_esm_reader import read_tes5_file
+from tools.live import test_instance
 from tools.live.game_bridge import Bridge, BridgeError
 from tools.live.quest_labtest import detect_index, editorid_index, runtime_formid
 from tools.live.quest_multi_record import snapshot
@@ -194,18 +195,34 @@ def main() -> int:
     ap.add_argument('--effects', nargs='*', default=[], help='MGEF EditorIDs (output ESM) to test HasMagicEffect')
     ap.add_argument('--packages', nargs='*', default=[], help='PACK EditorIDs to test GetIsCurrentPackage')
     ap.add_argument('--vars', nargs='*', default=[], help='refs whose script variables to log (sv)')
+    ap.add_argument('--meet', default='', help='one of --refs: move the player to it with AI frozen, '
+                                                'unfreezing as recording starts (time-to-aggro tests)')
     ap.add_argument('--index', default='', help='load-order index byte; detected when omitted')
     ap.add_argument('--seconds', type=float, default=900)
     ap.add_argument('--interval', type=float, default=0.5)
     ap.add_argument('--out', required=True)
+    ap.add_argument('--instance', type=int, default=0, help='headless test instance to record (default: the live game)')
     args = ap.parse_args()
-    bridge = Bridge()
+    if args.instance:
+        test_instance.use_instance(args.instance)
+    bridge = Bridge(pipe=test_instance.PIPE) if args.instance else Bridge()
     if not args.index:
         probe = editorid_index(args.plugin, ('QUST',)).get((args.quests or [''])[0].lower(), '')
         args.index = (detect_index(bridge, probe) if probe else None) or '01'
         print(f'load-order index {args.index}')
-    record(bridge, args, resolve(args))
+    forms = resolve(args)
+    if args.meet:
+        meet(bridge, forms['refs'][args.meet])
+    record(bridge, args, forms)
     return 0
+
+
+def meet(bridge: Bridge, ref: str) -> None:
+    """Move the player to `ref` with AI frozen, then thaw it: time 0 is the encounter."""
+    bridge.console('tai')
+    bridge.console(f'player.moveto {ref}')
+    bridge.wait_ready()
+    bridge.console('tai')
 
 
 if __name__ == '__main__':

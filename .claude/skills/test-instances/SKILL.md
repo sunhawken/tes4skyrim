@@ -21,6 +21,15 @@ untested fix. Quest-run rules live at the top of the worklogs
 ([mwscript_full_runs.md](../../../docs/audits/mwscript_full_runs.md),
 [oblivion_quest_runs.md](../../../docs/audits/oblivion_quest_runs.md)).
 
+## Invisible weapons or armor on the instance: check the setup first
+
+The known cause is stale files: sidecars and graph fragments of a mod this build did not load,
+left under `Data/SKSE` by an earlier build. After every `build`, list `Data/SKSE/Plugins`
+(`LegacyRuntime/`, `CreatureRuntime/animation/`, and the old `MorrowindRuntime/`, `TESRuntime/`,
+`FalloutRuntime/` paths the runtime still reads): nothing there may belong to a game you did not
+load. Never equip under `tfc`.
+See [headless_testing.md](../../../docs/commentary/headless_testing.md#invisible-items-are-setup).
+
 ## Commands
 
 🛑 **Check out an instance first; never use one you have not checked out.**
@@ -65,12 +74,17 @@ python -m tools.live.test_instance --instance 2 questtest --cases <folder> --new
 python -m tools.live.repeat_case --cases <folder> --case <case> --times 3 --instance 2 --token T --out temp/<task>/rc [--tool questtest]
 ```
 
-- `--fast` = iFPSClamp 6 + god mode. Never slow a run globally; a case may lower
-  its own speed with `pace <speed>`.
+- `--fast` = iFPSClamp 6 + god mode. 🛑 Never slow the game: no `pace` step in
+  any case (USER 12-11). A failure only at test speed is a conversion timing bug to find.
 - `--checkpoints` saves `mwtest_<case>` after each pass; `--from X` loads the save
   of the case before X; `--from X --to X` runs only X. `repeat_case` never writes
   checkpoints: refresh a stale one with `mwtest --checkpoints --from X --to X`.
 - `--keep` leaves the game running afterwards (for `shot` and console probes).
+- 🛑 **A kept game is adjusted through the bridge, never by editing the case and relaunching.**
+  Camera, pose, items, anything else to set up before a `shot`:
+  `Bridge(pipe=test_instance.PIPE).console(...)` / `.call(...)`, seconds per change. Third person:
+  `call(id=55565, args_=[0, 0, 0])` (Game.ForceThirdPerson), then `tfc` and move the player in front.
+  [Details](../../../docs/commentary/headless_testing.md#adjusting-a-kept-game).
 - A run takes minutes (the whole Morrowind main quest < 10 min); `--timeout` is
   only a hang cap. A quiet runtime log for 180 s ends the run as "GAME HUNG".
 - 🛑 **Never start a run without a fallback timer.** Every background run gets
@@ -78,11 +92,10 @@ python -m tools.live.repeat_case --cases <folder> --case <case> --times 3 --inst
   to about twice the run's expected time (cases x ~10 s; a quest folder ~5 min),
   which checks the runtime log's last `test:` line and stops the run if it has not
   moved. A run that outlives its timer is a hang or a stuck case: read the log and
-  act, never keep waiting. (A Hlaalu run sat idle 25 min on a failed case
-  because none was set.) The same goes for any long background job.
+  act, never keep waiting. The same goes for any long background job.
   Watch: `Monitor` on `python tools/validate/safe_run.py python
-  tools/live/watch_lane.py <run .out> <instance> 180` -- it prints
-  each case result, `STALLED` after 180 s with no result (a busy log counts), and
+  tools/live/watch_lane.py <run .out> <instance>` -- it prints
+  each case result, `STALLED` after 120 s (its default) with no result (a busy log counts), and
   exits on the run's totals. Monitor timeout = 2x the expected run time.
 - Keep the next 2-3 quests' cases drafted, so a pass runs straight on.
 
@@ -104,6 +117,11 @@ the same folder; the step table in headless_testing.md covers the first ten.
 
 ## Stopping a batch
 
+🛑 **To PROBE a running game, kill only the runner, never its tree.** SkyrimSE.exe is a child of the
+`test_instance` python process, so `taskkill //T` on it (or on every `instance N` match) kills the game too.
+Free the bridge with `taskkill //F //PID <that python's pid>` (no `//T`), after checking in `find_procs` that
+the PID is the runner. The `//T` recipe below is only for ending a run for good.
+
 Stopping a background task kills only the top shell; its children keep the game
 and `mwtest.jsonl` open (the next run fails with WinError 32). After stopping:
 
@@ -114,6 +132,15 @@ python -m tools.live.test_instance --instance 2 stop
 ```
 
 ## Proof for the user
+
+The procedure and its checker are the **proof** skill (`python -m tools.live.proof`); this section
+adds the case-run rules.
+
+🛑 **Proving one case is ONE run: `--from X --to X`** from the checkpoint nearest before X
+(list `Saves/mwtest_*.ess` first). Never run earlier cases as setup, never forge a checkpoint,
+never place things by hand in the kept game. Before changing an `expect`, read the cases before
+it: the checkpoint holds the state they leave, and the case's own steps must create what it
+asserts. No checkpoint before X: say so and ask.
 
 1. Reproduce: run the case (or `smoke`/`--keep` + console placement) on the
    current build; `shot` the failure.

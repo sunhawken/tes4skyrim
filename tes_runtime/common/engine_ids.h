@@ -21,8 +21,35 @@ constexpr std::uint64_t kFixedStringDtor = 69164;
 // resolves a plugin-local id through the running load order.
 constexpr std::uint64_t kGetFormFromFile = 55465;
 
+// What Game.GetFormFromFile asks before resolving, on 1.6.1170 (0xa0c7e0): the
+// TESDataHandler singleton POINTER (0x20f6320), TESFile* LookupModByName(
+// handler, const char*) (0x1b8180), then the file's compile index, 0xFF when
+// not loaded (+0x478 on AE, SE 1.5.97 and VR alike). A miss on either is what
+// it reports as "File ... does not exist or is not currently loaded".
+// See: docs/commentary/morrowind_runtime.md#a-plugin-not-loaded-is-asked-silently
+constexpr std::uint64_t kDataHandler = 400269;
+constexpr std::uint64_t kLookupModByName = 13731;
+constexpr std::size_t kOffFileCompileIndex = 0x478;
+
 // TESForm* LookupFormByID(uint32) (0x1a0b70), the body of Game.GetForm.
 constexpr std::uint64_t kLookupFormByID = 14617;
+
+// The Sound script's four natives, all registered against the class string
+// 'Sound' in one function at 0x9eaeb0 on 1.6.659. Each id was inverted from
+// the r9 pointer beside its name string and exists in all 12 shipped
+// versionlibs:
+//   int  Sound.Play(ObjectReference source)              0x9eaad0  member
+//   bool Sound.PlayAndWait(ObjectReference source)       0x9eabf0  member
+//   void Sound.StopInstance(int instance)                0x9ead70  global
+//   void Sound.SetInstanceVolume(int instance, float v)  0x9eadc0  global
+//
+// Play RETURNS the playback instance id, which is the only handle StopSound
+// and GetSoundPlaying have; without keeping it a sound can be started and
+// never stopped.
+// See: docs/commentary/morrowind_runtime.md#sound-opcodes
+constexpr std::uint64_t kSoundPlay = 56740;
+constexpr std::uint64_t kSoundStopInstance = 56742;
+constexpr std::uint64_t kSoundSetInstanceVolume = 56743;
 
 // TESObjectREFR* LookupReferenceByHandle(uint32* handle, NiPointer<TESObjectREFR>* out)
 // (0x261e40), which holds a reference on what it hands out (ref_handle.cpp).
@@ -113,5 +140,12 @@ constexpr std::uint64_t kControllerManagerVtable = 237541;
 constexpr std::uint64_t kFixedStringHash = 68221;
 constexpr std::uint64_t kSequenceActivate = 72463;
 constexpr std::uint64_t kSequenceDeactivate = 72464;
+
+// The weapon draw/sheathe (1.6.1170 0x69f780; three callers): moves every child
+// of the sheath node to the hand node, or back. The sheath name comes from
+// the anim-type table at 0x283020 (three callers; crossbow -> WeaponBow), the
+// hand name from 0x283190 (docs/commentary/asset_convert_falloutnv.md#holster-draw).
+constexpr std::uint64_t kWeaponMoveModel = 38000;
+constexpr std::uint64_t kWeaponSheathName = 18062;
 
 }  // namespace tesruntime::ids

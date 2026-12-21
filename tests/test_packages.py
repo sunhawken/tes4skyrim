@@ -14,6 +14,7 @@ from tes5_import.base.conditions import (
     convert_ctda_list_with_strings,
     papyrus_var_name,
 )
+from tes5_import.record_types import world_falloutnv
 from tes5_import.packages.aliases import PackagePlan, build_script_var_map
 from tes5_import.packages.converter import (
     PackContext,
@@ -26,6 +27,7 @@ from tes5_import.packages.converter import (
     convert_PACK,
     convert_flags,
 )
+from tes5_import.packages.use_weapon_command import write_use_weapon_quest
 from tes5_import.packages.templates import (
     ESCORT,
     FOLLOW,
@@ -126,6 +128,19 @@ def test_location_type_and_radius_survive():
     ltype, value, radius = struct.unpack('<iIi', _first(_subrecords(b), 'PLDT'))
     assert (ltype, radius) == (1, 512)
     assert value & 0x00FFFFFF == 0x0001ABCD
+
+
+def test_a_radius_zero_current_location_stays_with_the_actor():
+    """TES4 'current location' radius 0 is near self: Skyrim's type 2 anchors where the package began."""
+    b = convert_PACK(_pack(5, **{'PLDT.Type': 2, 'PLDT.Location': '00000000', 'PLDT.Radius': 0}), PackContext())
+    assert struct.unpack('<iIi', _first(_subrecords(b), 'PLDT')) == (12, 0, 0)
+
+
+def test_a_current_location_with_a_radius_keeps_type_2():
+    """Only the radius-0 hold changes; a wander radius keeps the package-start anchor."""
+    b = convert_PACK(_pack(5, **{'PLDT.Type': 2, 'PLDT.Location': '00000000', 'PLDT.Radius': 300}), PackContext())
+    ltype, _, radius = struct.unpack('<iIi', _first(_subrecords(b), 'PLDT'))
+    assert (ltype, radius) == (2, 300)
 
 
 def test_target_type_survives():
@@ -286,6 +301,21 @@ def test_script_var_map_covers_every_scriptable_base():
     vars_by_ref = build_script_var_map(by_type)
     assert vars_by_ref[0x300] == {2: 'totemHeld'}
     assert vars_by_ref[0x301] == {2: 'totemHeld'}
+
+
+def test_script_var_map_covers_a_fallout_terminal():
+    """A Fallout terminal's ref resolves: Vault 112's failsafe item tests its own ProgramInfo (GetScriptVariable)."""
+    by_type = {
+        'SCPT': [{'FormID': '00000100', 'VariableCount': '1',
+                  'Variable[0].Index': '2', 'Variable[0].Name': 'ProgramInfo'}],
+        'TERM': [{'FormID': '00000200', 'SCRI': '00000100'}],
+        'TACT': [{'FormID': '00000201', 'SCRI': '00000100'}],
+        'REFR': [{'FormID': '00000300', 'NAME': '00000200'},
+                 {'FormID': '00000301', 'NAME': '00000201'}],
+    }
+    vars_by_ref = build_script_var_map(by_type)
+    assert vars_by_ref[0x300] == {2: 'ProgramInfo'}
+    assert vars_by_ref[0x301] == {2: 'ProgramInfo'}
 
 
 def test_alias_location_uses_reference_alias_type_8():
@@ -635,6 +665,99 @@ def test_an_armed_force_greet_drops_once_per_day():
     assert not _pkdt_flags(rec, armed) & 0x400
 
 
+def _pkdt_interrupt(rec: dict) -> int:
+    """The PKDT interrupt flags convert_PACK writes for `rec`."""
+    return struct.unpack_from('<H', _first(_subrecords(convert_PACK(rec, PackContext())), 'PKDT'), 8)[0]
+
+
+def test_a_fallout_package_writes_its_authored_behavior_flags(monkeypatch):
+    """CG02AmataGreetPlayerBeginning (behavior 0000) allows no speech; combat bits and TES4 stay as before.
+
+    See: docs/commentary/tes5_import_package.md#fallout-behavior-flags
+    """
+    fields = {'PKDT.Flags': 4096, 'PTDT.Type': 0, 'PTDT.Target': '00000014', 'PTDT.Count': 150}
+    assert _pkdt_interrupt(_pack(0, **fields)) == 0xFEF3
+    monkeypatch.setattr(world_falloutnv, '_IS_FALLOUT_SOURCE', [True])
+    assert _pkdt_interrupt(_pack(0, **fields, **{'PKDT.Behavior': 0})) == 0xFE4C
+    assert _pkdt_interrupt(_pack(6, **{'PKDT.Behavior': 0xCD03})) == 0x47
+
+
+def test_a_fallout_use_weapon_package_fires_at_its_target_two(monkeypatch):
+    """MQ11PrimeToGatePKG02bus01: UseWeapon at its place, the PTD2 reference as target, PKW3's bursts.
+
+    See: docs/commentary/tes5_import_package.md#fallout-use-weapon
+    """
+    monkeypatch.setattr(world_falloutnv, '_IS_FALLOUT_SOURCE', [True])
+    rec = _pack(16, **{'PLDT.Type': 0, 'PLDT.Location': '000AE23D', 'PLDT.Radius': 1500,
+                       'PTDT.Type': 1, 'PTDT.Target': '00033FE2', 'PTDT.Count': 0,
+                       'PTD2.Type': 0, 'PTD2.Target': '0007902E', 'PTD2.Count': 0,
+                       'PKW3.Flags': 0, 'PKW3.FireRate': 0, 'PKW3.FireCount': 0, 'PKW3.Bursts': 3,
+                       'PKW3.ShotsMin': 1, 'PKW3.ShotsMax': 6, 'PKW3.PauseMin': 1.0, 'PKW3.PauseMax': 2.0})
+    subs = _subrecords(convert_PACK(rec, PackContext()))
+    assert struct.unpack_from('<I', _first(subs, 'PKCU'), 4)[0] == 0x0001C338
+    targets = [struct.unpack('<iIi', d) for s, d in subs if s == 'PTDA']
+    assert targets[1][:2] == (0, 0x7902E) and targets[2][:2] == (0, 0x7902E)
+    assert [struct.unpack('<iIi', d) for s, d in subs if s == 'PLDT'][1] == (0, 0xAE23D, 1500)
+    prime = PackContext(pack_runner_refs={0x1000: {0x5FD25}}, ref_base_sig={0x5FD25: 'CREA'})
+    subs = _subrecords(convert_PACK(rec, prime))
+    assert struct.unpack_from('<I', _first(subs, 'PKCU'), 4)[0] == 0x0004F750
+    ptda = [struct.unpack('<iIi', d) for s, d in subs if s == 'PTDA']
+    assert ptda[0][0] == 1 and ptda[0][1] & 0xFFFFFF == 0x33FE2 and ptda[1][:2] == (0, 0x7902E)
+
+
+class _PoolWriter:
+    """Just enough PluginWriter for a generated pool: one id per derive, every record kept."""
+
+    def __init__(self):
+        self.records = []
+
+    def derive_formid(self, site: str, key) -> int:
+        """A stand-in id per derive."""
+        return 0x01000100 + len(self.records)
+
+    def add_record(self, sig: str, data: bytes) -> None:
+        """Keep the record."""
+        self.records.append((sig, data))
+
+
+def test_a_scripted_use_weapon_slot_shoots_from_its_spot_alias_at_its_target_alias(monkeypatch):
+    """Prime's `useWeapon ... 3 0 0 1`: UseWeaponCreature at alias 1, firing at alias 2; three aliases per slot.
+
+    See: docs/commentary/script_convert.md#useweapon-is-a-package
+    """
+    monkeypatch.setattr(world_falloutnv, '_IS_FALLOUT_SOURCE', [True])
+    writer = _PoolWriter()
+    write_use_weapon_quest(writer, {'mq11ldprimeref|libertyprimelaser|3|0|0|1|0': (0, 1)},
+                           {'ACRE': [{'EditorID': 'MQ11LDPrimeREF'}],
+                            'WEAP': [{'EditorID': 'LibertyPrimeLaser', 'FormID': '00033FE2'}]})
+    (pack_sig, pack), (quest_sig, quest) = writer.records
+    assert (pack_sig, quest_sig) == ('PACK', 'QUST')
+    subs = _subrecords(pack)
+    assert struct.unpack_from('<I', _first(subs, 'PKCU'), 4)[0] == 0x0004F750
+    assert [struct.unpack('<iIi', d) for s, d in subs if s == 'PLDT'] == [(8, 1, 0)]
+    ptda = [struct.unpack('<iIi', d) for s, d in subs if s == 'PTDA']
+    assert ptda[0][::2] == (1, 0) and ptda[0][1] & 0xFFFFFF == 0x33FE2 and ptda[1] == (4, 2, 0)
+    assert [s for s, _ in _subrecords(quest)].count('ALST') == 3
+
+
+def _conversation_locations(ltype: int, monkeypatch) -> list:
+    """(type, place, radius) of each location input CG02DadToInsideTargetRange writes, its PLDT type set to `ltype`."""
+    monkeypatch.setattr(world_falloutnv, '_IS_FALLOUT_SOURCE', [True])
+    rec = _pack(15, **{'PKDT.Flags': 4096, 'PLDT.Type': ltype, 'PLDT.Location': '000304DC', 'PLDT.Radius': 0,
+                       'PTDT.Type': 0, 'PTDT.Target': '00000014', 'PTDT.Count': 150,
+                       'PKDD.Topic': '00000000', 'PKDD.Type': 'Conversation'})
+    return [struct.unpack('<iIi', d) for s, d in _subrecords(convert_PACK(rec, PackContext())) if s == 'PLDT']
+
+
+def test_a_player_conversation_placed_at_a_reference_triggers_near_it(monkeypatch):
+    """At a reference: trigger within radius + reach of it; another location type keeps the default.
+
+    See: docs/commentary/tes5_import_package.md#placed-player-conversation
+    """
+    assert _conversation_locations(0, monkeypatch)[:2] == [(0, 0x304DC, 0), (0, 0x304DC, 150)]
+    assert _conversation_locations(2, monkeypatch)[1] == (2, 0, 1000)
+
+
 def _vmad(record: bytes) -> bytes:
     """The VMAD subrecord's bytes of a packed PACK, or b'' without one."""
     return next((d for s, d in _subrecords(record) if s == 'VMAD'), b'')
@@ -663,3 +786,109 @@ def test_hold_fragment_sits_beside_the_done_fragment():
     slot = pool_package('Slot', 0x01000F01, 0, 0x01000F02, force_greet_inputs((1, 0)), pkdt, hold=True)
     flee = pool_package('Flee', 0x01000F03, 0, 0x01000F02, force_greet_inputs((1, 0)), pkdt)
     assert b'Fragment_Hold' in _vmad(slot) and b'Fragment_Hold' not in _vmad(flee)
+
+
+def test_forced_greet_pool_outranks_the_package_host():
+    """A script's StartConversation slot (pool) beats the actor's own list on the host (SE03A Kiliban).
+
+    See: docs/commentary/tes5_import_package.md#package-hosts
+    """
+    from tes5_import.dialogue import force_greets
+    from tes5_import.packages import hosts
+    assert force_greets.POOL_PRIORITY == 100
+    assert hosts.HOST_PRIORITY < force_greets.POOL_PRIORITY
+
+
+def test_a_force_greet_no_quest_decides_opens_hello(monkeypatch):
+    """Haskill's summon force-greet (greetings in 17 quests, a spell forces it) opens Hello, not nothing."""
+    from types import SimpleNamespace
+    from tes5_import.dialogue import converter as dialogue
+    from tes5_import.dialogue.force_greets import HELLO
+    from tes5_import.packages import converter
+    blob = lambda fid: (b'PACK' + struct.pack('<4I', 14, 0, fid, 0) + b'\0' * 4
+                        + b'PDTO' + struct.pack('<H2I', 8, 0, 0))
+    writer = SimpleNamespace(_top_groups={'PACK': [blob(0x01000A01), blob(0x01000A02)]})
+    monkeypatch.setattr(converter, '_FORCEGREET_PENDING', {0x01000A01: None, 0x01000A02: 0x01000B00})
+    monkeypatch.setattr(dialogue, 'GREET_TOPIC_BY_QUEST', {0x01000B00: 0x01000C00})
+    assert converter.patch_forcegreet_topics(writer) == 2
+    undecided, decided = writer._top_groups['PACK']
+    assert struct.unpack_from('<2I', undecided, 30) == HELLO
+    assert struct.unpack_from('<2I', decided, 30) == (0, 0x01000C00)
+
+
+def test_a_force_greet_outranked_by_another_greeting_quest_opens_the_pool(monkeypatch):
+    """Harkness (FO3): his greet is gated on DialogueRivetCity (25), and MQ03 (60) owns his gangplank greeting.
+
+    See: docs/commentary/tes5_import_package.md#a-force-greet-opens-the-greeting-pool
+    """
+    from types import SimpleNamespace
+    from tes5_import.dialogue import converter as dialogue
+    from tes5_import.dialogue.force_greets import HELLO
+    from tes5_import.packages import converter
+    from tes5_import.packages.greet_topic import GreetTopics
+    topics = GreetTopics.__new__(GreetTopics)
+    topics.lines = {0x156AA: [(0x1D572, []), (0x14E89, [])]}
+    topics.base_of, topics.priority = {}, {0x1D572: 25, 0x14E89: 60}
+    assert topics.outranked(0x1D572, [0x156AA]) and not topics.outranked(0x14E89, [0x156AA])
+    blob = (b'PACK' + struct.pack('<4I', 14, 0, 0x01000A01, 0) + b'\0' * 4 + b'PDTO' + struct.pack('<H2I', 8, 0, 0))
+    writer = SimpleNamespace(_top_groups={'PACK': [blob]})
+    monkeypatch.setattr(converter, '_FORCEGREET_PENDING', {0x01000A01: 0x0101D572})
+    monkeypatch.setattr(converter, '_FORCEGREET_POOLED', {0x01000A01})
+    monkeypatch.setattr(dialogue, 'GREET_TOPIC_BY_QUEST', {0x0101D572: 0x01000C00})
+    assert converter.patch_forcegreet_topics(writer) == 1
+    assert struct.unpack_from('<2I', writer._top_groups['PACK'][0], 30) == HELLO
+
+
+def test_a_force_greet_that_can_fire_again_rests_after_its_greeting():
+    """Without Once Per Day a force greet rests on its own global (SE06 Arctus); with it, or a walk, it does not.
+
+    See: docs/commentary/tes5_import_package.md#a-force-greet-rests-after-its-greeting
+    """
+    from tes5_import.packages.done_latch import latch_condition, rest_vmad, rests_after_greeting
+    greet = _pack(0, **{'PTDT.Type': 0, 'PTDT.Target': '00000014', 'PTDT.Count': 150})
+    daily = _pack(0, **{'PKDT.Flags': 0x400, 'PTDT.Type': 0, 'PTDT.Target': '00000014', 'PTDT.Count': 150})
+    walk = _pack(0, **{'PTDT.Type': 2, 'PTDT.Target': '00000014', 'PTDT.Count': 1})
+    assert rests_after_greeting(greet) and not rests_after_greeting(daily) and not rests_after_greeting(walk)
+    from tes5_import.base.text_reader import get_formid
+    ctx = PackContext()
+    ctx.done_latches[get_formid(greet, 'FormID')] = (rest_vmad(0x01000F10), latch_condition(0x01000F10))
+    packed = convert_PACK(greet, ctx)
+    vmad = _vmad(packed)
+    assert b'TES4_ForceGreetRest' in vmad and b'Fragment_Hold' in vmad
+    gates = [d for s, d in _subrecords(packed) if s == 'CTDA' and struct.unpack('<I', d[4:8])[0] == 0x01000F10]
+    assert len(gates) == 1
+
+
+def test_a_daily_force_greet_latches_on_completion_and_holds_its_exit(monkeypatch):
+    """CGBaurusGreetPlayer (Once Per Day, quest-gated): the latch replaces the engine flag a cut-off run spends.
+
+    See: docs/commentary/tes5_import_package.md#once-per-day-completion-latch
+    """
+    from tes5_import.base.text_reader import get_formid
+    from tes5_import.packages.done_latch import latch_condition, latch_vmad
+    from tes5_import.packages.converter import latches_when_done
+    daily = _pack(0, **{'PKDT.Flags': 0x1404, 'PTDT.Type': 0, 'PTDT.Target': '00000014', 'PTDT.Count': 200})
+    ctx = PackContext()
+    monkeypatch.setattr(ctx, 'quest_of', lambda fid: 0x01000B00)
+    assert latches_when_done(daily, ctx)
+    ctx.done_latches[get_formid(daily, 'FormID')] = (latch_vmad(0x01000F11, hold=True), latch_condition(0x01000F11))
+    packed = convert_PACK(daily, ctx)
+    vmad = _vmad(packed)
+    assert b'TES4_PackageDone' in vmad and b'Fragment_Hold' in vmad
+    assert not _pkdt_flags(daily, ctx) & 0x400
+
+
+def test_a_gun_creature_routes_its_attack_press_to_the_gun_leaf():
+    """A gun creature's ActionRightAttack tree ends in a TES4GunFire leaf on GetEquippedItemType == 12 (a gun).
+
+    See: docs/commentary/asset_convert_falloutnv.md#creature-guns
+    """
+    from tes5_import.actors.creature_idles import build_creature_idles
+    writer = _PoolWriter()
+    build_creature_idles(writer, 'libertyprime', {'behavior_hkx': 'Actors/x/Behaviors/b.hkx', 'has_gun': True,
+                                                  'has_ragdoll': True})
+    leaves = [_subrecords(d) for _sig, d in writer.records]
+    gun = [subs for subs in leaves if ('ENAM', b'TES4GunFire\0') in subs]
+    assert len(gun) == 1
+    assert struct.unpack_from('<f', _first(gun[0], 'CTDA'), 4)[0] == 12.0
+    assert not [subs for subs in leaves if ('ENAM', b'bowAttackStart\0') in subs]

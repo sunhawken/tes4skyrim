@@ -34,14 +34,23 @@ import sys
 import time
 import zlib
 from collections import defaultdict
+from pathlib import Path
 
 from .base.tes5_reader import subrecords
 from .base.object_scripts import write_udf_host_quests
 from .overrides.manifest import write_manifest
+from output_layout import LIPTEXT_SUFFIX, VOICEMAP_SUFFIX, plugin_ledger_file
 from .overrides.nested import (build_nested_overrides)
 from .dialogue.arrest import morrowind_arrest_topic
-from .dialogue.groups import build_dialog_groups
+from .dialogue.persuasion_topic import persuasion_topic
+from .dialogue.groups import build_dialog_groups, register_unemitted_topics
+from .dialogue.converter import GREET_TOPIC_BY_QUEST
+from .dialogue.scripted_greetings import patch_scripted_greetings
 from .dialogue.voice_gate import load_recordings
+from .actors.creature_body_parts import (build_creature_body_parts, creature_body_part_sources,
+                                         patch_creature_bptd)
+from .record_types.bodypart_falloutnv import write_body_part_aliases
+from .record_types.terminal_falloutnv import build_terminals
 from .runtime_sidecars import sweep_stale_sidecars
 from .base.owned_records import (
     WELL_KNOWN_PROPERTIES,
@@ -68,6 +77,8 @@ def _build_dialogue(st, voice_map: dict) -> set:
 
     See: docs/commentary/tes5_import_pipeline.md#phase-5-dialogue-overrides
     """
+    unemitted = register_unemitted_topics(st.by_type, st.ctx.master_index if st.ctx else None)
+    print(f"  Topics never emitted, dropped as choices: {unemitted}")
     if not st.ctx:
         return build_dialog_groups(
             st.by_type, st.writer, st.npc_to_vtyp, fid_to_edid=st.fid_to_edid,
@@ -157,7 +168,8 @@ def _patch_late_bindings(st, export_dir: str) -> None:
     """Bind everything that could only be resolved once all records existed.
 
     ForceGreet topics, the player-alias quest, actor and weather sounds, the
-    sound-descriptor slots, and the creature voice/footstep/body-part chains.
+    sound-descriptor slots, the creature voice/footstep/body-part chains, and
+    the terminals' message pages and scripts.
     Each patches already-written bytes rather than reordering a phase.
 
     See: docs/commentary/tes5_import_pipeline.md#patch-pass-runs-last
@@ -172,8 +184,15 @@ def _patch_late_bindings(st, export_dir: str) -> None:
     n_fg = patch_forcegreet_topics(st.writer)
     if n_fg:
         print(f"  ForceGreet packages bound to a greeting topic: {n_fg}")
+    n_sg, unbound = patch_scripted_greetings(st.writer, GREET_TOPIC_BY_QUEST)
+    if n_sg or unbound:
+        print(f"  Scripted greetings bound to their quest's greeting: {n_sg} ({unbound} quests had no greeting topic)")
     _patch_sounds(st, export_dir)
     _patch_creature_chains(st, export_dir)
+    n_term = build_terminals(st.by_type, st.writer, st.xref, st._script_vars, st.output_path, export_dir,
+                             getattr(st.ctx, 'master_index', None) if st.ctx else None)
+    if n_term:
+        print(f"  Terminals: {n_term} menu terminal(s) bound to their scripts")
 
 
 def _patch_creature_chains(st, export_dir: str) -> None:
@@ -205,12 +224,12 @@ def _patch_creature_chains(st, export_dir: str) -> None:
         n_fsp = patch_creature_footsteps(st.writer, get_creature_arma_folders())
         print(f"  Creature footstep sets: {n_fs} generated, "
               f"{n_fsp} ARMAs bound")
-    from .actors.creature_races import build_creature_body_parts, patch_creature_bptd
     n_bp = build_creature_body_parts(st.writer)
     if n_bp:
         n_bpp = patch_creature_bptd(st.writer)
+        n_alias = write_body_part_aliases(st.output_path, creature_body_part_sources(), st.writer.masters)
         print(f"  Creature body part data: {n_bp} generated, "
-              f"{n_bpp} races bound")
+              f"{n_bpp} races bound, {n_alias} with authored limbs")
 
 
 def _finalize_adoption(writer) -> None:
@@ -224,8 +243,7 @@ def _finalize_adoption(writer) -> None:
           f"{added} renamed copies")
 
 
-def run_finalize_phases(st, export_dir: str, phase_done,
-                        is_esm: bool, masters: list) -> tuple:
+def run_finalize_phases(st, export_dir: str, phase_done, is_esm: bool) -> tuple:
     """Phase 5 onward: dialogue, side files, and the write.
 
     Returns (converted, errors).  Terminal: nothing it binds
@@ -233,8 +251,10 @@ def run_finalize_phases(st, export_dir: str, phase_done,
     """
     voice_map = {}
     load_recordings(export_dir, os.path.basename(st.output_path))
-    st.sge_quest_fids |= _build_dialogue(st, voice_map) | morrowind_arrest_topic(
-        st.by_type, st.writer, st.ctx.master_index if st.ctx else None)
+    master_index = st.ctx.master_index if st.ctx else None
+    st.sge_quest_fids |= (_build_dialogue(st, voice_map)
+                          | morrowind_arrest_topic(st.by_type, st.writer, master_index)
+                          | persuasion_topic(st.writer, master_index))
 
     _patch_late_bindings(st, export_dir)
 
@@ -272,6 +292,7 @@ def run_finalize_phases(st, export_dir: str, phase_done,
     print(f"Wrote {st.output_path} ({file_size:,} bytes)")
 
     _write_seq_file(st.output_path, st.sge_quest_fids | _own_sge_quests(st.writer))
+    _drop_plugin_ini(st.output_path)
     stale = sweep_stale_sidecars(st.output_path)
     if stale:
         print(f"  Removed {stale} stale runtime sidecar file(s)")
@@ -281,8 +302,16 @@ def run_finalize_phases(st, export_dir: str, phase_done,
     return st.converted, st.errors
 
 
+def _ledger_path(output_path: str, suffix: str):
+    """The ESM's ledger file `<esm><suffix>`, its folder made; an older build's voice copy list goes."""
+    Path(output_path + '.voicecopies.txt').unlink(missing_ok=True)
+    path = plugin_ledger_file(output_path, suffix)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def _write_voice_map(output_path: str, voice_map: dict):
-    """Write the INFO FormID -> voice filename prefix map next to the ESM.
+    """Write the INFO FormID -> voice filename prefix map to the ESM's ledger.
 
     The audio pipeline (organize_voice_files) uses it to name extracted voice
     files the way the Skyrim engine resolves them at runtime: the prefix is
@@ -291,7 +320,7 @@ def _write_voice_map(output_path: str, voice_map: dict):
     """
     if not voice_map:
         return
-    map_path = output_path + '.voicemap.txt'
+    map_path = _ledger_path(output_path, VOICEMAP_SUFFIX)
     with open(map_path, 'w', encoding='utf-8') as f:
         f.write('# InfoFormID(low24,hex)=prefix[\\tVTYP1,VTYP2] '
                 '(questEDID_topicEDID; optional tab-separated target voice-type '
@@ -303,7 +332,7 @@ def _write_voice_map(output_path: str, voice_map: dict):
 
 
 def _write_lip_text(output_path: str, lip_texts: dict):
-    """Write the {(info_fid24, resp_num): spoken text} map next to the ESM.
+    """Write the {(info_fid24, resp_num): spoken text} map to the ESM's ledger.
 
     The audio pipeline pairs each voice WAV with its transcript and runs the
     Creation Kit's LipGenerator to produce the .lip sync track, packing both
@@ -314,7 +343,7 @@ def _write_lip_text(output_path: str, lip_texts: dict):
     """
     if not lip_texts:
         return
-    map_path = output_path + '.liptext.txt'
+    map_path = _ledger_path(output_path, LIPTEXT_SUFFIX)
     with open(map_path, 'w', encoding='utf-8') as f:
         f.write('# InfoFormID(low24,hex)_ResponseNumber=spoken text '
                 '(for .lip generation; escapes: \\\\ \\n \\r \\t)\n')
@@ -375,6 +404,14 @@ def _write_seq_file(output_path: str, sge_quest_fids: set):
 
     print(f"  Wrote {seq_path} ({len(sorted_fids)} SGE quests, "
           f"{len(sorted_fids) * 4} bytes)")
+
+
+def _drop_plugin_ini(output_path: str) -> None:
+    """Delete the `<plugin>.ini` an older build wrote beside the plugin; no build writes one now."""
+    ini_path = os.path.splitext(output_path)[0] + '.ini'
+    if os.path.isfile(ini_path):
+        os.remove(ini_path)
+        print(f"  Removed {ini_path} (DEPRECATED: plugins ship no INI)")
 
 
 def _write_lava_mesh(plugin_out_dir: str, by_type: dict) -> None:

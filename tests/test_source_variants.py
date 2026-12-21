@@ -2,12 +2,13 @@
 
 See: docs/commentary/asset_convert_mod_ingest.md#same-named-plugins
 """
-import json
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import version
 from asset_convert.sources import bsa_extract, source_registry
 from convert_cli import build_parser, selected_steps
 from output_layout import asset_root, plugin_out_root, record_dir
@@ -39,6 +40,58 @@ def test_real_fallout3_install_finds_its_fallout_archives(tmp_path):
                     ['Fallout3.esm', 'Fallout - Meshes.bsa', 'Fallout - Textures.bsa'])
     names = [b.name for b in bsa_extract.get_bsa_files(data, 'Fallout3.esm')]
     assert names == ['Fallout - Meshes.bsa', 'Fallout - Textures.bsa']
+
+
+def test_new_vegas_owns_the_ttw_main_archive_last(tmp_path):
+    """Read after every base archive, so its files win, and never again by its own plugin."""
+    data = _install(tmp_path, 'Fallout New Vegas',
+                    ['TaleOfTwoWastelands - Main.bsa', 'Update.bsa', 'Fallout - Meshes.bsa'])
+    names = [b.name for b in bsa_extract.get_bsa_files(data, 'FalloutNV.esm')]
+    assert names == ['Fallout - Meshes.bsa', 'Update.bsa', 'TaleOfTwoWastelands - Main.bsa']
+    assert bsa_extract.get_bsa_files(data, 'TaleOfTwoWastelands.esm') == []
+
+
+def test_new_vegas_without_ttw_reads_its_own_archives(tmp_path):
+    """A plain install has no such archive and is unaffected."""
+    data = _install(tmp_path, 'Fallout New Vegas', ['Update.bsa', 'Fallout - Meshes.bsa'])
+    names = [b.name for b in bsa_extract.get_bsa_files(data, 'FalloutNV.esm')]
+    assert names == ['Fallout - Meshes.bsa', 'Update.bsa']
+
+
+def test_a_same_named_esp_loader_leaves_the_archives_to_its_esm(tmp_path):
+    """TamRes.esp is TamRes.esm's empty BSA loader: one TamRes.bsa can ship, so the .esm alone claims them."""
+    data = _install(tmp_path, 'Oblivion', ['TamRes.esm', 'TamRes.esp', 'TamRes - Meshes.bsa'])
+    assert [b.name for b in bsa_extract.get_bsa_files(data, 'TamRes.esm')] == ['TamRes - Meshes.bsa']
+    assert bsa_extract.get_bsa_files(data, 'TamRes.esp') == []
+
+
+def test_any_archive_named_after_the_plugin_is_claimed(tmp_path):
+    """Oblivion loads `<stem>` + space, hyphen or underscore + anything: the update pack's Complement archive."""
+    data = _install(tmp_path, 'Oblivion', ['TamRes.esm', 'TamRes - Meshes.bsa', 'TamRes - Complement v2_5.bsa',
+                                           'TamResOther.bsa'])
+    assert [b.name for b in bsa_extract.get_bsa_files(data, 'TamRes.esm')] == [
+        'TamRes - Meshes.bsa', 'TamRes - Complement v2_5.bsa']
+
+
+def test_the_longest_plugin_name_owns_an_archive(tmp_path):
+    """`TamRes_LandscapeResource.bsa` starts with `TamRes_` too, but it is the landscape plugin's own."""
+    data = _install(tmp_path, 'Oblivion', ['TamRes.esm', 'TamRes_LandscapeResource.esm',
+                                           'TamRes_LandscapeResource.bsa', 'TamRes - Landscape.bsa'])
+    assert [b.name for b in bsa_extract.get_bsa_files(data, 'TamRes.esm')] == ['TamRes - Landscape.bsa']
+    assert [b.name for b in bsa_extract.get_bsa_files(data, 'TamRes_LandscapeResource.esm')] == [
+        'TamRes_LandscapeResource.bsa']
+
+
+def test_archive_tables_match_any_case_of_the_plugin_name(tmp_path):
+    """Every table key is in the lowercase form the lookup uses, so no row is dead.
+
+    See: docs/plans/source_view.md#case-and-linux
+    """
+    tables = (bsa_extract._EXTRA_BSA_BASES, bsa_extract._MERGED_DLC_BSA_BASES)
+    assert all(key == key.lower() for table in tables for key in table)
+    data = _install(tmp_path, 'Arktwend', ['Morrowind.bsa', 'Tribunal.bsa'])
+    names = [b.name for b in bsa_extract.get_bsa_files(data, 'Arktwend_English.esm')]
+    assert names == ['Morrowind.bsa', 'Tribunal.bsa']
 
 
 def test_selected_folder_wins_over_registration_order(tmp_path):
@@ -113,8 +166,8 @@ def test_copies_lists_every_folder_home_first(tmp_path):
 
 def test_same_named_archive_from_another_folder_re_extracts(tmp_path, monkeypatch):
     """A cached archive is only reused when it came from the same path."""
-    monkeypatch.setattr(bsa_extract, '_open_archive',
-                        lambda _path: iter([('meshes\\a.nif', b'x')]))
+    monkeypatch.setattr(bsa_extract, 'list_entries',
+                        lambda _path: ('zlib', False, [('meshes\\a.nif', 1, 0, False)]))
     first = _install(tmp_path, 'A', ['Fallout - Meshes.bsa']) / 'Fallout - Meshes.bsa'
     second = _install(tmp_path, 'B', ['Fallout - Meshes.bsa']) / 'Fallout - Meshes.bsa'
     out = tmp_path / 'export'
@@ -123,26 +176,39 @@ def test_same_named_archive_from_another_folder_re_extracts(tmp_path, monkeypatc
     assert not bsa_extract.extract_bsa(second, out, source_name='P.esm')['skipped_cached']
 
 
-def test_mixed_sources_are_named(tmp_path):
-    """Archives from another folder, or from an unrecorded one, are reported."""
-    base = tmp_path / 'export' / 'Fallout3.esm'
-    base.mkdir(parents=True)
-    (base / bsa_extract.MANIFEST_NAME).write_text(json.dumps({'extracted_bsas': {
-        'Fallout3 - Meshes.bsa': {'size': 1, 'file_count': 1},
-        'Fallout - Sound.bsa': {'path': 'C:/NV/Data/Fallout - Sound.bsa', 'size': 1},
-        'Fallout - Meshes.bsa': {'path': 'C:/FO3/Data/Fallout - Meshes.bsa', 'size': 1},
-    }}), encoding='utf-8')
-    got = bsa_extract.extracted_from(base, [Path('C:/FO3/Data/Fallout - Meshes.bsa')])
-    assert got == [str(Path('C:/NV/Data')),
-                   'Fallout3 - Meshes.bsa (folder not recorded)']
-
-
 def test_selected_steps():
-    """The default run leaves out zip packing; an --*-only flag runs just that step."""
+    """The default run leaves out zip packing; an --*-only flag runs that step, then the pack if it writes assets."""
     assert 'pack_zip' not in selected_steps(build_parser().parse_args([]))
-    assert selected_steps(build_parser().parse_args(['--meshes-only'])) == ['meshes']
+    assert selected_steps(build_parser().parse_args(['--meshes-only'])) == ['meshes', 'pack_bsa']
+    assert selected_steps(build_parser().parse_args(['--export-only'])) == ['export']
+    assert selected_steps(build_parser().parse_args(['--lod-only'])) == ['lod']
     assert selected_steps(build_parser().parse_args(
         ['--build-morrowind-patch', 'D:/MW/Data Files'])) == [
-            'export', 'meshes', 'creatures', 'import', 'sounds', 'scripts']
+            'export', 'meshes', 'creatures', 'import', 'sounds', 'scripts', 'pack_bsa']
     args = build_parser().parse_args(['--data-dir', 'D:/X/Data', '-f', 'A.esm'])
     assert args.data_dir == 'D:/X/Data'
+
+
+def test_reading_from_is_this_thread_only(tmp_path):
+    """`reading_from` resolves against its folder inside the block and leaves the process's selection alone."""
+    export, nv, fo3 = _two_copies(tmp_path)
+    source_registry.select_directory(str(fo3))
+    with source_registry.reading_from(str(nv)):
+        assert source_registry.directory_for(export, 'Fallout3.esm') == str(nv)
+        assert os.environ[source_registry.SELECTED_DIR_ENV] == str(fo3)
+    assert source_registry.directory_for(export, 'Fallout3.esm') == str(fo3)
+
+
+def test_each_copy_keeps_its_own_conversion_history(tmp_path, monkeypatch):
+    """Converting the home copy never makes the other install's copy read as converted, and back."""
+    export, nv, fo3 = _two_copies(tmp_path)
+    monkeypatch.setattr(version, 'EXPORT_DIR', export)
+    monkeypatch.setattr(version, 'STATE_FILE', tmp_path / 'state.json')
+    source_registry.select_directory(str(fo3))
+    source_registry.claim_home(export, 'Fallout3.esm')
+    version.record_step_run('scripts', 'Fallout3.esm', '0.9')
+    with source_registry.reading_from(str(nv)):
+        assert version.steps_run_at('Fallout3.esm') == {}
+        version.record_step_run('scripts', 'Fallout3.esm', '0.8')
+        assert version.steps_run_at('Fallout3.esm') == {'scripts': '0.8'}
+    assert version.steps_run_at('Fallout3.esm') == {'scripts': '0.9'}

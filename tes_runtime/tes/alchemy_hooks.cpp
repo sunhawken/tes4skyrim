@@ -98,7 +98,7 @@ void Notify(const std::string& text) {
 AlchemyInputs Inputs() {
     AlchemyInputs in = g_settings.inputs;
     if (void* player = Player()) {
-        void* owner = static_cast<char*>(player) + kActorValueOwner;
+        void* owner = static_cast<char*>(player) + ActorField(kActorValueOwner);
         in.skill = VCall<ActorValueFn>(owner, 1)(owner, ids::kActorValueAlchemy);
     }
     return in;
@@ -201,7 +201,8 @@ void UseApparatus(void* args) {
 // The form of the entry the inventory has highlighted, or null.
 void* SelectedForm(void* args) {
     void* menu = At<void*>(args, ids::kOffDelegateArgsHandler);
-    void* list = menu ? At<void*>(menu, ids::kOffInventoryItemList) : nullptr;
+    const std::size_t listOffset = IsVr() ? ids::kVrOffInventoryItemList : ids::kOffInventoryItemList;
+    void* list = menu ? At<void*>(menu, listOffset) : nullptr;
     void* entry = list ? g_selectedItem(list) : nullptr;
     return entry ? At<void*>(entry, 0) : nullptr;
 }
@@ -256,6 +257,14 @@ std::string ReadText(const std::string& path) {
     return text.str();
 }
 
+// Whether `stem`.apparatus.json is in SidecarDir() or the old TESRuntime folder beside it.
+bool HasApparatusSidecar(const std::string& stem) {
+    const std::string name = stem + ".apparatus.json";
+    const std::string old = OldFolderBeside(SidecarDir(), "TESRuntime");
+    return GetFileAttributesA((SidecarDir() + name).c_str()) != INVALID_FILE_ATTRIBUTES ||
+           (!old.empty() && GetFileAttributesA((old + name).c_str()) != INVALID_FILE_ATTRIBUTES);
+}
+
 // DEPRECATED, to be removed: each pre-split MorrowindRuntime\<plugin>\ folder
 // with an APPA.txt, when that plugin has no apparatus.json.
 // See: docs/reference/tes_runtime_fragments.md#legacy-sidecar-paths
@@ -269,8 +278,7 @@ void LoadLegacySidecars() {
         const std::string dir = root + stem + "\\";
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || stem[0] == '.' ||
             GetFileAttributesA((dir + "APPA.txt").c_str()) == INVALID_FILE_ATTRIBUTES ||
-            GetFileAttributesA((SidecarDir() + stem + ".apparatus.json").c_str()) !=
-                INVALID_FILE_ATTRIBUTES) {
+            HasApparatusSidecar(stem)) {
             continue;
         }
         const std::size_t before = g_rows.size();

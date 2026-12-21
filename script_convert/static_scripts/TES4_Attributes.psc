@@ -49,7 +49,7 @@ Function SetRank(Actor who, Faction stat, Float value) Global
   ElseIf rank > 127
     rank = 127
   EndIf
-  who.SetFactionRank(stat, rank)
+  TES4Polyfill.SetRank(who, stat, rank)
 EndFunction
 
 Bool Function IsPlayer(Actor who) Global
@@ -102,4 +102,24 @@ EndFunction
 
 Function ModifySkill(Actor who, Faction stat, String playerValue, Float amount) Global
   WriteSkill(who, stat, playerValue, ReadSkill(who, stat, playerValue) + amount)
+EndFunction
+
+; A FO3/FNV custom skill (Science, Explosives, Guns) is every actor's rank in its
+; stat faction, the player's too: MorrowindRuntime holds the player's rank at the
+; skill and takes a script's write as a change of it. Outside the faction it reads 0.
+; See: docs/commentary/tes_runtime_custom_skills.md#design
+Float Function ReadCustomSkill(Actor who, Faction stat) Global
+  Int rank = Rank(who, stat)
+  If rank >= 0
+    Return rank as Float
+  EndIf
+  Return 0.0
+EndFunction
+
+Function WriteCustomSkill(Actor who, Faction stat, Float value) Global
+  SetRank(who, stat, value)
+EndFunction
+
+Function ModifyCustomSkill(Actor who, Faction stat, Float amount) Global
+  SetRank(who, stat, ReadCustomSkill(who, stat) + amount)
 EndFunction

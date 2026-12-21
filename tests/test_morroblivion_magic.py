@@ -14,7 +14,7 @@ from tes5_import.record_types.magic_morrowind import (MW_RUNTIME_EFFECTS, mw_act
                                                       mw_converts, mw_needs_runtime,
                                                       runtime_attribute_index)
 
-#: The TES4 actor value of Acrobatics, which lands on Skyrim's Stamina.
+#: The TES4 actor value of Acrobatics, which lands on Skyrim's JumpingBonus, as Jump does.
 _ACROBATICS = 26
 
 
@@ -36,6 +36,11 @@ def test_an_effect_converts_when_skyrim_or_the_runtime_carries_it():
     assert mw_converts(80, -1)
     assert not mw_converts(83, -1)
     assert mw_converts(83, _ACROBATICS)
+
+
+def test_fortify_acrobatics_raises_what_jump_raises():
+    """Fortify Acrobatics moves the same actor value as the Jump effect, not Stamina."""
+    assert mw_actor_value(83, _ACROBATICS) == mw_actor_value(9, -1)
 
 
 def test_a_scripts_writes_leave_its_own_locals_out():
@@ -134,6 +139,22 @@ def test_the_effect_table_names_each_attribute_variant_and_its_clones():
         magic_variants.reset()
     assert rows == ['Morrowind.esm|05000001=79:7', 'Morrowind.esm|05000002=79:7',
                     'Morrowind.esm|05000003=79:7', 'Morrowind.esm|05000004=42']
+
+
+def test_the_effect_table_lists_jump_and_the_acrobatics_skill_effects():
+    """Jump is 9; Fortify and Drain Acrobatics and their clones are 83:s20 and 21:s20; Fortify Blade is not listed."""
+    magic_variants.reset()
+    try:
+        fortify = f'TES4{effect_editor_id(83)}Acrobatics'
+        for fid, edid in ((0x05000001, fortify), (0x05000002, f'{fortify}FFSelf'),
+                          (0x05000003, f'TES4{effect_editor_id(21)}Acrobatics'),
+                          (0x05000004, f'TES4{effect_editor_id(83)}Blade')):
+            magic_variants._parts[fid] = (edid, b'', b'', b'')
+        rows = teleport_lines(['9=Morrowind.esm|05000009|Jump'], 'Morrowind.esm', 5)
+    finally:
+        magic_variants.reset()
+    assert rows == ['Morrowind.esm|05000009=9', 'Morrowind.esm|05000001=83:s20',
+                    'Morrowind.esm|05000002=83:s20', 'Morrowind.esm|05000003=21:s20']
 
 
 def test_tes4_attribute_variants_are_the_same_runtime_effects():

@@ -15,6 +15,7 @@ See: docs/commentary/asset_convert_creature.md#7c-swimming-implemented-2026-08-2
 """
 
 from asset_convert.havok.behavior_clips import (
+    bow_phase_defs,
     cast_anim_stems,
     swim_blend_plan,
 )
@@ -56,7 +57,7 @@ def _modifier_list(gb, name, modifier_ref):
     return ml
 
 
-def _modifier_generator(gb, name, modifier_ref, generator_ref):
+def modifier_generator(gb, name, modifier_ref, generator_ref):
     """An hkbModifierGenerator applying `modifier_ref` over a generator."""
     mg = gb.add('hkbModifierGenerator')
     mg.param('variableBindingSet', 'null')
@@ -225,7 +226,7 @@ def build_cast(gb, cast_defs, clips, hit_times, state_id):
                                ('bIsActive1', 'bAnimationDriven'),
                                ('bIsActive2', 'bAllowRotation')])
     ml = _modifier_list(gb, 'Spells_ModifierList', iso.ref)
-    mg = _modifier_generator(gb, 'FF_MG', ml.ref, sm.ref)
+    mg = modifier_generator(gb, 'FF_MG', ml.ref, sm.ref)
     state = gb.state(state_id, 'FireForgetState', mg.ref,
                      transitions=[(eid['Spell_Stop'], 0, F_LOCAL),
                                   (eid['Spell_Interrupt'], 0, F_LOCAL),
@@ -252,7 +253,7 @@ def _block_hit_state(gb, blk, ml, hit_id, block_id):
     clip = gb.clip('BlockHit', blk['hit'], False, ta.ref)
     return gb.state(
         hit_id, 'BlockHitState',
-        _modifier_generator(gb, 'BlockHit_MG', ml.ref, clip.ref).ref,
+        modifier_generator(gb, 'BlockHit_MG', ml.ref, clip.ref).ref,
         transitions=[(eid['blockHitStop'], block_id, F_LOCAL),
                      (eid['blockStop'], 0, F_LOCAL)], root=True)
 
@@ -280,13 +281,68 @@ def build_block(gb, clips, state_id):
     guard = gb.clip('Block', blk['idle'], True)
     states = [gb.state(
         block_id, 'BlockState',
-        _modifier_generator(gb, 'Block_MG', ml.ref, guard.ref).ref,
+        modifier_generator(gb, 'Block_MG', ml.ref, guard.ref).ref,
         transitions=trans, root=True)]
     wilds = [(eid['blockStart'], block_id, F_WILD)]
     if hit_id is not None:
         states.append(_block_hit_state(gb, blk, ml, hit_id, block_id))
         wilds.append((eid['blockHitStart'], hit_id, F_WILD))
     return states, wilds
+
+
+# ---------------------------------------------------------------------------
+# Bow
+# ---------------------------------------------------------------------------
+
+def timed_triggers(gb, timed, *end_events):
+    """A clip trigger array: `(time, event)` pairs, then each of `end_events` at the clip's end."""
+    items = [TRIGGER_TMPL.format(time=t, event_id=gb.eid[e], rel='false')
+             for t, e in timed]
+    items += [TRIGGER_TMPL.format(time=0.0, event_id=gb.eid[e], rel='true')
+              for e in end_events]
+    ta = gb.add('hkbClipTriggerArray')
+    ta.param_raw('triggers', '\n'.join(items), numelements=len(items))
+    return ta.ref
+
+
+def build_bow(gb, clips, hit_times, attack_ml, state_id):
+    """BowAttackState: the vanilla Falmer bow chain, entered on the engine's bowAttackStart.
+
+    The draw announces BowDraw, fires arrowAttach and ends on bowDrawn; the
+    drawn pose holds until attackRelease; the release announces BowRelease
+    and fires arrowRelease, which shoots. Leaving the chain sends bowReset,
+    attackStop and arrowDetach, as falmerbehavior's Bow_Attack_State does.
+    """
+    defs = {st: (kf, stem) for st, kf, _p, stem in bow_phase_defs(clips)}
+    if not defs:
+        return [], []
+    eid = gb.eid
+    attach = (hit_times.get('Bow_Draw') or [0.0])[0]
+    release = (hit_times.get('Bow_Release') or [0.0])[0]
+    draw = gb.clip('Bow_Draw', defs['Bow_Draw'][0], False,
+                   timed_triggers(gb, [(attach, 'arrowAttach')], 'bowDrawn'),
+                   anim=defs['Bow_Draw'][1])
+    drawn = gb.clip('Bow_Drawn', defs['Bow_Drawn'][0], True,
+                    anim=defs['Bow_Drawn'][1])
+    shot = gb.clip('Bow_Release', defs['Bow_Release'][0], False,
+                   timed_triggers(gb, [(release, 'arrowRelease')],
+                                   'returnToDefault'),
+                   anim=defs['Bow_Release'][1])
+    states = [gb.state(0, 'Bow_DrawState', draw.ref,
+                       transitions=[(eid['bowDrawn'], 1, F_LOCAL)],
+                       enter_events=['BowDraw']),
+              gb.state(1, 'Bow_DrawnState', drawn.ref),
+              gb.state(2, 'Bow_ReleaseState', shot.ref,
+                       enter_events=['BowRelease'])]
+    wild = gb.trans_array([(eid['attackRelease'], 2, F_WILD)])
+    sm = gb.state_machine('Bow_Behavior', states, start_id=0,
+                          wildcard_ref=wild.ref)
+    mg = modifier_generator(gb, 'Bow_MG', attack_ml.ref, sm.ref)
+    state = gb.state(state_id, 'BowAttackState', mg.ref,
+                     transitions=[(eid['returnToDefault'], 0, F_LOCAL)],
+                     exit_events=['bowReset', 'attackStop', 'arrowDetach'],
+                     root=True)
+    return [state], [(eid['bowAttackStart'], state_id, F_WILD)]
 
 
 # ---------------------------------------------------------------------------
@@ -322,23 +378,21 @@ def begin_cast_modifier(gb, cast_defs):
          'EVENT_MODE_SEND_ON_TRUE')])
 
 
-def swim_state_modifier(gb, movement_types, has_swim_mt):
-    """The EEM pointing iState at the swim MOVT while isSwimming is set.
+def istate_modifier(gb, movement_types):
+    """The EEM pointing iState at the Swim MOVT while isSwimming, then the Magic one while IsCasting.
 
-    iState is for SWIM ONLY — never for pinning a caster.
+    Never at a zero-strafe MOVT: the aim check then waits for a pinned caster to turn along its path.
     See: docs/commentary/asset_convert_creature.md#istate-is-for-swim-only
     """
-    if not has_swim_mt:
-        return None
-    default_mt = swim_mt = None
-    for mt in movement_types:
-        if mt.endswith('Swim'):
-            swim_mt = f'iState_{mt}'
-        elif mt.endswith('Default'):
-            default_mt = f'iState_{mt}'
-    return _expression_modifier(gb, 'SwimiState_EEM', [
-        (f'iState = cond((isSwimming == 1), {swim_mt}, {default_mt})',
-         'EVENT_MODE_SEND_ONCE')])
+    mts = {kind: f'iState_{mt}' for mt in movement_types
+           for kind in ('Default', 'Swim', 'Magic') if mt.endswith(kind)}
+    exprs, current = [], mts.get('Default')
+    if 'Swim' in mts:
+        exprs.append((f'iState = cond((isSwimming == 1), {mts["Swim"]}, {current})', 'EVENT_MODE_SEND_ONCE'))
+        current = 'iState'
+    if 'Magic' in mts:
+        exprs.append((f'iState = cond((IsCasting == 1), {mts["Magic"]}, {current})', 'EVENT_MODE_SEND_ONCE'))
+    return _expression_modifier(gb, 'iState_EEM', exprs) if exprs else None
 
 
 def combat_idle_generator(gb, cast_defs, default_sm):
@@ -353,5 +407,5 @@ def combat_idle_generator(gb, cast_defs, default_sm):
                               [('bIsActive0', 'bMLh_Ready'),
                                ('bIsActive1', 'bMRh_Ready')])
     ml = _modifier_list(gb, 'CombatIdle_ModifierList', iso.ref)
-    return _modifier_generator(gb, 'CombatIdle_MG', ml.ref,
+    return modifier_generator(gb, 'CombatIdle_MG', ml.ref,
                                default_sm.ref).ref

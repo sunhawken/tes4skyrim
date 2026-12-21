@@ -23,6 +23,21 @@ Base Data, Inventory). Its mesh is two links away:
 So the chain passes through a leveled list, which is why the resolver follows
 `Entry[i].FormID` as well as `TPLT.Template`.
 
+## <a id="one-entry-for-every-category"></a>One entry for every category
+
+A leveled list in the chain stands for its FIRST entry, and every category comes from that one actor. FO3
+spawns one entry and takes everything from it, so mixing entries builds a creature that never exists:
+`Fallout3.esm` `LvlWastelandDog` (000C48F0, TemplateFlags 0x3FF) templates onto `EncWastelandDog` (000C48ED),
+whose entries are a dog, a robot-army list, radscorpions, a yao guai and a "tough" list. The dog
+(`CrDogVicious`, TemplateFlags 0) owns no items, and the old breadth-first walk, skipping every actor whose
+array was empty, gave the stub a Protectron's hand and head lasers from two lists down, so the dog race's
+equipment bits named a gun.
+
+So the walk is one path: the first actor that has the data donates it, and an actor that does not itself
+inherit the category owns it even when it is empty, which ends the walk with nothing. An actor that inherits
+a category but authors it anyway (FNV `0014F401` carries its own FULL and MODL with Use Model set) still
+donates what it holds.
+
 ## Why this became a Skyrim giant
 
 `convert_CREA` picks a race in two steps: `get_creature_race(fid)` for a
@@ -120,6 +135,49 @@ The field-to-bit mapping is xEdit's own, read from the `wbActorTemplateUse*`
 visibility predicates each subrecord declares in `wbDefinitionsFNV.pas:6830`
 (NPC_) — that is what the CK hides when a bit is set, so it is exactly the set
 the engine takes from the template.
+
+## <a id="aggro-radius"></a>The aggro radius carries over
+
+**Code:** `actors_falloutnv.aggro_radius`, used by `actor_common.build_aidt`.
+
+FO3/FNV's AI data has an Aggro Radius Behavior flag and one radius: an actor
+with it attacks whoever comes inside, whatever its Aggression. FO3's base
+radroach (`CrRadroach`) is Unaggressive (0) with the flag on and a 256-unit
+radius, which is how radroaches attack the player in FO3. The converter wrote
+Skyrim's flag off and its three radii 0, so Unaggressive creatures never
+started a fight with the player (radroaches in FO3, the same in FNV; reported
+2026-10-01). Skyrim's Aggro Radius Behavior (CK wiki, AI Data Tab) attacks a
+Neutral or Enemy that enters the Attack radius, after a warning in the Warn
+and Warn/Attack radii; the FO3/FNV radius now fills all three, so the actor
+attacks on entry as the source did.
+
+
+Ported from the ThyMrMan fork (`85b0baf0`), with the Assistance fix below.
+
+## <a id="npc-health"></a>NPC hit points follow FO3's formula
+
+**Code:** `actors_falloutnv.npc_health`, used by `npc._pools`; the exporter writes `DATA.BaseHealth` and the attributes (ported from the ThyMrMan fork, `61a502bf`, `85b0baf0`).
+
+FO3/FNV computes an NPC's hit points from its Base Health, Endurance and
+level: `Base Health + Endurance x fAVDNPCHealthEnduranceMult + (Level - 1) x
+fAVDNPCHealthLevelMult`, both settings 5.0 in FO3 and FNV. The player's
+version uses the same shape with 20 and 10 (the wiki's `90 + Endurance x 20
++ Level x 10`, base 100); the NPC level term starting at level 1 follows
+that shape and is not read from the exe. A PC Level Mult NPC takes no level
+term, since Skyrim adds its own. The result goes through the same offset
+solver as TES4's `DATA.Health`
+([health offset](tes5_import_actors.md#health-offset)), and a template's
+Stats category passes `DATA.BaseHealth` along with the rest.
+
+## <a id="assistance"></a>Assistance is already a tier
+
+**Code:** `actors_falloutnv.assistance`, used by `actor_common.build_aidt`.
+
+FO3/FNV stores Assistance in the TES5 enum: helps nobody, helps allies,
+helps friends and allies. The importer derived it from Responsibility as
+for TES4 (helps allies at 30 or more), so most Fallout NPCs helped allies
+whatever they were authored with. Allen and Gloria Mack (both 0) joined the
+security officers' fight with the player in the Atrium (2026-10-01
 
 ## <a id="aggression-is-already-a-tier"></a>Aggression is already a tier
 

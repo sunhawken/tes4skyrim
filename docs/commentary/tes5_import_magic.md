@@ -260,6 +260,15 @@ Two defects surfaced while verifying and were fixed in the same pass:
   copying the ENCH's effect list onto it (SCRL carries its effects directly),
   and `import_main` files each record by the signature its own bytes carry
   rather than by a per-signature `TYPE_MAP` entry.
+
+  <a id="scroll-text"></a>**A scroll's DESC is plain text**
+  (`book_text.plain_text`). The book's text is HTML, and the inventory item
+  card renders none: it drops the angle brackets and quoted values and prints
+  the rest, so Icarian Flight read "DIV ALIGNFONT COLORFROM THE EARTH ... /FONTBR"
+  in game. The words are kept, with tags removed, line breaks as spaces and
+  entities decoded. Every vanilla SCRL's DESC is empty; the card then shows
+  the effect text instead. A BOOK keeps its HTML, which the BookMenu renders
+  (`book_text.fix_book_html`).
 - **`tools/esm/tes5_esm_reader.py` had EFIT Area/Duration swapped**, which made
   every dump of a converted spell look wrong. TES5 EFIT is Magnitude, **Area**,
   **Duration** (xEdit `wbEFIT`); settled by census — all **427 vanilla ALCH
@@ -686,6 +695,40 @@ Measured on the rebuilt Oblivion.esm:
 
 **Dual casting needs nothing extra.** 944 of 950 vanilla effects carry no Dual
 Cast Art. Dual Cast Scale 1.0 and the either-hand `ETYP` were already written.
+
+### <a id="actor-powers-in-hand"></a>An actor's Powers are cast from a hand
+
+**Code:** `tes5_import/record_types/equipment.py` (`hand_spell`, `_ai_cast`), `tes5_import/actors/actor_spells.py`
+
+Oblivion's AI casts Powers (SPIT type 2) and Lesser Powers (type 3) like any
+spell: the ghost's only attacks are the Lesser Powers `LpGhostCurseFatigue`
+(Touch) and `LpGhostFrostDamageTarget` (Target). Skyrim puts the player's
+powers in the Voice slot (26 of 31 vanilla type 2/3 SPELs), but a
+Voice-slotted SPEL is neither a hand spell nor a shout: the AI's voice attacks
+are SHOU records (75 in Skyrim.esm, 485 NPC_ spell-list entries: dragons,
+draugr, the Dwarven Centurion's steam breath) wrapping type-11 spells. Vanilla
+gives a creature a Power in a hand instead: `crSprigganHeal01/02`, type 2,
+LeftHand, on `EncSpriggan` and `EncSprigganMatron`.
+
+So every Power or Lesser Power named by a CREA or NPC_ spell list or a leveled
+spell list becomes `<EditorID>Hand`, an EitherHand copy hashed at site
+`SPEL_HAND` on the EditorID (`_ai_cast` also shapes the touch `<EditorID>Attack`
+copy). The original keeps the Voice slot for the player (birthsign, vampire
+powers). The copy costs 0 with Manual Cost set, as Oblivion never charges for a
+power and vanilla's `crSprigganHeal01` is BaseCost 0. A Lesser Power's copy is
+also a **Spell (type 0)**: measured on the headless instance (2026-12-18, Crypt
+of Rielle, bystanders killed), a ghost holding only its type-3 hand copies never
+cast at 25, 150 or 500 magicka with every magic skill forced to 100, while the
+same ghost given vanilla `IceSpike` (type 0) and Destruction 100 hit the player.
+A Power keeps type 2, its once-a-day limit: the AI casting a hand type-2 spell
+is unproven (the same ghost given `crSprigganHeal01/02` at 6/18 health did not
+heal), but it never cast before either. Ice Spike also needed Destruction 25+
+(the ghost's converted magic skills are 15); the converted effects' Minimum
+Skill is 0, so that gate does not touch these copies. A shout wrapper was not
+used: generated creature graphs have no shout states, and a shout's recovery
+time would slow attacks Oblivion repeats freely. Census of `export/Oblivion.esm`:
+CREA lists name type 2/3 spells 354 times (278 offensive Lesser Powers), NPC_
+lists 441 times; 22 type 2/3 spells sit in LVSPs.
 
 ## <a id="effect-families"></a>Effect families: HasMagicEffect tests a keyword
 
@@ -1224,7 +1267,7 @@ as it does for the teleports.
 <a id="runtime-effects-read-the-active-effect-list"></a>
 ### SwiftSwim, Levitate, SlowFall and Sanctuary
 
-**Code:** `magic_morrowind.py` (`MW_RUNTIME_EFFECTS`, `MW_EFFECT_PERKS`, `register_effect_perks`), `magic.py` (`_morrowind_perk`), `tes_runtime/morrowind/plugin/game_calls_flight.cpp`, `game_calls_sanctuary.cpp`
+**Code:** `magic_morrowind.py` (`MW_RUNTIME_EFFECTS`, `MW_EFFECT_PERKS`, `register_effect_perks`), `magic.py` (`_morrowind_perk`), `tes_runtime/legacy/game_calls_flight.cpp`, `game_calls_sanctuary.cpp`
 
 Levitate and SlowFall are confirmed in game. Sanctuary is untested.
 🛑 **SwiftSwim is NOT confirmed: re-check it.** With 60 points the runtime

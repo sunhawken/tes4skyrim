@@ -32,7 +32,15 @@ from asset_convert.character.skyrim_overrides import (SBP_32_BODY, SBP_33_HANDS,
                                                       SBP_59_RIGHT_HAND)
 from asset_convert.character.wrap_mesh import (block_name, geom_triangles, geom_world,
                                                iter_skinned_geoms, read_nif, weld_groups)
-from asset_convert.sources.skyrim_assets import get_body_nif_bytes
+from asset_convert.nif.sse_nif import NifFormat
+from asset_convert.sources.skyrim_assets import get_asset_bytes, get_body_nif_bytes
+
+#: BSLightingShaderProperty type of vanilla skin shapes (Skin Tint).
+SHADER_TYPE_SKIN_TINT = 5
+
+#: (female, beast race or None) -> stem of vanilla's neck skin for a head-hiding item: the execution hood's.
+HEAD_NECKS = {(female, race): chr(92).join(('clothes', 'executionhood', 'executionhood' + (race or '') + tag))
+              for female, tag in ((False, ''), (True, 'f')) for race in (None, 'khajiit', 'argonian')}
 
 #: Vanilla skin mesh stem -> the kind of file it is split as.
 SPLIT_STEMS = {'malebody': 'body', 'femalebody': 'body', 'malehands': 'hands',
@@ -233,6 +241,19 @@ def write_hand_side(source, target, right: bool) -> bool:
     return True
 
 
+def skin_bytes(name: str):
+    """A vanilla skin mesh's bytes, or None: `name` under character assets, or meshes-relative when it has folders."""
+    if chr(92) in name:
+        return get_asset_bytes(chr(92).join(('meshes', name)))
+    return get_body_nif_bytes(name)
+
+
+def is_skin_shape(shape) -> bool:
+    """Whether a vanilla shape is skin: skin-tinted, never an underwear or cloth shape."""
+    return any(isinstance(p, NifFormat.BSLightingShaderProperty) and p.skyrim_shader_type == SHADER_TYPE_SKIN_TINT
+               for p in getattr(shape, 'bs_properties', ()))
+
+
 def _stem(basename: str) -> str:
     """`<stem>` of `<stem>_<weight>.nif`."""
     head, _, tail = os.path.splitext(basename.lower())[0].rpartition('_')
@@ -244,7 +265,7 @@ def _slotted(basename: str) -> tuple:
 
     A body whose waist field is unavailable keeps its vanilla partitions.
     """
-    raw = get_body_nif_bytes(basename)
+    raw = skin_bytes(basename)
     if raw is None:
         return None, ()
     data = read_nif(raw)
@@ -264,9 +285,9 @@ def slot_shapes(basename: str) -> tuple:
     return _slotted(basename)[1]
 
 
-def _set_vectors(items, values, fields) -> None:
-    """Write (n, len(fields)) values into a pyffi vector array, resizing it unless it is nested."""
-    if hasattr(items, 'update_size'):
+def _set_vectors(items, values, fields, resize: bool = True) -> None:
+    """Write (n, len(fields)) values into a NIF vector array; `resize` False for a nested row."""
+    if resize:
         items.update_size()
     for item, row in zip(items, values.tolist()):
         for f, x in zip(fields, row):
@@ -279,7 +300,7 @@ def _write_arrays(d, arrays: dict, used) -> None:
     _set_vectors(d.vertices, arrays['verts'][used], 'xyz')
     if 'uvs' in arrays:
         d.uv_sets.update_size()
-        _set_vectors(d.uv_sets[0], arrays['uvs'][used], 'uv')
+        _set_vectors(d.uv_sets[0], arrays['uvs'][used], 'uv', resize=False)
     for attr in UNIT_ATTRS:
         if attr in arrays:
             _set_vectors(getattr(d, attr), arrays[attr][used], 'xyz')
@@ -323,7 +344,7 @@ def _write_section(ss: SlotShape, sections) -> bool:
     skin.skin_partition = None
     dismember = hasattr(skin, 'partitions')
     shape.update_skin_partition(maxbonesperpartition=_BONES_PER_PARTITION,
-                                maxbonespervertex=_BONES_PER_VERTEX, stripify=False,
+                                maxbonespervertex=_BONES_PER_VERTEX,
                                 trianglepartmap=ss.parts[keep].tolist() if dismember else None)
     for part in getattr(skin, 'partitions', ()):
         part.part_flag.pf_editor_visible = 1
@@ -374,14 +395,15 @@ def split_mesh_path(stem: str, weight: int, suffix: str) -> str:
     return SLOT_MESH_DIR + chr(92) + f'{stem}{suffix}_{weight}.nif'
 
 
+def write_split_mesh(meshes_root, stem: str, weight: int, suffix: str):
+    """Write one split skin mesh under `meshes_root`; its meshes-relative path, or None if vanilla lacks it."""
+    rel = split_mesh_path(stem, weight, suffix)
+    target = os.path.join(meshes_root, *rel.split(chr(92)))
+    return rel if _write_file(f'{stem}_{weight}.nif', target, SECTIONS[SPLIT_STEMS[stem]][suffix]) else None
+
+
 def write_split_meshes(meshes_root) -> list:
     """Write every split skin mesh under `meshes_root`; the meshes-relative paths written."""
-    written = []
-    for stem, kind in SPLIT_STEMS.items():
-        for weight in WEIGHTS:
-            for suffix, sections in SECTIONS[kind].items():
-                rel = split_mesh_path(stem, weight, suffix)
-                target = os.path.join(meshes_root, *rel.split(chr(92)))
-                if _write_file(f'{stem}_{weight}.nif', target, sections):
-                    written.append(rel)
-    return written
+    written = (write_split_mesh(meshes_root, stem, weight, suffix)
+               for stem, kind in SPLIT_STEMS.items() for weight in WEIGHTS for suffix in SECTIONS[kind])
+    return [rel for rel in written if rel]

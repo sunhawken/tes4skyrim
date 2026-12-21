@@ -31,7 +31,7 @@ _MAX_DEPTH = 8
 #: Inherited with Model/Animation, and read by the creature race builder.
 _MODEL_KEYS = ('Model.MODL', 'Model.MODB', 'Model.MODT', 'HNAM.Hair',
                'LNAM.HairLength', 'ENAM.Eyes', 'HCLR.R', 'HCLR.G', 'HCLR.B',
-               'FGGS', 'FGGA', 'FGTS', 'NIFT.Size')
+               'FGGS', 'FGGA', 'FGTS', 'NIFT.Size', 'PNAM.BodyPartData')
 
 #: Inherited with AI Data; Aggression and Confidence drive the combat tiers.
 _AIDT_KEYS = ('AIDT.Aggression', 'AIDT.Confidence', 'AIDT.EnergyLevel',
@@ -48,7 +48,7 @@ _TRAIT_KEYS = ('RNAM.Race', 'VTCK.Voice', 'CNAM.Class', 'ZNAM.CombatStyle',
 
 #: Inherited with Stats: level, the ACBS scaling band and the DATA attributes.
 _STAT_KEYS = ('ACBS.Level', 'ACBS.CalcMin', 'ACBS.CalcMax', 'ACBS.Fatigue',
-              'ACBS.SpeedMultiplier', 'DATA.Health', 'DATA.AttackDamage',
+              'ACBS.SpeedMultiplier', 'DATA.Health', 'DATA.BaseHealth', 'DATA.AttackDamage',
               'DATA.Strength', 'DATA.Perception', 'DATA.Endurance',
               'DATA.Charisma', 'DATA.Intelligence', 'DATA.Agility',
               'DATA.Luck')
@@ -74,8 +74,8 @@ _ARRAY_CATEGORIES = (
 )
 
 
-#: Highest legal TES5 tier: wbAggressionEnum is 0-3, wbConfidenceEnum 0-4.
-_MAX_AGGRESSION, _MAX_CONFIDENCE = 3, 4
+#: Highest legal TES5 tier: wbAggressionEnum is 0-3, wbConfidenceEnum 0-4, wbAssistanceEnum 0-2.
+_MAX_AGGRESSION, _MAX_CONFIDENCE, _MAX_ASSISTANCE = 3, 4, 2
 
 
 def aidt_tiers(rec: dict) -> tuple:
@@ -85,6 +85,42 @@ def aidt_tiers(rec: dict) -> tuple:
     """
     return (min(get_int(rec, 'AIDT.Aggression'), _MAX_AGGRESSION),
             min(get_int(rec, 'AIDT.Confidence'), _MAX_CONFIDENCE))
+
+
+def assistance(rec: dict) -> int:
+    """FO3/FNV Assistance (helps nobody, allies, friends and allies), the TES5 enum.
+
+    See: docs/commentary/tes5_import_falloutnv_actors.md#assistance
+    """
+    return max(0, min(get_int(rec, 'AIDT.Assistance'), _MAX_ASSISTANCE))
+
+
+def aggro_radius(rec: dict) -> tuple:
+    """(Aggro Radius Behavior, radius) for TES5 AIDT, one radius for all three.
+
+    See: docs/commentary/tes5_import_falloutnv_actors.md#aggro-radius
+    """
+    if not get_int(rec, 'AIDT.AggroRadiusBehavior'):
+        return 0, 0
+    return 1, max(get_int(rec, 'AIDT.AggroRadius'), 0)
+
+
+#: FO3/FNV fAVDNPCHealthEnduranceMult and fAVDNPCHealthLevelMult (both games: 5.0).
+_HEALTH_PER_ENDURANCE = 5
+_HEALTH_PER_LEVEL = 5
+
+#: ACBS PC Level Mult: Level is then a multiplier of the player's.
+_PC_LEVEL_MULT = 0x80
+
+
+def npc_health(rec: dict) -> int:
+    """A FO3/FNV NPC's hit points: Base Health + Endurance x 5 + (Level - 1) x 5.
+
+    See: docs/commentary/tes5_import_falloutnv_actors.md#npc-health
+    """
+    level = 1 if get_int(rec, 'ACBS.Flags') & _PC_LEVEL_MULT else get_int(rec, 'ACBS.Level', 1)
+    return (get_int(rec, 'DATA.BaseHealth', 50) + get_int(rec, 'DATA.Endurance') * _HEALTH_PER_ENDURANCE
+            + max(level - 1, 0) * _HEALTH_PER_LEVEL)
 
 
 #: Types a TPLT chain can pass through. FO3/FNV has LVLN as well as LVLC.
@@ -103,41 +139,27 @@ def _index_actors(by_type: dict, master_export: dict) -> dict:
     return index
 
 
-def _chain(rec: dict, index: dict):
-    """Every actor down this record's template chain, nearest first.
+def _donor(rec: dict, index: dict, bit: int, owns) -> dict:
+    """The actor ``rec`` takes category ``bit`` from, or None.
 
-    A leveled-list link resolves through its entries, which is how FNV points
-    a stub at an actor: stub -> LVLC/LVLN -> CREA/NPC_. ``rec`` is not yielded.
+    One path down the template chain: a leveled list stands for its FIRST entry,
+    the same one for every category, so a stub never mixes two creatures. The
+    first actor that ``owns`` the data donates it; an actor that does not itself
+    inherit ``bit`` owns that category even empty, and the walk ends there.
+
+    See: docs/commentary/tes5_import_falloutnv_actors.md#one-entry-for-every-category
     """
-    seen = set()
-    queue = [(rec, 0)]
-    while queue:
-        node, depth = queue.pop(0)
-        fid = get_formid(node, 'FormID')
-        if depth > _MAX_DEPTH or fid in seen:
-            continue
-        seen.add(fid)
-        if node is not rec:
-            yield node
-        nxt = [get_formid(node, 'TPLT.Template')]
-        nxt += [get_formid(node, f'Entry[{i}].FormID')
-                for i in range(get_int(node, 'EntryCount', 0))]
-        queue += [(index[f], depth + 1) for f in nxt if f and f in index]
-
-
-def _first_owning(rec: dict, index: dict, key: str) -> dict:
-    """The nearest actor down the chain that owns ``key``, or None."""
-    for node in _chain(rec, index):
-        if get_str(node, key):
-            return node
-    return None
-
-
-def _first_owning_array(rec: dict, index: dict, count_key: str) -> dict:
-    """The nearest actor down the chain with a non-empty ``count_key``."""
-    for node in _chain(rec, index):
-        if get_int(node, count_key, 0) > 0:
-            return node
+    node = rec
+    for _depth in range(_MAX_DEPTH):
+        if node is not rec and get_str(node, 'Signature') in ('CREA', 'NPC_'):
+            if owns(node):
+                return node
+            if not get_int(node, 'ACBS.TemplateFlags') & bit:
+                return None
+        nxt = get_formid(node, 'TPLT.Template') or get_formid(node, 'Entry[0].FormID')
+        if nxt not in index:
+            return None
+        node = index[nxt]
     return None
 
 
@@ -173,7 +195,7 @@ def _flatten_one(rec: dict, index: dict) -> bool:
     for bit, keys in _CATEGORIES:
         if not flags & bit or get_str(rec, keys[0]):
             continue
-        donor = _first_owning(rec, index, keys[0])
+        donor = _donor(rec, index, bit, lambda n, k=keys[0]: get_str(n, k))
         if donor is None:
             continue
         for key in keys:
@@ -186,7 +208,7 @@ def _flatten_one(rec: dict, index: dict) -> bool:
     for bit, count_key, templates in _ARRAY_CATEGORIES:
         if not flags & bit or get_int(rec, count_key, 0) > 0:
             continue
-        donor = _first_owning_array(rec, index, count_key)
+        donor = _donor(rec, index, bit, lambda n, k=count_key: get_int(n, k, 0) > 0)
         if donor is not None and _copy_array(rec, donor, count_key, templates):
             filled = True
     return filled

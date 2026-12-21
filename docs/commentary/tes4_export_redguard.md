@@ -1,0 +1,1077 @@
+# Redguard export
+
+**Code:** `tes4_export/redguard_media.py`, `tes4_export/redguard_formats.py`,
+`tes4_export/redguard_model.py`, `tes4_export/redguard_scene.py`,
+`tes4_export/redguard_library.py`, `tes4_export/redguard_nif.py`,
+`tes4_export/export_redguard.py`, `tools/redguard/rg_dump.py`,
+`tests/test_redguard_readers.py`
+
+The first piece of [Redguard support](../plans/redguard_support.md): Redguard's
+file formats, read in Python. The readers are ported from TamrielMerge
+(`references/TamrielMerge/src/TamrielMerge.Cli/Redguard/`, author's permission
+for any use), close to line for line, because the format knowledge is the hard
+part. Nothing here writes records yet.
+
+Measured 2026-12-14 on the US CD release, read straight from the install
+disc's image:
+
+| What | Count |
+|---|---|
+| WORLD.INI maps / distinct scenes | 29 / 26 |
+| Models embedded in .ROB archives, loaded | 4,667 / 4,667 (+1,203 segments naming a loose .3DC) |
+| Loose .3D/.3DC models, loaded | 199 / 199 |
+| Texture banks, loaded | 411 / 418 (see [formats](#formats)) |
+| Statics / objects / markers / lights / ropes / flats over all scenes | 4,154 / 3,132 / 213 / 1,441 / 29 / 956 |
+| Placed models (statics + objects with a model) that resolve | 5,699 / 5,699 |
+
+## <a id="media"></a>Where the files come from
+
+`open_redguard(path)` accepts the installed game's folder (or its `Redguard`
+subfolder), the install disc's `.cue` or `.bin`, or a bare `DATA1.CAB`.
+Readers only call `read('maps/ISLAND.RGM')`; lookups are case-insensitive.
+
+The CD release keeps the whole install (504 MB, 1,666 files; 1,664 distinct
+paths: `rg.pif` and `rg3dfx.pif` appear twice) in an InstallShield 5 cabinet,
+`DATA1.CAB`, on disc 1. The disc image is MODE1/2352: 2,352-byte raw sectors
+whose 2,048 data bytes start after a 16-byte header, holding ISO 9660 (primary
+volume descriptor at sector 16). `RawTrack` maps logical bytes to raw sectors
+and `Cabinet` reads the member table in place, so nothing is extracted. Member
+data is raw deflate in chunks, each prefixed by a u16 size.
+
+The cabinet's file table lies beyond the size the header gives for the
+descriptor (0xD26 bytes, while the table starts at descriptor + 0xD26 and runs
+10 KB further). The descriptor's own file-table offset and size (+0x0C, +0x14)
+are what bound the read.
+
+Checked: `ENGLISH.RTX` read from the image in place (1.3 s) has the same MD5 as
+a copy inflated whole by a separate one-off extractor.
+
+## <a id="formats"></a>Containers
+
+- **ROB** (`load_rob`): "OARC", count at 8, then 80-byte segment headers (name
+  at 4, type at 12, data size at 0x4C). Type 512 names a loose `<name>.3DC`
+  instead of embedding a model.
+- **Palettes** (`.COL`): 8-byte header, 256 RGB triplets. One texture bank is
+  drawn through each map's own palette (WORLD.INI `world_palette`).
+- **Texture banks** (`3dart\TEXTURE.###`): u16 count, then 20-byte entries
+  from 0x1B (representative color index, record offset, band end). Images in a
+  256-wide band have rows 256 bytes apart. Index 0 is transparent. The seven
+  banks that do not parse, the same ones TamrielMerge rejects, are not image
+  banks of this layout:
+  - 000 and 001, "Solid Colors A/B" (faces under bank 2 are flat palette
+    colors, never images);
+  - 071, 077, 079, 387 and 388, effect sprites (fireball, blood, spark, dragon
+    hit, mushroom spores).
+- **WLD** (`load_world`): a 1,184-byte header, then four 128 x 128 quarters, each
+  holding a height map and a tile map. A height is `HEIGHT_TABLE[byte & 0x7F]`.
+  A tile is TEXTURE.302 image `byte & 0x3F`, turned by its top two bits.
+  **Row 0 is the north edge**: grid (gx, gz) is Skyrim
+  (256·gx − 32768, 32768 − 256·gz) (`grid_point_to_skyrim`, as TamrielMerge's
+  terrain builder places it). Drawing rows south-up put the island's town
+  over open water; north-up, every street grid lands on its plateau.
+- **WORLD.INI** (`load_world_ini`): `world_<key>[id]` lines grouped by map id;
+  several ids may share one scene. `start_world=0` is START.RGM, the opening at
+  sea.
+
+## <a id="models"></a>Models
+
+`load_model` handles v2.6/v2.7 (u16 texture field: bank = value >> 7, below 2
+a flat color = low byte; vertex references are byte offsets / 12) and v4.0/v5.0
+(u32 texture field: 0x0FFF in the top 12 bits = flat color, else a BCD-like
+TEXBSI number, decoded with C#'s unsigned wrap-around kept). Vertices are
+3 x i32 / 256 in Redguard's axes (x east, y down, z north).
+
+A multi-frame v2.x model is read the way the software renderer reads it
+([Redguard Preservation: 3DC](https://michidk.github.io/redguard-preservation/formats/models/3dc.html)).
+The header's vertex offset (0x30) is zeroed by the engine at load and is never
+used for these files. With the `.3DC` variant marker (0x2C = 1), 0x14 points at a
+24-byte animation header: directory offset, flags (bit 0 = compressed),
+reference frame, and the delta shift in its last byte. Each directory record
+(12 bytes compressed, 16 uncompressed) gives a frame's vertex offset.
+Uncompressed frames are full i32 positions. Compressed frames are the reference
+frame plus i16 deltas shifted left, frame 0 included. Without the marker
+(`menu.rob`'s pages), 0x14 points straight at 16-byte full-precision frame
+records. The first frame is the model's geometry, and the rest go to `frames`.
+
+The old reader took "end of faces + the animation header's field 08" as frame 0.
+That field is a per-face data offset, so the guess held for most files and broke
+on 28 (measured 2026-12-17). Four were millions of units across: `efcta001`,
+`ogrea001`/`002` and `roboa001`, all uncompressed (flag 0x4012). The rest drew a
+wrong or shredded pose, among them `bmana001`, `flaga01`, `verma001`, `vr_door`
+and `dr_spike`. `efcta001` alone, 7.4 million units wide, took away N'Gasta's
+tower's whole navmesh. Now all 4,866 models in `3dart` read, 151 with frames.
+The `fxart/` (3dfx) v4.0 copies are no reference: each holds one pose, frame 0 for
+`efcta001` and frame 1 for `ogrea001`.
+
+UVs, from TamrielMerge's measurements:
+
+- The first three corners' stored values are a running delta. Later corners
+  follow the affine plane of the first three (the renderer's rule), not their
+  stored values.
+- When the first three corners lie in a line, the plane is taken from corner
+  0, the farther of corners 1 and 2, and corner 3, whose stored value is
+  absolute (`_uv_from_fourth`).
+- `unwrap` is for faces whose second or third corner is stored whole textures
+  away (drawn as a smear of stripes). The mesh writer calls it once it knows
+  the texture's size.
+
+## <a id="scenes"></a>Scenes
+
+`load_scene` reads an .RGM's tagged sections (big-endian lengths) until "END ":
+
+| Section | Record size | Read |
+|---|---|---|
+| MPSO statics | 66 | model (12 chars), i24 position, 3 x 3 Q4.28 matrix stored **column-major** |
+| MPOB objects | 66 | script (9), model (9), kind (1 actor/prop, 2 sound, 3 effect, 4 torch/lamp, 6 local light), static flag, i24 position, Euler angles in 2048ths of a turn, light fields |
+| MPMK markers | 12 + 1 | all positions first, then a type byte each |
+| MPSL lights | 42 | only those with an active channel map; signed color strengths (negative channels darken) |
+| MPRP ropes | 80 | top, link count, hanging model, link model |
+| MPSF flats | 24 | position and bank/image |
+
+Rotations are 3 x 3 matrices for row vectors (p' = p·M), the convention the C#
+source composes them in. MPOB is Rz(−roll)·Rx(−pitch)·Ry(−yaw) with
+System.Numerics' rotation matrices. `skyrim_matrix` re-expresses one in
+Skyrim's axes; a point maps as (x − 32768, z − 32768, −y).
+
+The actor script sections (RAHD, RASC, RAST, RASB, RAVA, RALC, RAAT) are kept
+in `Scene.sections` for the script reader, not parsed yet.
+
+## <a id="library"></a>Library
+
+`RedguardLibrary` caches parsed archives, models, palettes, banks and scenes
+for a run. A scene's model name resolves as Redguard does: the scene's own
+`3dart\<scene>.ROB` segment (embedded, or naming a loose `.3DC`), else a loose
+`.3D`/`.3DC`. `scene_palette` gives the palette of the scene's first map id.
+
+## <a id="dump-tool"></a>Dump tool
+
+`tools/redguard/rg_dump.py --source <src>` with `stats` (the table above),
+`scene <NAME>`, `map <WORLD> --out png`, and `model <SCENE> <MODEL> --out png`.
+The `map` command draws a heightmap shaded by height in its tiles' average
+colors, with statics in white and objects in red. The `model` command draws a
+flat-shaded side, front and top view in Skyrim axes, each face in its image's
+average color through the scene's palette. Pictures from the first run:
+TAVINT (the Draggin Tale's shell: half-timbered walls, stairs, roof), TV_BAR
+(upright, mugs on top), SEAGA001 (beak forward, wings up), and ISLAND with
+every placement on its land.
+
+## <a id="nif-writer"></a>Models as NIFs
+
+`redguard_nif.model_nif` writes a model's first frame as a Morrowind-version
+(4.0.0.2) NIF, so the meshes stage converts it like any Morrowind mesh
+(collision from the render geometry, shaders). Ported from TamrielMerge's
+RgMeshConverter.cs and RgArt.cs, without their upscaling and generated normal
+maps:
+
+- one NiTriShape per texture; polygons fanned, winding kept;
+- normals smoothed across edges under 45 degrees, as Redguard's Gouraud shading;
+- UVs are face texel coordinates over the image size; solid-color faces sample
+  a 4 x 4 swatch (`textures\solid\rrggbb.dds`);
+- every shape two-sided (NiStencilProperty draw mode 3), as Redguard drew
+  single-sided planks, cloth and leaves from both sides;
+- see-through images (palette index 0) alpha-tested at 128; their transparent
+  pixels take the nearest visible color first, so filtering keeps edges clean;
+- textures are `textures\<palette>\<bank>_<image>.dds`: the same image
+  differs by the scene's palette.
+
+<a id="one-copy"></a>**One copy of what draws alike.** A model is drawn
+through the palette of every scene that places it, and doors, items and
+statics often share a shape, so the export once wrote 1,923 NIFs and 2,711
+textures (measured 2026-12-17). Only copies that would draw identically are
+merged; now it writes 1,743 NIFs and 2,190 textures:
+
+- `TextureWriter` writes an identical DDS once; a later palette's image points
+  at the first file. It compares the encoded DDS, what ships: two images 1
+  color step apart in a few pixels can compress to the same bytes.
+- `model_nif` gives every NIF fixed node names (`RGModel`, `RGShape<n>`), so
+  models that draw alike are byte-identical, and `RedguardExport.write_mesh`
+  (used by statics, doors, items and weapons) writes identical bytes once,
+  keeping the first path. That drops 180 NIFs: 141 palette copies (the palm
+  trees in ISLAND, REDCAVE and SUNSET), 30 item meshes that repeat a static,
+  4 door slabs and 5 scene models under another name. Door slabs carry only a
+  collision box fitted to their door, so most differ.
+
+The first path written wins, so a shared model's folder is not predictable
+from its scene (the palms live in `redcave\`); the visual overhaul finds
+paths by model name ([paths](assets_redguard_visual_overhaul.md#paths)).
+
+A copy whose texture differs by a single pixel stays separate. The palettes
+are mostly the same 16-shade ramps with a few swapped (color slots 1-15 are
+the area's own ramp: sky blue on the island, sepia in the catacombs). Some
+differences are an area's color grade, others restyle a material (the
+Sunset, Catacomb and Palace rugs), and nothing authored says which; 12 mesh
+pairs (palace fittings, Catacomb vs Palace) differ in one pixel.
+
+## <a id="export"></a>Records
+
+`export_redguard.run_redguard_export` reads `redguardSource` in
+`conversion_config.json` (install folder or install disc) and writes the
+`Redguard.esm` export with `Source=Redguard`. Generated NIFs and textures go to
+`export/Redguard.esm/_generated/`, which the asset stages serve above any source
+and which the export clears first.
+
+- **Cells:** one interior cell per scene that no WORLD.INI map gives terrain
+  (21 of 26 scenes), `RG<scene>`. XCLL ambient, directional and fog take the
+  lowest map id's `ambientrgb`, `sunrgb` and `fogrgb`.
+- <a id="interior-origin"></a>**Interior origin:** Skyrim, loading an interior,
+  moves every reference with a model standing 30,000 units or more from the
+  origin on x or y to where the player arrives. Redguard's small buildings keep
+  the island's coordinates (the Draggin Tale at about -30,700, -30,500), so all
+  27 of the tavern's statics landed on one seat's spot in game (measured
+  2026-12-14, the same finding as TamrielMerge's CentreInteriors). Each indoor
+  scene is moved so the middle of its placements is at the origin (a whole
+  multiple of 256; placements over 20,000 from the median are parked and left
+  out of the middle), and anything still past 28,000 is held there.
+- **Placement:** `to_skyrim_point`; rotation via `skyrim_matrix` and
+  `skyrim_angles` (TamrielMerge's SkyrimRotation.Angles: Skyrim turns a
+  reference by v * RotZ(-z) * RotY(-y) * RotX(-x)).
+- <a id="lights"></a>**Lights** (`adding_light`, TamrielMerge's `PlaceSigned`):
+  MPSL lights and MPOB kind-6 local lights. Redguard's channels are signed: a
+  negative channel subtracts light. Only the positive part becomes a LIGH:
+  colors rounded to steps of 32, radius 2/3 of the authored range, clamped to
+  256–1024 and rounded to 64. Redguard's lights are weak and reach far (ISLAND:
+  519 lights, many `(255, 121, -255)` at 1,300–5,600 units). Skyrim's lights
+  are bright to their edge, so placing them at full range, with a Negative-flag
+  (0x4) LIGH for the negative part, turned every exterior near one saturated
+  orange: the adding part glowed and the subtracting part removed all blue.
+  None of Skyrim.esm's lights uses the Negative flag. A light that only darkens
+  places nothing. Torches and lamps (kind 4) author no color; they wait for the
+  script phase.
+- **FormIDs:** `derive_unique` over authored keys (`cell:<scene>`,
+  `stat:<palette>:<model>`, `<scene>:mpso:<index>`...).
+
+## <a id="worlds"></a>Worlds
+
+**Code:** `tes4_export/redguard_world.py`
+
+A scene that WORLD.INI gives a `.WLD` (ISLAND, EXTPALAC, NECRISLE, START, HIDEINT)
+becomes a worldspace `RG<scene>` with SkyrimClimate, sea level 0 and default land
+height -2048. Its terrain is 16 x 16 cells: the WLD's 256 x 256 grid of 256-unit
+squares at Skyrim's 128-unit vertex spacing, heights interpolated between grid
+points. Placements keep Redguard's coordinates (`to_skyrim_point`, no centering)
+and go into the cell they stand in.
+
+Ported from TamrielMerge's BuildTerrain:
+
+- Redguard's water is flat ground drawn as water. A grid point whose four squares
+  are all water tiles (0, 5, 30, 31) becomes the sea floor at -420, the map's rim
+  always; a point 80 or more over the sea stays land only beside water up on the
+  land (a water square whose four corners all stand 80 or higher).
+- Under a big model standing on the water (StoodOnWater: docks, posts, the
+  observatory's foot) the land keeps Redguard's height, held at -24 or lower,
+  as a shoal just under the water.
+- Heights are rounded to whole VHGT steps (8 units) before the deltas are
+  taken (`encode_vhgt`). Rounded against the previous unrounded height, the
+  error piled up along each row, and every cell starts again from its own
+  corner, so neighbors disagreed on their shared edge: 11,716 of 79,200 edge
+  vertices, up to 11 steps (88 units), seen in game as jagged cracks and holes
+  along cell borders (2026-12-14).
+- Each ground tile is an LTEX whose texture is bank 302's picture through the
+  scene's palette.
+
+### <a id="ground-blending"></a>Ground blending
+
+**Code:** `tes4_export/redguard_ground.py` (TamrielMerge's RgTileMix and the
+ground part of BuildTerrain)
+
+Redguard's land is one 64 x 64 picture a square, and where two grounds meet the
+square's picture is the meeting itself, turned by the texture byte's top two
+bits. Laid as an LTEX such a picture repeats as stripes and triangles, so:
+
+- Each picture is read at its four corners (a quarter-wide patch each). A
+  picture whose corners lie within 30 (of 255) of each other in colour is plain
+  ground; every corner of every other picture becomes the plain ground nearest
+  it in colour.
+- How the turn bits and the picture rows map to the world is not known, so the
+  laying is fitted: of the six turn/mirror modes times rows north or south, the
+  one under which the four squares round a grid point most often agree.
+- A vertex's grounds are its grid points' corner grounds, weighted by nearness;
+  the water tiles fold into tile 0.
+- A quadrant holds six textures. Dropping a crowded quadrant's least ground
+  from that quadrant alone showed another ground along the shared line, so it
+  is taken out of the vertices themselves: a mixed vertex shares it among its
+  other grounds, a vertex of it alone takes the kept ground nearest in colour
+  (on the quadrant's edge, one the neighbor quadrants hold too). Passes repeat
+  until no quadrant holds more than six; after 30 passes a quadrant gives up
+  the world's rarest ground instead, so the passes end.
+- Layers: the quadrant's widest ground is BASE; the rest are ALPHA at each
+  vertex's share, the base taking what they leave (the game adds layers).
+
+Not ported yet: the world stretch (RgWarp), inland water surfaces and their
+cut beds.
+
+## <a id="scripts"></a>Scripts
+
+**Code:** `tes4_export/redguard_soup.py` (TamrielMerge's RgScript.cs),
+`redguard_script.py` (SOUP386.DEF's tables, ENGLISH.RTX, text casing)
+
+Each actor's compiled SOUP program (RAHD record, RASC bytes, RAST/RASB strings,
+RAVA variables, RALC locations, RAAT attributes) is read into a statement tree:
+calls (task, multitask, function; on itself or another object), ifs with their
+conditions and blocks, assignments with their formulas, and jumps (goto, end,
+gosub, pause) to addresses relative to the actor's script. Every call is also
+listed with its constant arguments (`Call`), which doors and people read.
+<a id="script-units"></a>Script coordinates are 256ths of a world unit: moves
+(`MoveByAxis`), distances (`PlayerDistance`), `SetObjectLocation` and RALC's
+location offsets alike. RALC was read as whole units until 2026-12-15, which
+sent every `MoveToLocation` 256 times too far: the ISLAND boatman sailed
+600,000 units off the map at the start (his `RGFlagatshoals` starts at 1) and
+could never be paid. Divided, all 58 placed locations lie within 3,500 units
+of their objects. RALC's z is north as the position fields' is (and as
+`SetObjectLocation` takes it): it was negated until 2026-12-16, which mirrored
+every location north-south through its object, so ISLAND's `BOATSTAR` berthed
+at (4048, 1012), open sea 5,000 units south of the docks, instead of
+(4048, 6016) among them.
+HIDEOUT.RGM was compiled against an older function table; a DEBUG call of id
+239 with one argument gives it away, and its ids are shifted (`old_table`).
+
+ENGLISH.RTX holds every line by a 4-character tag; 3,933 of its 4,866 entries
+carry their recording (8- or 16-bit mono PCM, its rate in the entry's audio
+header), written out as a WAV per voiced response (`wav_bytes`).
+
+### <a id="papyrus"></a>As Papyrus
+
+**Code:** `tes4_export/redguard_papyrus.py` (TamrielMerge's RgPapyrus.cs),
+`redguard_scripts.py` (RgScripts.cs's translation half), the engine in
+`tes4_export/redguard_engine/` (TamrielMerge's `TMRg*.psc`).
+
+Each program becomes a script extending `TMRgSoup`, the SOUP engine in
+Papyrus. SOUP jumps anywhere and waits on tasks, so the statement tree is
+flattened and cut into blocks wherever code is jumped to or waits; each block
+is a function naming the block after it, and `Dispatch(b)` finds a block by
+binary search. Every SOUP function maps to the engine's `S_` function of the
+same name; lines, Cyrus's log, map changes, named objects and menus are
+resolved by the exporter (`SceneContext`). The code reached only from Cyrus
+being lined up to talk is the converted dialogue's and is counted, not run.
+
+Programs whose translation comes out the same for the same object are one
+script (`TMRg<first scene>_<actor>`). Measured on the US release
+(2026-12-15): 1,632 programs in 26 scenes as 904 scripts, 43,742 statements:
+22,819 native, 2,761 approximated, 17,992 held by the dialogue, 170 with no
+Skyrim counterpart. The sources and the engine go to the export's
+`papyrus/` folder, which the scripts stage ships as written
+([export Papyrus](script_convert.md#export-papyrus)); all 904 and the six
+engine scripts compile.
+
+<a id="opening-motion"></a>**Moves and turns** go through TES4Polyfill as converted Oblivion scripts' do: a
+non-actor's timed move or turn is `TES4Polyfill.GlideAxis` per axis, the carrier's glides kept in one array pair
+until the last one's time is up, so a move and a turn started together, even by its two threads (ISLAND's
+`BOATSTAR` sails 1,200 units while turning), are one `TranslateTo`; two separate ones cancelled each other. A
+pair made afresh each run of a thread let the turn and the sail override each other: the ship stopped at 153.25
+degrees instead of 180 and spun at its berth; sharing the pair, it docks at 180 and stays (2026-12-16). `RotateToAxis` sets one angle and `RotateByAxis` adds to it
+(engine/SOUP.html), Redguard's x, y, z on Skyrim's X, Z, Y (2048ths, turned the other way;
+`TES4Polyfill.GetAngle`). TamrielMerge's version multiplied the start orientation by the turn, so every rock of
+the docked ship (`RotateToAxis(2, Â±2)`) swung its heading back to where it was placed. Exact only while one of an
+object's three angles is non-zero: measured against the placement conversion, a 0.35-degree roll on the ship's
+turned heading is off by 0.006, a 300/300 pitch and roll by 1.59 (rotation matrix entries).
+
+<a id="cyrus-lines"></a>**Lines.** A person's line is their topic, said by them through `TES4Polyfill.SayLine`,
+as a converted Oblivion poll's timed `Say` is; a line a cutscene script says on another object (`On(Obj(k))`,
+START's `SCENEST` for Brennan) is that object's. The export marks each line topic `ScriptSaid=1`, so
+`scan_say_topic_fids` gives its INFOs the `LineBegan`/`LineEnded` fragments SayLine waits on. A bare `Say`
+dropped a line asked for while another was still playing: Brennan's 1005 and 1006 never sounded (2026-12-16);
+through SayLine all six opening lines play. Cyrus's lines are the
+voice NPC `RGCYRUS`'s topics (a Redguard man, never placed), each said through the import's talking activator at
+the carrier whose script says it, in Cyrus's head (`SpeakAs` sites, `TES4Polyfill.SpeakAsLineNoWait`), as
+Oblivion's announcer is.
+
+The engine ships with edits to TamrielMerge's. The first two: camera shots do nothing (the user's decision,
+2026-12-15; TamrielMerge placed Skyrim's free camera through its own SKSE plugin; a pan keeps only its time), and the
+end of the game no longer calls TamrielMerge's `TMStoryOrder`.
+
+<a id="no-acting"></a>**Nothing moves the player's view or plays an animation** (the user's decision, 2026-12-16).
+Skyrim has no counterpart to Redguard's animation groups, so the engine has no `PushAnimation`, `PlayAnimation`,
+`HandItem` or idle lists: those calls translate to `S_None()`, and a frame wait (`WaitAnimFrame`) keeps only its time
+(frame / 12.14 s). The player is never turned or placed for an action: `PlayerFaceObj`, `PlayerLineUp`,
+`PlayerPickupLineUp` and `PlayerParallelLineUp` do nothing, a teleport (`MovePlayerAboveMe`) keeps
+the player's heading, and Redguard's `SetPos` of Cyrus moves him at once, as Redguard did (TamrielMerge flew him
+there in third person: the wind shrines' "flight"). NPCs still turn (`FacePlayer`).
+
+<a id="talker-hold"></a>A third edit holds a talker's script while it is in
+dialogue with the player (`TMRgSoup.OnUpdate`). Redguard ran a conversation
+inside the speaker's own script, so its other code stood still meanwhile; here
+Skyrim's dialogue holds the conversation and the script kept running. Brother
+Nidal's loop turns him to Cyrus (`FacePlayer`, `SetAngle`) every second while
+Cyrus is within 196 units, and each turn closed the conversation at once:
+measured 2026-12-15 on the kept game, a conversation opened from 450 units
+away stayed open with his script at block 52, one opened beside him never
+held as the script went 52 to 54 (the `0200_nidal` case failed "no
+conversation is open" until the hold).
+
+<a id="shared-steps"></a>**Shared steps.** Redguard ran its scripts one after another each frame, so
+`flag = flag + 1` in two scripts always counted twice. Here each script runs on its own Papyrus thread, and a read
+then a write loses the other script's step: on 2026-12-15 START's two pirates died together, each set
+`DEADPIRATES` from 0 to 1, and `SCENEST` (waiting for 2) never played Brennan's scene or brought Cyrus to the
+docks (`0000_opening` failed). A flag or shared variable stepping itself (`x = x + d`, `x = x - d`, `x++`,
+`x--`) becomes one `ModFlag` / `G<i>.Mod`. `GlobalVariable.Mod` itself is a read and a write
+(`Value += afHowMuch`), not locked: three guards killed together still lost a step (rg-12), so `ModFlag` goes
+through `TMRgState.StepFlag` ([the lockout](#lockout)).
+
+<a id="tick-rate"></a>**Tick rate.** Redguard ran every script each frame.
+TamrielMerge ticked every carrier within 1,024 units four times a second, and
+a loop waiting a frame (`EndTo`, 0.01 s) came round every 0.05 s. A fifth edit
+(`TMRgSoup.OnUpdate`) separates a timed task from a poll. A task (a lever's
+0.4 s wait, a 0.8 s turn) runs when it falls due. A loop going round again (a
+jump back to its own block or an earlier one, or a Retry; `polled0`/`polled1`)
+waits the poll interval: 1 s within 1,024 units, 2 s to 3,072, 4 s beyond,
+5 s out of range. A sixth edit reads flags without calling `RG`
+(`TMRgSoup.Flag`, `SetFlag`): every call into the one `TMRgState` quest waits
+its turn behind every other script's, and the programs read flags at 2,746
+places. Measured 2026-12-15 in DRINT (336 carriers) at `DR_LVRD1`: the pull came
+11-14 s after activation, with suspended-stack warnings and stack dumps in the
+Papyrus log (one tick spent 3 s in `RG` calls). After both edits it comes at
+about 4.6 s with no warnings. The program's own times put it near 2.7 s; the
+rest is the pull's own tick (a sound through `RG`, the turn's matrix math)
+taking 1.2 s. The movement quest hears jumps as an event
+([movement](#movement)) instead of polling ten times a second.
+
+### <a id="script-attachment"></a>Attachment
+
+**Code:** `tes4_export/redguard_attach.py` (RgScripts.cs's attachment half).
+
+Every object whose program calls or assigns anything gets a carrier: a person
+their own reference, a prop with a model its reference (its STAT swapped for
+an activator of the same model, named by the first `ACTIVATE` label its
+script tests: "Pull lever" names it "Lever"), anything else a persistent
+XMarker where it stood. A carrier whose script does nothing Skyrim can (only
+control flow, or only what has no counterpart) carries none. The script and
+its properties are written as `Papyrus.Script` and `Papyrus.Prop[i]` keys,
+which the import turns into VMAD (`object_scripts.authored_vmad`); a
+`Skyrim:<hex>` value names a Skyrim.esm form. Objects a script names (`Objects`), its light and the places it sends Cyrus become persistent.
+<a id="object-names"></a>A script names an object by its RANM name (`shrine2`, `rope_05`, `lift`), which RAHD gives
+each actor at byte 25 as an offset into RANM; it is often not its script name (`SHRINE02`). Matching script names only
+(TamrielMerge's way) left 38 of the 113 names that resolve unresolved, in 9 scenes: SHRINE01 then sent Cyrus to the
+world's corner (-32768, -32768), the caverns' gears, locks and teleports and the palace lift acted on nothing
+(measured 2026-12-16, `redguard_soup.Program.label`).
+
+The scripts share the start-game-enabled quest `RGScripts` (`TMRgState`):
+`RGFlags` (every flag's global, by SOUP386.DEF index), `RGItems` (by ITEM.INI
+index), `RGLines` (a person's line as a topic of the dialogue quest they say,
+with its voice; Cyrus's and other objects' recordings as 2D sounds), `RGShells`, the menu globals and
+Skyrim's spells for fireballs, dragon breath and sparks. Measured 2026-12-15:
+2,938 carriers (1,476 props, 1,264 markers, 196 people, 2 doors), 141 of them
+idle; 1,275 lines; 22 sync groups.
+
+### <a id="script-menus"></a>Script menus
+
+**Code:** `tes4_export/redguard_menus.py` (TamrielMerge's MenuPages, UseMenu).
+
+A menu built outside a conversation (`menuNew`, `menuAddItem`, `menuProc`:
+a door that answers, a choice) becomes message boxes of nine buttons per
+nine items, each button shown while its `RGMenuShow<n>` global is 1 (a
+GetGlobalValue condition on the button, carried by the MESG import); a page
+with items after it has a tenth button, "More...", shown by `RGMenuShow9`.
+`TMRgSoup.S_menuProc` sets the globals for the items `menuAddItem` added and
+turns the pages. A carrier's `Menus` holds every menu's pages in order and
+`MenuStarts` where each starts. Identical pages are made once.
+
+A script that compares the selected item with several (`UseItems`) asks
+"Use which item?" (`UseMenu`) on activation: a button per item, shown while
+the player has it (GetItemCount > 0; the sword, item 45, always), then
+"Nothing".
+
+### <a id="sound-effects"></a>Sound effects
+
+**Code:** `tes4_export/redguard_sounds.py` (TamrielMerge's RgSfx, BuildSounds).
+
+`sound/MAIN.SFX` holds every effect: `FXHD`, then `FXDT` with 27-byte headers
+(type, 16-bit flag, rate, base volume at 0x0C, loop byte at 0x0D, length at
+0x16) each before its PCM. Each effect a script names becomes a mono WAV under
+`sound\fx\rg\sfx\` and a 2D SOUN at its own volume (the `FlatSound(n, 0, 0)`
+entry, by index in `RGSounds`). Each other way a script plays one (`Sound`
+and `AmbientSound` placed in the world, `FlatSound` at another volume or rate)
+gets its own SOUN after them: a placed sound's volume offset becomes its
+distance attenuation (Redguard's radius 2304, divisor 3640), a rate offset a
+resampled WAV. `SoundKeys` (as `TMRgState.SoundKey` makes them),
+`SoundRates`, `SoundSeconds`, `SoundReach` and `SoundLoops` find a variant;
+`EffectSeconds` and `EffectLoops` time the base entries.
+
+### <a id="use-items"></a>Use items
+
+An item with its own use script (ITEM.INI `use_script` other than `INOUSE`)
+is a potion. Most carry, as their one effect, `TMRgUseItem` (`Effect[0].Papyrus.*`,
+written by the import as its own scripted MGEF). Drinking it gives the item
+back and places a shell activator carrying the converted use script beside
+the player; that script decides whether the item is used up (`DropItem`), as
+Redguard's did. The program is taken from ISLAND first, else the first scene
+that has it.
+
+Redguard's use scripts IHEALTH, IIRONSK and ISTRENTH only change Cyrus's health, armor or strength, so those
+three items carry Skyrim's own effect (`redguard_attach.STANDARD_USES`): the Health Potion restores 15 (IHEALTH:
++15 of 100), the Potion of Ironskin is Shield 50 (ArmorFFSelf0) and the Strength Potion Fortify Blade 100
+(AlchFortifyOneHanded), each for 89 s (the script sets COMMON's countdown to 90, one step per 12 ticks, holding armor
+50 or strength 100). Measured 2026-12-16: a Health Potion took health from 45.96 to 61.14 at once.
+
+### <a id="screen-pictures"></a>Screen pictures
+
+**Code:** `tes4_export/redguard_pictures.py` (TamrielMerge's BuildPictures,
+ReadGxa).
+
+`ViewGXA` draws a .GXA image over the game (the observatory telescope's star
+maps, the mages' mirror). A .GXA is GXlib's chunks: `BPAL` a 6-bit VGA
+palette, `BBMP` frames with an 18-byte header (width at 2, height at 4) then
+8-bit pixels; the first frame is the picture. Each becomes a DDS under
+`textures\menus\rg\pictures\` and a note (`RGPictures`, by the scripts'
+picture number) whose page is the image; `TMRgState.ShowPicture` places it
+and opens it. TamrielMerge's timed overlay menu (`rgpicture.swf`) is not
+built, so the page always opens (`PicturePaths` stays empty).
+
+### <a id="script-lights"></a>Script lights
+
+A script that calls `Light(radius, intensity)` with constants on an object
+without a light of its own (fireflies, the observatory's consoles, the
+laser) gets one, as TamrielMerge places it: off at the object
+(initially disabled, persistent, its `MyLight`), color FFD090, the first
+call's radius (64 to 2048), fade |intensity|/56 (0.25 to 2.5), flickering
+when the script calls `LightFlicker`. `Light()` enables it, `LightOff`
+disables it. A negative intensity only darkens and gets none.
+
+### <a id="movement"></a>Movement: ropes
+
+**Code:** `tes4_export/redguard_movement.py` (ropes: TamrielMerge's
+RgEngine.cs), engine `TMRgMove` (quest `RGMovement`, also `RGScripts`'
+`Mover`) and `TMRgRope`, LegacyRuntime's Redguard part
+(`tes_runtime/legacy/redguard_rope.cpp`); `tools/live/attack_button.py` presses
+keys for testing.
+
+Redguard's Cyrus swung on ropes; Skyrim's player can't, so that is played by
+script without animation.
+
+<a id="no-ledges"></a>**Ledges are not climbed** (removed 2026-12-18, the
+user's decision). Redguard's Cyrus caught any ledge he jumped at and pulled
+himself up; the conversion carried the player up by script onto markers at
+every model edge with ground 72-240 below (9,297 of them), with no animation.
+Where a ledge is the only way on, a player uses a climbing mod such as
+SkyParkour; the conversion recommends one and adds no climbing of its own.
+Known places: the step past the catacombs' door B (210 above the Great Hall,
+case `0710_center_door`).
+
+Each rope (MPRP) is its link model stacked downwards from its top (at most
+200 links), a static without collision (`<palette>
+ope_<link>_<links>.nif`
+with an empty RootCollisionNode): Cyrus passes through a rope and takes hold
+of it. A rope nothing hangs from (27 of 29) is an activator (`TMRgRope`,
+`RopeLength`) that adds itself to `TMRgMove`'s list while its cell is attached
+(OnCellAttach/OnLoad, out on OnCellDetach/OnUnload); a loaded save sends
+neither, so `TMRgMove` also gathers the ropes of the player's cell whenever it
+changes (SKSE `Cell.GetNthRef`, activators; rg-74). Every listed rope is
+tested, never only the nearest: a rope's origin is its top, so under the
+catacombs' rope 1 (top z 726) rope 2's top (z 232) was nearer and rope 1 was
+never tried (rg-73). Each rope's top and length are read once, when listed:
+reading them at every check cost native calls per rope that outlasted a
+jump's 1 s catch window (rg-97).
+Activate within 80 of a rope's
+line, between its top and end, or a jump whose path carries the hands that
+near, takes hold; the jump's path is checked between two 0.1 s polls, so a
+fast fall past a rope is not missed. Activate again lets go; Jump leaps off.
+UESP (Redguard:First Time Players): "To start swinging, alternate pressing the
+left and right arrow keys. The more you swing, the farther you can jump. ...
+The up and down arrow keys move you up and down the rope".
+
+The runtime part (mod events `RGRopeGrab` "x|y|z|length", `RGRopeLetGo` with
+the leap's height) makes the rope a pendulum under Skyrim's gravity. Each
+physics step (the flight hooks on bhkCharacterStateInAir and OnGround) the
+player's controller gets the velocity that brings the hands to the hold point,
+so collision stays Skyrim's. Forward and back climb, alternating strafe
+presses pump, and the swing turns toward the player's facing. A player
+collision holds 16 units short of the point stops the swing where it hit; one
+moved 400 off (a script) is let go, and `TMRgMove`'s 2 s update then
+drops its own hold by the same 400 (it used the rope's length, so a player
+moved 468 off rope 1 stayed "held" there and his next Jump let go of nothing,
+rg-165). A load drops the runtime's hold (`RevertRopes`), so `TMRgMove` lets go
+when the Loading Menu closes: a save taken on a rope loaded with it held only
+in Papyrus. Letting go keeps the swing's velocity. A leap adds Skyrim's
+jump take-off, sqrt(2 g h) upward with h = `fJumpHeightMin` times the player's
+scale, as bhkCharacterStateJumping (`0xf022b0`) adds it to the velocity and
+the JumpUp handler sets h. Measured in RGCATACOMB: pumped on rope 6 at 203
+below its top, a leap at 0.62 rad and 345 units/s caught rope 7, 487 below
+its top. Redguard's rope constants are not in its data, so these are ours:
+hands 120 above the feet, climbing 100 units/s, 0.5 rad/s per pump, widest
+swing 1.4 rad, loss 0.1 per second, turning 1.5 rad/s, shortest hold 40.
+
+<a id="rope-let-go"></a>Letting go must send the controller into the air.
+bhkCharacterStateInAir (1.6.1170 `0xf01f40`) lands a body that has been
+airborne a while without falling (fall distance `0xe9eec0` = fall start minus
+z): it wants OnGround and sets `+0x31e`, which makes OnGround skip its no-ground
+ray (`0xf025a0`) until the body moves away. The rope sets the fall start each
+step, so at a swing's slow points the engine landed the player in mid-air, and
+let go there, the player hovered in OnGround, sinking 11 units/s with no
+sideways speed. The let-go clears `+0x31e` and wants InAir (`+0x21c` = 2), as
+OnGround's no-ground ray does (`0xf027e6`). In the air, Skyrim's air step pulls
+the horizontal velocity to the movement input (calculateMovement, `0xf3d670`,
+gain from `+0x230`); Skyrim's own jump momentum comes from the animation. So
+the swing's horizontal velocity is given again each step until the landing, while it is faster than Skyrim's own air movement: from a still rope, a jump with Forward held carries the player forward as Skyrim's air step does (UESP: at the top of the cell's rope "hold the up arrow key and jump into the hallway"; given the swing's 0, Cyrus dropped back down the hole, rg-63). A jump at a rope is caught at the top of its rise (Skyrim's `fJumpHeightMin`) when it starts, as the 0.1 s checks after it missed the top at test speed (rg-50).
+These fields are the same on AE 1.6.1170 and 1.7.104, SE 1.5.97 and VR 1.4.15.
+The opening scene (START) gets no ropes.
+
+<a id="touch"></a>**Touching an object** (`S_PlayerCollide`, `S_PlayerCollideStatic`: the traps' claws, blades and
+hooks, the guild's swing door) is within half its widest side plus 40 across, and its height span (its bound's height
+either side of its origin) overlapping the player's body. Redguard tests the model itself: the catacombs' CTBLADE1
+claws (`cc#44clw.nif`, 184 long and 2 thick) sweep at the rune platform's ring and hit a player on it, never one on
+the rune's raised center 78 above, whom a distance-only test killed (rg-98).
+
+### <a id="new-game"></a>New game
+
+**Code:** `tes4_export/redguard_attach.py` (`write_start`), engine
+`TMRgStart`; the selector is TESGameSelect
+([Redguard start](tesgameselect.md#redguard)).
+
+WORLD.INI's `start_world`/`start_marker` (map 0, START, marker 0) is where
+Redguard puts Cyrus: a persistent heading marker there, `RGStartMarker`. The
+quest `RGStart` (not start-game enabled) gives the starting inventory when
+started: ITEM.INI's `start_item_list` (1, 2, 4, 18: the sabre, 52 gold, 5
+health potions, Tobias's letter), each at its `player_total` and at least one,
+and equips `default_weapon_item` (the sabre). Before 2026-12-15 only items with
+a `player_total` were given, so Cyrus started without his sabre. The
+opening is START's own translated scripts (the pirates boarding Brennan's
+boat, his talk, Vandar's boat, `LoadWorld(1, 1, 256)` to the docks).
+TamrielMerge's scripted opening (`TMRgOpening`) rests on its own ship model in
+place of Redguard's boats and is not ported.
+
+### <a id="law"></a>Law
+
+Stros M'Kai keeps no bounty, arrest or jail, so nothing maps to Skyrim's crime system. The law is the guards' own
+scripts (20 `GUARD*` programs): a guard near enough and facing Cyrus while his weapon is drawn (`IsHoldingWeapon`) or
+flag 1 is set waits, checks again and attacks (`beginCombat`); he stands down only when flag 3 is set (`endCombat`).
+TamrielMerge's `TMRgLaw` (quest `RGLaw`), which attacked on its own rules and stood guards down when the sword was
+sheathed, was removed 2026-12-16.
+
+## <a id="doors"></a>Doors
+
+**Code:** `tes4_export/redguard_doors.py` (TamrielMerge's BuildDoors)
+
+Redguard has no door records. A way between maps is a script object, with no
+model, whose script tests the player's approach (`ACTIVATE` or
+`PlayerDistance`) and then calls `LoadWorld(map, marker, facing)`. The four
+that call it with no such test (START's `SCENEST`, `CATACOMB`'s `SCENE2` and
+`SCENE9`, `MGUILD`'s `SCENE4`) are cutscenes moving Cyrus: their LoadWorld moves
+the player (`S_LoadWorld`). As a door, START's left Cyrus at sea as the boats
+went away, and he drowned; the door the player
+sees is a separate static of the scene. Each such call becomes Skyrim's
+AutoLoadDoorMinUse01 (`000180D8`, loads when walked into, as Redguard's trigger
+did) where the object stands, persistent, with an XTEL to the destination
+scene's marker (8 over it). The player arrives facing away from the door they
+come out of (from that door's object to the marker). Redguard's `facing`
+argument agrees with that only for 0 and 1024: measured over the 2026-12-14
+export's linked doors, 512 (the Draggin Tale, which faced the player into a
+wall), 1712 and 1724 point elsewhere, so it is used only where the marker sits
+within 32 units of that door or there is no way back. A call whose map
+is a script variable (interiors leading back out) goes to the scene with most
+triggers into this one; a named character's own scripted-map change is not a
+door. The XTEL names the trigger in the destination leading back whose arrival
+lies nearest; a way in with none gets a hidden, key-locked partner 64 under its
+arrival. Each world has a persistent cell for the doors to live in.
+
+A trigger whose script waits for the use key (`ACTIVATE("$tag")`, its ENGLISH.RTX
+text such as "ENTER THE DRAGGIN TALE") is a door the player opens, not walks
+into. Redguard paints that door into the building model: a door picture between
+two narrow jamb faces, the trigger a few units off its plane. Its DOOR
+(`RGDoor<name>`, FULL the label without its verb) gets its own model,
+`meshes/redguard/<scene>_<actor>.nif`: one layer-15 phantom box (the death
+pile's, `creature_mesh.phantom_node`; the crosshair picks it, nothing collides)
+spanning exactly that door's rectangle and 10 units thick each side, turned into
+the door's plane. Written Oblivion-version, converted by the meshes stage
+(`--mesh-subdirs redguard` rebuilds only these).
+
+The door's faces (`redguard_door_faces.find_door`) are the vertical face nearest
+the trigger (within 64 of its plane, the trigger inside its extent), grown over
+the touching coplanar faces with the same picture. Every one of the 71 labelled
+triggers was drawn and checked by eye (`temp/redguard_load_doors/door_sheet.py`);
+the 11 the search gets wrong (a trigger in the open, a door on the other side of
+a wall, a double door) name their model and face indices in `DOOR_FACES`.
+A trigger object with a model of its own (the catacomb knocker KNOCKERS,
+HIDEINT's journal lock XJOURNAL) becomes a DOOR on that model instead.
+
+`NOT_DOORS` is never placed: Brennan, Saban, Yaeli's alias YAELIISL, GUARDTN1 and
+the BOATMAN send the player on by talk (dialogue), and BRENDOOR, Brennan's ship
+door on the island, exists only while a script docks the ship there. Their calls
+still count when choosing a scripted map's destination, so the ship's exit
+EXTBREN still leads to the island. Their own `LoadWorld` stays in their scripts
+(`door_actors` is the one rule both the door export and the translator use):
+until 2026-12-15 the translator turned it into `S_None` as if a door did it,
+so no conversation or fare ever moved the player (the boatman took no one to
+N'Gasta's isle). A conversation route that reaches a `LoadWorld` ends in
+`player.MoveTo RGPlace<map>_<marker>`, the marker the script's own call uses:
+Brennan's "Lead the way", the palace gate guard's "Then he's never going to
+see this amulet again" (into RGPALACE) and Saban's route (9 INFOs).
+`S_LoadWorld` stops any translation of the player first: a translation holds
+him where it took him, and the opening's last LoadWorld, after its
+`PlayerFaceObj` slide, intermittently left Cyrus on Brennan's boat (2 of 4
+new games). A trigger without a label (cave mouths, the
+Dwarven ruin passages, START) stays an automatic load door, as Redguard walked
+the player through. 2026-12-14 export: 74 doors (60 fitted, 2 own model, 12
+automatic); 69 linked both ways, 5 one-way.
+
+In game (Draggin Tale exit, 2026-12-14): the prompt shows on the door and its
+frame edge, never on the wall beside or above it.
+
+### <a id="cell-names"></a>Cell names
+
+An interior's name (its FULL, shown on doors leading in) is the place its door
+labels name: "ENTER THE DRAGGIN TALE" on a way in, "EXIT J'FFER'S" on a way out.
+The most common way-in name wins ("J'ffer's Books" over the way out's
+"J'ffer's"), then the way-out name; triggers that are not doors count too
+(BRENDOOR's "ENTER SHIP'S HULL"). A scene no label names keeps its file name in title case (Caverns, also a
+dialogue topic; Vile, Clavicus Vile's realm).
+`title_case` keeps the letter after an apostrophe lower ("J'ffer's") except in
+`APOSTROPHE_CAPS` (M'Kai, N'Gasta), which the upper-case text cannot tell apart.
+
+## <a id="navmesh"></a>Navmesh
+
+**Code:** `tes5_import/navmesh/phase.py` (`SEED_WITHOUT_PATHGRIDS`), `tes5_import/pipeline_records.py`
+
+Redguard has no pathgrids, and the navmesh stage skips a plugin with none, so
+no Redguard cell had a navmesh and every NPC stood frozen (J'ffer in RGJFFERS
+never moved). Redguard.esm is listed in `SEED_WITHOUT_PATHGRIDS`, which runs
+the existing pathgrid-less seeding: each interior floods from its doors' spawn
+points and landings (`door_seeds`) and grows a disc around every placed actor
+(`spawn_nodes`, Morrowind's rule: J'ffer stands behind his counter, where no
+flood from a door reaches); each world's land cells grow outward from the door
+landings in them (#seeded-cells in tes5_import_navmesh.md).
+
+The seeded pathgrids live in the navmesh build's copy of `by_type`
+(`without_marker_doors` returns a new dict); a plugin that had none got a new
+PGRD list there that the cell writer never saw, so every NAVM was built and
+then dropped. The import now carries that list back.
+
+2026-12-15 import: all 21 interiors and the worlds' seeded land cells, 162 NAVM
+records, 2058 portals, 66 doors on a navmesh triangle. In game J'ffer walks
+from his counter to the shop's far aisle.
+
+Writing door-arrival pathgrids from the export instead was measured worse:
+exterior cells with a pathgrid of lone points built no mesh at all, and
+interior-only pathgrids bound 45 doors instead of 64 (an authored pathgrid is
+never given door seeds).
+
+### <a id="projectile-programs"></a>A shot is its projectile's program
+
+`shootPlayer(name, x, y, speed)` names a program of the scene; Redguard creates the
+projectile running it, and that program decides what a hit does (`projectileAI` flies it,
+the blocks after it are the hit). PALACE's Dram shoots `loadball` once Richton's audience
+sets flag 224: its program locks Cyrus out, waits 12 ticks and calls `LoadWorld(2, 1, 0)`,
+which is how Cyrus wakes in the catacombs (UESP: "Dram will knock you unconscious"). Its
+other shot, `dramball`, kills (`adjustHealth(-1000, 1)` on the player). Census of every
+scene: `shootPlayer` names a program the scene has in PALACE, JAILINT (`dramball`,
+`loadball`) and NECRTOWR (`ngasball`); `shoot` aims at a position (CATACOMB's `dragball`,
+`fireball`) and IFLASK's `ngasball` has no program in 25 scenes.
+
+A `shootPlayer` whose program exists becomes `S_OpenShell` of it: the program runs on its
+own at the player, landing at once (no flight). Before 2026-12-17 every shot cast a
+firebolt and nothing else, so the audience never left the palace. `shoot` and a shot with
+no program still cast the firebolt.
+
+A shell acts on the player (`ActsOnPlayer`: its `Who` comes home to the player), so the
+`KillMe` that ends a program would have acted on the player, who is never killed: the
+loadball shell lived on and its loop called `LoadWorld` again every round, snapping Cyrus
+back to where he woke (rg-39/40: mid-talk with the catacomb prisoner). `KillMe` in a shell
+whose `Who` is the player ends the shell (20 shells call it: projectiles and use items).
+Separately, `PlayerDistance` of an object in another place is the largest Int: `GetDistance`
+there is 3.4e38, whose 256ths cast to Int came out negative, "near".
+
+### <a id="lockout"></a>The lockout is a switch; a flag's step is one at a time
+
+`lockoutPlayer(1)` takes Cyrus's controls, `lockoutPlayer(0)` gives them back, however
+many scripts locked: N'Gasta locks him out when showing himself at the gate and again for
+the talk, and lets go once (`NECRISLE`'s `NGASTA` blocks 3, 31, 1030). Counted (as
+TamrielMerge did), one lock outlived the talk and the gate guard's conversation closed the
+moment it opened (rg-13); Redguard's player walks back to the boat. A map change also lets
+go (`MapChanged`).
+
+`ModFlag` steps a flag through `TMRgState.StepFlag`, one script at a time:
+`GlobalVariable.Mod` is a read and a write, and the palace's three guards, killed in one
+moment, each added to the old value (`RGFlagPALACEGUARDSDEAD` 2 with all three scripts past
+their count, rg-12).
+
+### <a id="engine-clock"></a>The engine's clock runs on across a reload
+
+Every timer of the engine (a task's due time, the activation hold-off, a line's end, the
+torch) is a deadline in `TMRgState.Now()` seconds, saved with the game. Skyrim's
+`GetCurrentRealTime` starts again at each launch: after a relaunch a saved deadline
+(ActivateHold 2726 s) refused every activation for 45 minutes (rg-26). `Now()` is real time
+plus `clockBase`; the quest's one-second tick (`ClockTick`) adds the drop when real time
+goes back between two ticks, which only a relaunch does. Checking in every `Now()` call
+raced (a thread reading the time just before another stored it saw it go back) and ran the
+clock 45 times too fast (rg-27). `Game.GetRealHoursPassed` (saved with the character) is no
+help: it did not move with the paced test game.
+
+The offset is the global `RGClockBase`; each script reads the time itself (`Now()` in
+`TMRgSoup` and `TMRgMove`: real time plus the global's value). As a call into `TMRgState`,
+every script's every step waited behind every other's on the one quest script: the VM dumped
+its suspended stacks every 2-3 s through a whole run (124 times, 23,294 of the stacks in
+`Now()`), and the catacomb prisoner's conversation fell behind its test (rg-34).
+
+### <a id="one-faction"></a>Redguard's actors never fight each other
+
+Redguard's combat has one target: `beginCombat` and every attack aim at Cyrus. In Skyrim,
+the creature kinds stand on vanilla actors that are Aggressive, and an Aggressive actor
+attacks a neutral one: the catacomb rats (EncSkeever) fought the dying prisoner as Cyrus
+woke, and one of them died, often the prisoner, so his key was never given (measured
+2026-12-17: prisoner 50 -> 10 health in 2 s with the player 800 away). Skyrim's
+CreatureFaction does not stop it (no relation to itself; tried in game, he still fought).
+
+Every Redguard person and kind is in `RGActors`, a faction that is a Friend to itself
+(TES5 reaction 3, the export's `Relation[0].Reaction`): a kind's shell keeps its own faction
+list instead of its template's (`template_npc`, Use Factions cleared when the export lists
+factions). Cyrus is not in it, so the Aggressive kinds still attack him. Not Ally: Skyrim
+actors help their allies (Assistance "helps allies", from Responsibility 50), and with an
+allied faction the prisoner joined the catacomb guard's fight against Cyrus (rg-20).
+
+Redguard has no disposition and no persuasion: the import makes neither
+TES4DispositionFaction nor the "Persuasion" topic for it (as it skips Oblivion's confidence
+records), and lists no actor for the runtime to persuade. With them, activating the
+catacomb prisoner opened a Skyrim Dialogue Menu holding only "Persuasion", which paused the
+game before his script saw the activation (rg-24).
+
+### <a id="walk-maps"></a>Walk maps are the pathgrid
+
+**Code:** `tes4_export/redguard_scene.py` (`_read_walk_maps`), `tes4_export/redguard_pathgrid.py`
+
+Redguard does have authored pathgrids: an RGM's WDNM section holds the scene's
+walk node maps, which SOUP386.DEF's "node map negotiation" functions
+(`MoveNodeMarker`, `Wander`, `err_not_on_node_map`) walk actors along. The layout
+is UESP's (Redguard Mod:RGM File Format): a u32 map count, then per map a u32
+length, the node count twice, a center (3 x i32) and a radius, then per node a
+u32 length, X (u16), Y (s16, down), Z (u16) in scene space, an unknown byte, a
+route count and (target u16, cost u16) routes. Measured over PALACE, CATACOMB,
+TAVERN, ISLAND, NECRISLE, DRINT and MGUILD, every one of 86,063 routes costs
+exactly the straight distance between its nodes, so a route is an authored
+straight walk link. The export writes each scene's maps as PGRD records (points,
+and the routes as edges), split by cell in the worlds as Morrowind's are, so the
+navmesh grows under the standard pathgrid rules.
+
+A map links every pair of nodes in sight, so its routes cross whole rooms
+(RGPALACE: 361 nodes, 1,500 routes, median 596 units, 1.15 M in all, against
+Oblivion's largest pathgrid at 943 points, median 138, 0.31 M). The corridor
+generator's time follows edge length: RGPALACE took 16.9 s against that
+Oblivion cell's 2.8 s, and the whole import ran past 25 minutes. The export
+keeps only the routes no authored detour replaces (`neighbor_routes`): a -> b
+goes when some node c has routes a -> c and c -> b both shorter than a -> b.
+That is the relative neighborhood graph over the authored routes; it keeps the
+shortest route out of every node, so each map's connected parts are exactly the
+authored ones (PALACE 18, CATACOMB 32, DRINT 17, ISLAND 5, NECRISLE 2, all
+unchanged). Routes kept: PALACE 1,500 -> 374, CATACOMB 3,549 -> 784, DRINT
+3,282 -> 581, ISLAND 18,823 -> 1,870, NECRISLE 15,326 -> 835.
+
+The user's crash in RGJFFERS (`SkyrimSE+0x7D4C4B`, with and without navmesh) is
+the crosshair resting on J'ffer's counter book: a zero-normal triangle in its
+collision, see
+[float32-collinear triangles](asset_convert_collision.md#float32-collinear-triangles).
+
+<a id="hidden-objects"></a>**A hidden object does not collide, so a prop its script removes is a navmesh
+Obstacle.**
+
+**Code:** `redguard_attach.removed_objects`, `_activator`; `tes5_import/base/obstacles.is_obstacle` (`RemovesItself`).
+
+Redguard builds collision candidates from each object's current presentation
+record, and `HideMe` clears that record
+([Redguard Preservation, engine](https://michidk.github.io/redguard-preservation/print.html),
+"HideMe and ShowMe", "Live and transient collision candidates"). In Skyrim,
+`S_HideMe` disables the reference, which removes its collision too. The navmesh,
+though, is baked from every enabled placement. So a prop that hides itself was
+carved in as a wall where Redguard leaves open floor. `NGASDEAD`, the energy
+column at the top of N'Gasta's tower, hides itself on its first step and nothing
+shows it again.
+
+`attr_collide` (1) is set only on NPCs and creatures. Attribute 55 is a real
+prop-collision switch: an object is a collision candidate only while it is 0. It
+starts at 1 on about 100 objects (pickups, levers, locks, dials, runes, pipes,
+waterfalls), but that is separate work (see the worklog's Open list), and
+`NGASDEAD`'s is 0. What leaves a hidden prop out is the scripts: an object that a
+`HideMe` acts on and no `ShowMe` does (scripts only
+ever hide or show their own object) gets an activator of its own carrying
+`RemovesItself=1`. That is the same disable-only contract as a TES4 base's
+removing SCPT ([obstacles](tes5_import_navmesh.md#scripted-blockers-are-obstacles)):
+the navmesh is generated without the object, and the base gets Skyrim's Obstacle
+flag, so the engine cuts the navmesh under it while it stands. A prop that is
+also shown again keeps its baked collision, as TES4's raised buildings do. Real
+effects (`AddFlatEffect`, `AddLightEffect`, the water and lava splashes) are drawn
+only and get no collision.
+
+## <a id="people"></a>People
+
+**Code:** `tes4_export/redguard_actors.py`, `tes4_export/redguard_people.json`,
+`tes4_export/redguard_weapons.py`; faces in `tes5_import/actors/npc_face_morrowind.py`
+
+Redguard's people are actors (MPOB kind 1, no model of their own) whose
+script's RAHD record names their body: offset 41 is the byte offset into RAAN,
+the actor's animation model list, whose first entry is its body (COYLE →
+`coyla001.3d`). RAAT holds 256 attribute bytes per actor, in SOUP386.DEF's
+`attr_*` order: `attr_health` (3), `attr_weapon` (23, an ITEM.INI index),
+`attr_woman`, `attr_attack_skill`, `attr_defense_skill`.
+
+### <a id="creatures"></a>Creatures
+
+Redguard's monsters have no Skyrim counterpart built from their own models
+yet, so each kind stands on the Skyrim.esm actor TamrielMerge chose
+(`creatures` in `redguard_actors.json`: goblin on a Falmer, ogre on a giant,
+troll, skeleton, zombie on a draugr, rat on a skeever, the Dwarven golem and
+automaton on a centurion and a sphere, the realm's guardians on a dremora,
+Barbas on a dog, Clavicus Vile on a male Breton child). TamrielMerge names
+some by EditorID prefix; the first match in Skyrim.esm is taken, as it does.
+A kind is one NPC_ (`RG<prefix>Kind`) with `Template=Skyrim:<id>`, which the
+import writes as a template shell (`leveled_actors.template_npc`) inheriting
+everything but its name and flags (Base Data); a peaceful kind keeps its own
+unaggressive AI data. Every script of the kind is placed on it, carrying its
+own script on its reference. A creature that talks (Barbas, Clavicus Vile)
+has its template's voice type, which no recording is filed under (the
+recordings go by race folder), so its lines show as subtitles only.
+
+<a id="doubles"></a>**Doubles.** A person often appears in a cutscene under a script of its own: START's
+`SBRENNAN` and `SVANDAR`, the palace's `DRAM11A` and `RICHTONP`, BRENNANS's `BRENNANF`. Each such script contains
+the person's own and its actor wears the person's body (RAAN): `SBRENNAN` and ISLAND's `BRENNAN` are both
+`THUGA001`, `SVANDAR` and HIDEINT's `VANDAR` both `VANDA001` (`person_doubles`; the bottle `ROLLOTB` is not
+Rollo's body and stays a prop). A double is another reference of the person's NPC, carrying the double's script.
+Until 2026-12-15 they were props of their body model, so the opening's Brennan stood as an untextured
+`thuga001` activator and his lines went to notifications.
+
+An actor the people table does not place (no person entry, no kind or
+creature prefix) is a prop of its own RAAN body model (its first frame), so its
+script moves, shows and hides it and the player can activate it. There are 346
+such objects in 47 scripts: the boatman (BMANA001), Dram and Richton in the
+palace and catacomb cutscenes, the catacomb dragon, N'Gasta's statue, cave
+traps and spears, bats, tentacles, flags and seagulls (SEALOW). Before
+2026-12-15 only the seagulls were drawn (TamrielMerge's AnimalModels, by
+script prefix); the rest were invisible markers, so the boatman could not be
+paid.
+
+## <a id="weapons"></a>Weapons
+
+**Code:** `tes4_export/redguard_weapons.py`, `redguard_actors.json` `weapons`
+
+ITEM.INI's 8 type-1 items are weapons, each with a hand model
+(`hand_object_file`) and a hilt-only sheathed model; no scabbard exists, so the
+bare blade hangs at the hip (approved). The hand models are rigid `.3D` in
+ISLAND.ROB, 56-75 units with the origin at the guard and the blade along
+Redguard's up axis; `weapon_frame` turns them (a proper rotation) so the blade
+runs along +Y and the guard across X, Morrowind/Oblivion's weapon frame, and
+`MorrowindWeaponType` (1 long blade, 8 two-handed axe) gives the meshes stage
+the sheath node ([Morrowind weapons](asset_convert_armor.md#morrowind-weapons)).
+
+Redguard authors no per-weapon damage, weight or value: COMBAT.INI damage is
+per attack move of each fighter, and each actor's `attr_attack_*` picks its
+moves. Its wielders' standard swings order the weapons (skeletons 5 < Cyrus,
+Richton, guards and goblins 10 < Dram 20 < the ogre 25); each takes the
+vanilla Skyrim.esm tier at 8/10 of that, capped at the vanilla range (user:
+"well balanced for Skyrim"):
+
+| Item | Wielders | Skyrim tier (damage / weight / value) |
+|---|---|---|
+| 1 Sabre (CYSWD1) | Cyrus's start item, Richton | SteelSword 8 / 10 / 45 |
+| 7 guards' sabre (GSWORD1A) | guards, thugs, pirates, Brennan, Vandar, Yaeli, Urik, Kotaro, Rollo | SteelSword |
+| 13 Soul Sword (ATORSWRD) | Saban gives it late | EbonySword 13 / 15 / 720 (a unique's tier; Redguard gives Cyrus's moves) |
+| 70 skeletons' sword (GSWORD1A) | skeletons | 4, IronSword weight and value |
+| 75 fire sabre (FIRESWOR) | no script uses it | SteelSword |
+| 76 goblins' sword (GSWORD) | goblins | SteelSword |
+| 77 ogre's axe (OGAX0000) | the ogre | DwarvenBattleaxe 20 / 23 / 300, two-handed |
+| 78 Dram's sword (DRMSWRD1) | Dram | DaedricSword 14 / 16 / 1250 (16 capped) |
+
+Every weapon is playable, so a fallen NPC's sword is loot (user, 2026-12-15).
+They were Non-Playable (DNAM 0x80) before, since the player never holds an
+NPC's weapon in Redguard, and the dead dropped nothing.
+
+## <a id="items"></a>Items
+
+**Code:** `tes4_export/redguard_items.py` (TamrielMerge's RgItems.cs)
+
+Scripts name an item by its ITEM.INI index (`AddItem(2, 50)`, `HaveItem(66)`),
+so every index gets a record (`item:<index>` FormID key): item 2 is Skyrim's
+gold (the engine-fixed 0x0F every TES4 export references), swords are the
+weapons above, an item with a use script other than the generic `inouse` an
+ALCH (its use script is attached with the scripts), a name with KEY a key, a
+book, journal, map, letter, plans, poster, spell, parchment or note (or an
+`Ibook` inventory model) a BOOK whose text is the item's description, the rest
+MISC. Names are the RTX name in title case (items sharing a copied name tag
+take TamrielMerge's name for their inventory model); the model is the item's
+game model, else its inventory model shrunk so its longest side is at most 40
+units.
+
+## <a id="dialogue"></a>Dialogue
+
+**Code:** `tes4_export/redguard_routes.py`, `redguard_dialogue.py`
+(TamrielMerge's RgDialogue.cs)
+
+A Redguard conversation is script code: after `PlayerLineUp` the actor's
+opening runs, then a menu (`menuNew`, `menuAddItem(text, _, index)` each under
+its own `if`, `menuProc`, `selection = menuSelection()`) and one branch per
+item that plays Cyrus's lines (`RTXp`, `RTXpAnim`) and the speaker's (`RTX`,
+`rtxAnim`), sets flags and variables, writes the log (`AddLog`), gives items
+and jumps back to the menu, on to another, or out. `follow` walks the code from
+a cursor (gotos, gosubs, ifs); an `if` on a value not known on the path splits
+it, each side keeping its condition. Tests a talk always passes are decided
+(the player before the speaker and facing them; `InRectangle` by where the
+speaker stands); `HaveItem` becomes the player's `GetItemCount`, the player's
+`health()` `GetHealthPercentage`; other game functions are assumed 0 and
+counted.
+
+Records: each menu item is a topic (`RG<actor><tag>`) named by its text, the
+main menu's flagged top-level (listed whenever their conditions pass), other
+menus' offered as choices. Every route is an INFO: Cyrus's first line its
+prompt (RNAM), the speaker's lines its responses, a later line of Cyrus's a
+one-choice child topic (`RG<actor>Line<tag>`); it ends in the next menu's
+topics as choices, or a goodbye. Conditions: `GetIsID` the speaker, then one
+GLOB per Redguard flag (`RGFlag<name>`, SOUP386.DEF's starting value) and actor
+variable (`RGVar<actor><index>`, RAVA's starting value). The result script
+sets them, gives or takes items, starts combat and sets the log quest
+`RGCyrusLog`'s stage (`TMRgState.AddLog` only sets it: the stage's own converted fragment shows the objective
+and completes the one before, so showing it again put every entry on screen twice; [numbered](#log-stages) by the entry's place in
+ENGLISH.RTX). An opening the speaker starts is their GREETING; one Cyrus starts
+is a main-menu topic. Everything lives in the start-game-enabled quest
+`RGDialogue`.
+
+<a id="talk-starts"></a>**Where a talk starts.** Every menu of a person's script
+is a conversation: Redguard shows all script menus as the same row of
+choices, and a person's are talk. Most talks start at `PlayerLineUp`. Some line
+Cyrus up by hand: the catacomb prisoner (`SetPos` of the player, then
+`PlayerFaceObj`), the catacomb guards (GUARDSC2, GUARDSC9), the tavern thugs
+(THUGTV1-3) and Rollo. With no `PlayerLineUp`, the talk starts at the last
+jump target before the first menu (the prisoner: the `EndTo` his idle loop
+takes once he is activated). It ends where its code jumps back before that
+start (his `EndTo(13)`). Exporting only the `PlayerLineUp` talks left those
+seven people's conversations as message boxes (2026-12-18).
+
+<a id="speaker-starts"></a>**A conversation the speaker starts.** A person's
+own code can line Cyrus up (N'Gasta at his gate, block 31), with Cyrus locked
+out. Skyrim's dialogue says that conversation, but the code after it still runs
+(at N'Gasta's block 1030 he lets go of Cyrus, at blocks 22-25 he walks back).
+Without the dialogue's choices it looped in its first menu forever (no item
+picked), and Cyrus could activate nothing again (rg-29). Now:
+- `PlayerLineUp` in a talker's code is `S_Converse`. It opens the conversation
+  as a force greet (the importer's `TES4ForceGreets` quest, named by the
+  property value `Generated:TES4ForceGreets`), and clears the menus' picks.
+- Each conversation menu has a global, `RGPick<actor><menu address>`. A topic
+  of that menu records its item there (the first response's result script).
+- The code's `menuProc` is `S_TalkMenu`. It waits for its menu's pick and
+  takes it. The script is held while the dialogue is open
+  ([talker hold](#talker-hold)), so it reads the picks afterwards. Each menu's
+  last pick leads past that menu's last visit, so the code leaves by the
+  player's own way out.
+- Redguard's talk ends only through a menu item ("Goodbye, N'Gasta."). Skyrim's
+  also ends when the player leaves the dialogue (Tab), which picks nothing. A
+  menu with no pick, once the player has been in the dialogue, takes its
+  leaving item: the one whose routes end the conversation (`Leaves`). N'Gasta
+  went back to his main menu after the job and waited there for ever (rg-32).
+- Items given or taken, attacks and `LoadWorld` in conversation code are left
+  to the responses, which already do them. Otherwise the amulet came twice.
+
+<a id="log-stages"></a>**Log stages.** A log entry's stage is ten times one plus
+its place in ENGLISH.RTX's index (4,866 entries, so at most 48,660, inside a
+stage's 16 bits). TamrielMerge, and this port until 2026-12-15, numbered them in
+order of first use. A stage is saved state, and that numbering moved whenever
+the export reached the entries in another order: attaching more scripts moved
+Tobias's "visit Brother Nidal" entry from 280 to 300, and Dreekius took 280
+(`0100_tobias` then waited for the wrong stage). A tag the RTX lacks has no
+text in Redguard's log either; its AddLog does nothing (stage 0).
+
+<a id="silent-responses"></a>**Silent responses.** A route where the speaker says
+nothing (a menu's "Back", a line of Cyrus's the speaker does not answer) is an INFO
+with one empty response. Skyrim lists no topic whose response text is empty (the
+same reason the persuasion topic's line is one space), so Tobias's and Nidal's
+"Back" items never showed and Cyrus could not return to the main menu. The export
+marks such a response `Response[i].Silent=1`, and the importer writes its text as
+one space; no other source writes the key. The line parser strips each line, so a
+space cannot travel as the text itself.
+
+Voices: each recorded response line is written as
+`sound/voice/Redguard.esm/<race>/<m|f>/RGDialogue_<topic>_<INFO>_<n>.wav` for
+the speaker's race and sex; the sounds stage files it under the speaker's
+TES4 voice type like any Oblivion recording.

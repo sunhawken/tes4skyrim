@@ -4,22 +4,24 @@ Vanilla Morrowind meshes for a plugin whose TES3 masters were never exported.
 In Morroblivion mode the three vanilla ESMs are dropped from the master chain,
 but a dependent plugin's wearables are still assembled from vanilla BODY parts
 on the vanilla skeleton. Those resolve through the registered Morrowind
-install: a loose file under its Data Files, else the first archive holding the
-path, extracted once into `export/morrowind_assets/`.
+install: a loose file under its Data Files, else the archive holding the path,
+named under `export/morrowind_assets/`, a folder no file is written to: its view
+serves the archives (`source_view.vanilla_sources`), read through `source_files`.
 
 See: docs/commentary/tes4_export_morrowind.md#vanilla-assets
 """
 
 import os
+import shutil
 from pathlib import Path
 
-from asset_convert.sources import source_registry
-from asset_convert.sources.bsa_extract_morrowind import (is_morrowind_bsa,
-                                                         read_entry,
-                                                         read_index)
+from asset_convert.sources import source_files, source_registry
+from asset_convert.sources.source_view import VANILLA_ROOT, clear_copies
+from asset_convert.sources.bsa_extract import get_bsa_files, split_category
+from asset_convert.sources.bsa_extract_morrowind import is_morrowind_bsa, read_index
 
-#: Folder under the export root holding the extracted vanilla files.
-CACHE_DIR = 'morrowind_assets'
+#: Folder under the export root naming the vanilla files (no file is written there).
+CACHE_DIR = VANILLA_ROOT
 
 #: The plugin whose registered directory is the Morrowind install.
 _ANCHOR_PLUGIN = 'Morrowind.esm'
@@ -27,11 +29,7 @@ _ANCHOR_PLUGIN = 'Morrowind.esm'
 #: Archive subfolder every mesh path is stored under.
 _MESHES = 'meshes'
 
-#: Folder Morroblivion moved its reworked Morrowind meshes under.
-_MORRO = 'morro' + chr(92)
-
 _index_cache = {}
-_folded_cache = {}
 
 
 def _archive_index(data_dir: str) -> dict:
@@ -48,13 +46,15 @@ def _archive_index(data_dir: str) -> dict:
     return index
 
 
-def _cache_entry(cached: Path, entry) -> Path:
-    """Extract an archive `entry` to `cached` atomically, so a concurrent reader never sees half a file."""
-    cached.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cached.with_name(f'{cached.name}.{os.getpid()}.tmp')
-    tmp.write_bytes(read_entry(*entry))
-    os.replace(tmp, cached)
-    return cached
+def clear_vanilla_copies(export_root, plugin: str) -> None:
+    """At the Morrowind.esm export: delete the files older builds extracted under the vanilla root (its caches stay)."""
+    data_dir = source_registry.directory_for(str(export_root), _ANCHOR_PLUGIN)
+    if plugin != _ANCHOR_PLUGIN or not data_dir:
+        return
+    root = Path(export_root, CACHE_DIR)
+    clear_copies(root)
+    for top in {stored.split(chr(92), 1)[0] for stored in _archive_index(data_dir)}:
+        shutil.rmtree(root / top, ignore_errors=True)
 
 
 def _normalize(rel: str) -> str:
@@ -72,67 +72,34 @@ def find_vanilla_mesh(export_root, rel: str):
     loose = Path(data_dir) / _MESHES / rel
     if loose.is_file():
         return loose
-    cached = Path(export_root) / CACHE_DIR / _MESHES / rel
-    if cached.is_file():
-        return cached
-    entry = _archive_index(data_dir).get(_MESHES + chr(92) + rel)
-    return None if entry is None else _cache_entry(cached, entry)
+    return _archived(export_root, data_dir, _MESHES + chr(92) + rel)
+
+
+def _archived(export_root, data_dir: str, stored: str):
+    """The path naming archived `stored` under the vanilla root, or None when no archive holds it."""
+    if stored not in _archive_index(data_dir):
+        return None
+    category, rest = split_category(stored)
+    return Path(export_root, CACHE_DIR, category, *rest.split(chr(92)))
 
 
 def find_archived_mesh(export_root, rel: str):
-    """The vanilla mesh at `rel` AS SHIPPED, ignoring any loose replacer.
-
-    `find_vanilla_mesh` prefers a loose file because that is what the game
-    loads. Geometry a plugin's coordinates were authored against is the
-    opposite question: a user's mesh replacer must not change what we measure,
-    or two installs convert the same plugin differently.
+    """The archived vanilla mesh at `rel`, ignoring any loose replacer.
 
     See: docs/commentary/tes4_export_morrowind.md#morroblivion-origin-shift
     """
     data_dir = source_registry.directory_for(str(export_root), _ANCHOR_PLUGIN)
     if not data_dir:
         return None
-    rel = _normalize(rel)
-    cached = Path(export_root) / CACHE_DIR / _MESHES / rel
-    if cached.is_file():
-        return cached
-    entry = _archive_index(data_dir).get(_MESHES + chr(92) + rel)
-    return None if entry is None else _cache_entry(cached, entry)
-
-
-def _folded_meshes(data_dir: str) -> dict:
-    """{mesh path with `_` folded to `u`: archived mesh path}; a fold two paths share is left out."""
-    if data_dir not in _folded_cache:
-        prefix = _MESHES + chr(92)
-        seen = {}
-        for key in _archive_index(data_dir):
-            if key.startswith(prefix):
-                rel = key[len(prefix):]
-                seen.setdefault(rel.replace('_', 'u'), []).append(rel)
-        _folded_cache[data_dir] = {k: v[0] for k, v in seen.items() if len(v) == 1}
-    return _folded_cache[data_dir]
-
-
-def find_original_mesh(export_root, rel: str):
-    """The archived Morrowind original of Morroblivion mesh `rel` (under `morro\\`), or None.
-
-    Morroblivion writes each `_` of the original's file name as `U`, so the
-    two match once `_` is folded to `u`.
-    """
-    rel = _normalize(rel)
-    data_dir = source_registry.directory_for(str(export_root), _ANCHOR_PLUGIN)
-    if not rel.startswith(_MORRO) or not data_dir:
-        return None
-    original = _folded_meshes(data_dir).get(rel[len(_MORRO):])
-    return find_archived_mesh(export_root, original) if original else None
+    return _archived(export_root, data_dir, _MESHES + chr(92) + _normalize(rel))
 
 
 def resolve_mesh(roots, rel: str, export_root):
-    """The first mesh root holding `rel`, then the vanilla install; else None."""
+    """The first mesh root holding `rel` (a real file or its source, `source_files`), then the vanilla install; else None."""
     rel = _normalize(rel)
     for root in roots:
         path = Path(root) / rel
-        if path.is_file():
+        if source_files.exists(path):
             return path
     return find_vanilla_mesh(export_root, rel)
 
@@ -149,14 +116,9 @@ def find_archived_file(export_root, rel: str):
     if not data_dir:
         return None
     rel = _normalize(rel)
-    cached = Path(export_root) / CACHE_DIR / rel
-    if cached.is_file():
-        return cached
-    entry = _archive_index(data_dir).get(rel)
-    if entry is None:
-        loose = Path(data_dir) / rel
-        return loose if loose.is_file() else None
-    return _cache_entry(cached, entry)
+    found = _archived(export_root, data_dir, rel)
+    loose = Path(data_dir, *rel.split(chr(92)))
+    return found or (loose if loose.is_file() else None)
 
 
 def source_meshes(source_path: str) -> frozenset:
@@ -172,3 +134,19 @@ def source_meshes(source_path: str) -> frozenset:
     return frozenset(
         key[len(prefix):] for key in _archive_index(data_dir)
         if key.startswith(prefix))
+
+
+def plugin_meshes(source_path: str) -> frozenset:
+    """Mesh paths only the archives `source_path` itself claims ship (`get_bsa_files`), relative to `meshes\\`.
+
+    `source_meshes` reads every archive in the folder, so Tribunal and Bloodmoon read as owning Morrowind's.
+    See: docs/commentary/tes4_export_morrowind.md#who-owns-a-mesh
+    """
+    data_dir = os.path.dirname(str(source_path))
+    if not os.path.isdir(data_dir):
+        return frozenset()
+    prefix, out = _MESHES + chr(92), set()
+    for bsa in map(str, get_bsa_files(data_dir, os.path.basename(str(source_path)))):
+        if is_morrowind_bsa(bsa):
+            out.update(key[len(prefix):] for key in read_index(bsa) if key.startswith(prefix))
+    return frozenset(out)

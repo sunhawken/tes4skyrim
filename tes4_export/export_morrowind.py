@@ -12,7 +12,6 @@ object whose master is not converted is dropped and counted, never minted.
 See: docs/commentary/tes4_export_morrowind.md#masters
 """
 
-import hashlib
 import os
 import struct
 import time
@@ -20,15 +19,18 @@ from collections import Counter
 
 from output_layout import assets_for, record_dir
 from core.plugin_masters import masters_from_export_header
+from asset_convert.sources import asset_refs
 
 from .morroblivion import (MORROBLIVION_PREFIX, MorroblivionModels,
                            remap_vanilla_models)
 from .morrowind_patch import PATCH_NAME, blacklisted_bases
-from .morroblivion_hybrid import apply_hybrid, remove_copies
+from .morroblivion_hybrid import VANILLA_PLUGINS, apply_hybrid, owner_roots, remove_copies
+from .morroblivion_markers import copied_markers, read_markers
 from .morroblivion_origin import OriginShifts
 from .morrowind_armor import add_body_models, master_records
 from .morrowind_cell import (FLAG_HAS_WATER, FLAG_INTERIOR,
                              FLAG_QUASI_EXTERIOR, parse_cell)
+from .derived_formids import derive_unique
 from .morrowind_ids import (IdIndex, encode_editor_id, exterior_key,
                             interior_key, land_key, load_master_doors,
                             persistent_key, load_index, marker_formid)
@@ -62,9 +64,9 @@ from .record_types.morrowind_magic import (MORROWIND_MAGIC_EXPORTERS,
                                            game_settings,
                                            synthesized_effects)
 from .record_types.morrowind_scripts import MORROWIND_SCRIPT_EXPORTERS
-from .record_types.common import escape_value
+from .record_types.common import escape_value, format_record
 from .text_encoding import HEADER_KEY
-from .tes3_reader import (file_type, get_subrecord, is_tes3, read_file,
+from .tes3_reader import (file_type, forget_reads, get_subrecord, is_tes3, read_file,
                           read_masters)
 
 #: TES3 signature -> exporter, over every base record type this pass converts.
@@ -82,13 +84,6 @@ SOURCE_HYBRID = 'hybrid'
 
 #: The vanilla ESMs Morroblivion replaces wholesale.
 VANILLA_MASTERS = ('morrowind.esm', 'tribunal.esm', 'bloodmoon.esm')
-
-#: Derived ids live above Morroblivion's blocks so the two never collide.
-_DERIVED_BASE = 0x00200000
-_DERIVED_SPAN = 0x00D00000
-
-#: Rehash attempts before a derived id is declared impossible.
-_MAX_REHASH = 64
 
 #: SkyrimClimate (0x812), the climate vanilla Tamriel itself uses.
 _SKYRIM_CLIMATE = '00000812'
@@ -143,6 +138,7 @@ class MorrowindContext:
         self.ltex_by_index = {}
         self.interior_names = set()
         self.markers = MarkerBuilder()
+        self.morroblivion_markers = None
         self.known_grids = set()
         self.region_cells = {}
         self._master_weat = None
@@ -396,28 +392,8 @@ class MorrowindContext:
         return ''
 
     def derive(self, record_id: str) -> str:
-        """A stable FormID minted from the authored string ID.
-
-        Hashed, never counted, so allocation order is irrelevant and adding
-        records never moves existing ids. A clash is resolved by rehashing
-        with a salt rather than by probing, so an id depends only on its own
-        key and the keys that hash before it.
-        """
-        key = record_id.lower()
-        found = self.derived.get(key)
-        if found is not None:
-            return found
-        for salt in range(_MAX_REHASH):
-            probe = key if salt == 0 else '%s\x00%d' % (key, salt)
-            digest = hashlib.md5(probe.encode('utf-8')).digest()
-            offset = int.from_bytes(digest[:4], 'little') % _DERIVED_SPAN
-            candidate = '%08X' % ((self.own_index << 24)
-                                  | (_DERIVED_BASE + offset))
-            if candidate not in self.taken:
-                self.taken.add(candidate)
-                self.derived[key] = candidate
-                return candidate
-        raise RuntimeError('no free derived FormID for %r' % record_id)
+        """A stable FormID minted from the authored string ID (see `derive_unique`)."""
+        return derive_unique(record_id, self.own_index, self.taken, self.derived)
 
 
 def _refused_ids(export_root: str, masters) -> frozenset:
@@ -529,8 +505,9 @@ def run_export(file_name: str, source: str, export_dir: str,
               'Settings > Morrowind source > Vanilla.')
         return False
     if mode == SOURCE_HYBRID and not morroblivion_exports(export_dir):
-        print(f'[{file_name}] ERROR: hybrid mode takes its meshes from Morroblivion; '
-              'convert Morrowind_ob.esm first (python convert.py -f Morrowind_ob.esm).')
+        print(f'[{file_name}] ERROR: hybrid mode takes its meshes from Morroblivion; export '
+              'Morrowind_ob.esm first (python convert.py -f Morrowind_ob.esm --export-only), '
+              'or choose Hybrid in the Morrowind settings, which does it for you.')
         return False
     masters, missing = converted_master_dirs(export_dir, file_name, source, mode)
     if missing:
@@ -540,6 +517,7 @@ def run_export(file_name: str, source: str, export_dir: str,
     if masters:
         print(f"  Borrowing objects from {', '.join(_master_list(masters))}")
     result = export_plugin(source, export_dir, masters, mode == SOURCE_HYBRID)
+    forget_reads()
     total = sum(result['counts'].values())
     print(f"  Wrote {total} records to {result['output']}")
     if result['dropped']:
@@ -608,9 +586,10 @@ def export_plugin(source_path: str, export_dir: str, masters=(), hybrid: bool = 
     (docs/commentary/tes4_export_morrowind.md#hybrid-mode).
     """
     plugin = os.path.basename(source_path)
-    removed = remove_copies(export_dir, plugin)
-    if removed:
-        print(f'  Removed {removed} files an earlier hybrid export copied')
+    deleted, kept = remove_copies(export_dir, plugin, owner_roots(export_dir, morroblivion_exports(export_dir)))
+    if deleted or kept:
+        print(f'  Removed {deleted} files an older hybrid export copied into the export'
+              + (f'; kept {kept} that differ from their Morroblivion source' if kept else ''))
     header, records = read_file(source_path)
     ctx = _plugin_context(export_dir, masters, records, plugin)
     _load_part_tables(ctx, source_path, records, export_dir)
@@ -619,6 +598,8 @@ def export_plugin(source_path: str, export_dir: str, masters=(), hybrid: bool = 
         export_dir, masters, source_path, own_meshes)
     ctx.origin_shifts = OriginShifts(
         export_dir, [own_meshes] + _master_mesh_roots(export_dir, masters))
+    if hybrid and plugin.lower() in VANILLA_PLUGINS:
+        ctx.morroblivion_markers = read_markers(export_dir, morroblivion_exports(export_dir))
     out = convert_plugin(records, ctx)
     for sig, rows in quiz_records(source_path, header.page.codec, ctx).items():
         known = {form_id for form_id, _lines in out.get(sig, [])}
@@ -634,10 +615,13 @@ def export_plugin(source_path: str, export_dir: str, masters=(), hybrid: bool = 
               + (f', {shifted} origin-shifted' if shifted else '')
               + (f', {corrected} ref corrections (pitch/Z)' if corrected else ''))
     if hybrid:
+        print('  Hybrid: matching Morroblivion models and ground...')
         apply_hybrid(out, records, ctx, plugin, source_path, masters,
                      morroblivion_exports(export_dir))
     out_dir = str(record_dir(export_dir, plugin))
     counts = write_export(out, out_dir)
+    codec = header.page.codec
+    asset_refs.write(out_dir, asset_refs.collect(records, lambda data: data.decode(codec, 'replace')))
     write_header(out_dir, ctx.master_names, sum(counts.values()),
                  f'Converted from {plugin}', file_type(header) & 1,
                  codec=header.page.codec)
@@ -796,17 +780,21 @@ def map_marker_records(ctx: MorrowindContext) -> list:
     """Every map marker this plugin's interiors imply, as (FormID, lines).
 
     Markers are persistent references, so they live in the worldspace's dummy
-    cell rather than in the grid square they stand on.
+    cell rather than in the grid square they stand on. A hybrid vanilla
+    master copies Morroblivion's instead of synthesizing any.
     See: docs/commentary/tes4_export_morrowind.md#map-markers
     """
     parent = ctx.persistent_cell_id()
-    out = []
-    for name, icon, pos in ctx.markers.markers():
-        form_id = ctx.derive(f'mapmarker:{name.lower()}')
-        out.append((form_id, marker_lines(name, icon, pos, parent)))
+    if ctx.morroblivion_markers is not None:
+        out = copied_markers(ctx.morroblivion_markers, ctx, parent)
+        verb = "Copied Morroblivion's"
+    else:
+        out = [(ctx.derive(f'mapmarker:{name.lower()}'), marker_lines(name, icon, pos, parent))
+               for name, icon, pos in ctx.markers.markers()]
+        verb = 'Synthesized'
     if out:
         ctx.rehomed_persistent += len(out)
-        print(f"  Synthesized {len(out)} map markers")
+        print(f'  {verb} {len(out)} map markers')
     return out
 
 
@@ -955,24 +943,6 @@ def _collect_cell(rec, ctx: MorrowindContext, out: dict) -> None:
     out['CELL'].extend(cells)
     for signature, form_id, lines in placements:
         out[signature].append((form_id, lines))
-
-
-def format_record(signature: str, form_id: str, lines: list) -> str:
-    """One record as the same delimited block the TES4 exporter writes.
-
-    A `RecordFlags=` line among `lines` supplies the header flags.
-    """
-    out = ['---RECORD_BEGIN---', f'Signature={signature}',
-           f'FormID={form_id}']
-    edid = [line for line in lines if line.startswith('EditorID=')]
-    if edid:
-        out.append(edid[0])
-    flags = [line for line in lines if line.startswith('RecordFlags=')]
-    out.append(flags[-1] if flags else 'RecordFlags=0')
-    out.extend(line for line in lines
-               if not line.startswith(('EditorID=', 'RecordFlags=')))
-    out.append('---RECORD_END---')
-    return '\n'.join(out)
 
 
 def write_export(out: dict, output_dir: str) -> dict:
@@ -1236,6 +1206,24 @@ def _placement_lines(pos: tuple, rot: tuple, prefix: str = '') -> list:
             f'{prefix}RotY={rot[1]}', f'{prefix}RotZ={rot[2]}']
 
 
+def _ownership_lines(ref, ctx: MorrowindContext) -> list:
+    """XOWN, plus XRNK for a faction owner's rank and XGLB for the global that lifts it.
+
+    See: docs/commentary/tes4_export_morrowind.md#ownership-globals
+    """
+    owner = ctx.resolve(ref.owner)
+    faction = '' if owner else ctx.resolve(ref.faction)
+    if not owner and not faction:
+        return []
+    lines = [f'XOWN.Owner={owner or faction}']
+    if faction and ref.faction_rank >= 0:
+        lines.append(f'XRNK.Rank={ref.faction_rank}')
+    gate = ctx.resolve(ref.owner_global, 'GLOB')
+    if gate:
+        lines.append(f'XGLB.Global={gate}')
+    return lines
+
+
 def ref_lines(ref, parent_cell: str, ctx: MorrowindContext):
     """One placed reference, or None when its base object cannot resolve.
 
@@ -1250,9 +1238,7 @@ def ref_lines(ref, parent_cell: str, ctx: MorrowindContext):
     lines.extend(_placement_lines(ref.pos, ref.rot))
     if ref.scale != 1.0:
         lines.append(f'XSCL.Scale={ref.scale}')
-    owner = ctx.resolve(ref.owner) or ctx.resolve(ref.faction)
-    if owner:
-        lines.append(f'XOWN.Owner={owner}')
+    lines.extend(_ownership_lines(ref, ctx))
     if ref.lock_level > 0:
         lines.append(f'XLOC.Level={min(ref.lock_level, 100)}')
         key = ctx.resolve(ref.key)

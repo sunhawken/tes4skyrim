@@ -12,11 +12,10 @@ See: docs/commentary/asset_convert_falloutnv.md#stool-entries
 import os
 import struct
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
 
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
+from asset_convert.sources import source_files
 from core.plugin_masters import export_root, master_chain, master_export_dir
 from output_layout import assets_for
 from tes5_import.base.text_reader import parse_export_file
@@ -132,7 +131,7 @@ def _find_model(dirs: list, modl: str) -> 'str | None':
     rel = modl.replace(chr(92), '/')
     for folder in dirs:
         path = os.path.join(str(assets_for(folder)), 'meshes', rel)
-        if os.path.isfile(path):
+        if source_files.exists(path):
             return path
     return None
 
@@ -142,7 +141,7 @@ def _root_travel(kf_path: 'str | None') -> 'tuple | None':
     if kf_path is None:
         return None
     data = NifFormat.Data()
-    with open(kf_path, 'rb') as fh:
+    with source_files.open_binary(kf_path) as fh:
         data.read(fh)
     for seq in data.roots:
         for block in getattr(seq, 'controlled_blocks', []):

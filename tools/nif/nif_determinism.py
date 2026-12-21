@@ -3,8 +3,8 @@
 PyFFI deduplicated the header string table with ``list(set(...))`` over bytes
 objects, whose hash is randomised per process, so the same source NIF converted
 to different bytes on every run — same blocks and geometry, different string
-order and therefore different NiStringRef indices.  ``pyffi_monkey_patch``
-Patch 10 makes that dedupe insertion-ordered; this tool is the check that it is
+order and therefore different NiStringRef indices.  The native writer
+(``nifcore_data``) dedupes in first-use order; this tool is the check that it is
 still working (and the check for any future ordering regression).
 
     python tools/nif/nif_determinism.py                 # 25 meshes, 2 seeds
@@ -21,6 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
+
+from asset_convert.sources import source_files
 
 _CHILD = r'''
 import sys, hashlib, json
@@ -57,17 +59,16 @@ def main():
     a = ap.parse_args()
 
     src = ROOT / 'export' / a.plugin / 'meshes'
-    if not src.is_dir():
+    if not source_files.is_dir(src):
         print(f"no mesh tree at {src}", file=sys.stderr)
         return 2
 
     from asset_convert.nif.nif_batch import SKIP_PATHS
     nifs = []
-    for p in src.rglob('*.nif'):
-        rel = [x.lower() for x in p.relative_to(src).parts]
-        if any(s in rel for s in SKIP_PATHS):
+    for p in source_files.relative_paths(src, '.nif'):
+        if any(s in [x.lower() for x in p.parts] for s in SKIP_PATHS):
             continue
-        nifs.append(str(p.relative_to(src)).replace('\\', '/'))
+        nifs.append(p.as_posix())
     nifs.sort()
     rnd = random.Random(a.seed)
     sample = sorted(rnd.sample(nifs, min(a.count, len(nifs))))

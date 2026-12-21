@@ -10,13 +10,10 @@ articulation; splitting the shape instead froze the game.
 See: docs/commentary/asset_convert_armor.md#creature-skin-render-crash-80
 """
 
-import os
-
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 from asset_convert.character.skin_retarget import regen_skin_partition
+from asset_convert.sources import source_files
 
 #: Skin bones one shape may carry before SSE's matrix buffer overflows.
 SSE_MAX_SKIN_BONES = 80
@@ -181,10 +178,10 @@ def _oversized(roots, max_bones) -> list:
 
 def _rig_parents(skeleton_path) -> dict:
     """{bone name: parent name} of the skeleton NIF at `skeleton_path`, empty when there is none."""
-    if not skeleton_path or not os.path.isfile(skeleton_path):
+    if not skeleton_path or not source_files.exists(skeleton_path):
         return {}
     data = NifFormat.Data()
-    with open(skeleton_path, 'rb') as stream:
+    with source_files.open_binary(skeleton_path) as stream:
         data.read(stream)
     parents = {}
     for root in data.roots:
@@ -193,11 +190,11 @@ def _rig_parents(skeleton_path) -> dict:
     return parents
 
 
-def cap_skin_bones(roots, skeleton_path=None) -> int:
+def cap_skin_bones(roots, skeleton_path=None, body_part=None) -> int:
     """Fit every skinned shape under `roots` into SSE's bone buffer and rebuild the partitions it changed.
 
     Returns how many shapes changed. A creature body part stores its skin bones flat; its folder's skeleton NIF
-    (`skeleton_path`) gives the hierarchy the merge needs.
+    (`skeleton_path`) gives the hierarchy the merge needs. `body_part` is the slot a rebuilt partition claims.
     See: docs/commentary/asset_convert_armor.md#creature-skin-render-crash-80
     """
     shapes = _oversized(roots, SSE_MAX_SKIN_BONES)
@@ -210,5 +207,5 @@ def cap_skin_bones(roots, skeleton_path=None) -> int:
             merge_oversized_skin_bones(root, rig_parents=rig)
     merged = [s for s, n in zip(shapes, before) if s.skin_instance.num_bones < n]
     for shape in merged:
-        regen_skin_partition(shape, shape.skin_instance, _node_name(shape))
+        regen_skin_partition(shape, shape.skin_instance, _node_name(shape), authored_body_part=body_part)
     return len(merged)

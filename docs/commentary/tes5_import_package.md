@@ -21,6 +21,8 @@
 - [Verified correct — do NOT "fix" these](#section)
 - [Shop doors: Unlock Doors At Location becomes Unlock At Start](#shop-doors-unlock-at-location)
 - [Follow with a destination is FollowTo](#follow-with-a-destination-is-followto)
+- [The pathing queue cap: why test-speed NPCs freeze on a valid package](#the-pathing-queue-cap)
+- [Own-list copies: load-time placement sees the authored package list](#own-list-copies)
 
 ## PACK Conversion Plan (TES4 → TES5)
 <a id="pack-conversion-plan"></a>
@@ -374,6 +376,21 @@ tutorial rats never turned hostile no matter how long the player waited.
   moving Astav aside, Baurus reached the cellar at once. Now Max Radius = Count, Min = half
   of it (at least 64), the rule the Ambush already used (`converter.keep_within`); 0 keeps the
   template's radii.
+
+  <a id="a-follower-left-in-another-cell-travels"></a>**A follower left in another cell travels
+  to its leader.** Skyrim's Follow never moves an actor whose cell is not loaded; Oblivion's
+  follower reaches its leader anyway. Run full9 (chargen walk_marker_g): Baurus
+  (CGBaurusFollowEmperorToF, Follow of the Emperor, 150) was still in ImperialDungeon02 when the
+  player went on to marker G in ImperialDungeon03; his cell unloaded, he stood there for good, and
+  CharGenQuest waits for him in Dungeon03 before stage 58 -- a player who runs ahead through that
+  door is stuck the same way. With his cell loaded again he was through the door at once. A
+  Follow of one actor (a specific reference or a reference alias, no reachable destination) now
+  uses the TES4AmbushNear root with the leader as its place: Follow while within
+  `FOLLOW_ACROSS_RADIUS` (2048) of the leader, else Travel to the leader, which Skyrim also runs
+  for an unloaded actor. In the same cell within that radius nothing changes. The PLAYER is a
+  leader too: run full12 (se05_anya), Herdir (SE05HerdirFollowPlayer, Follow of the player, 150)
+  stood frozen in another cell after the player went on to Anya Herrick, and her line wants him
+  within 3000 of her.
 - **Accompany (7)** → `Follow`, `Accompany?=1` — Skyrim models Accompany as a
   Follow input, so this is exact, not an approximation.
 - **Escort (2)** → `TES4EscortWhenNear`, the converter's own root
@@ -795,8 +812,9 @@ UseItemAt Sandbox 662 → 656   Activate 87        Sit 0 → 6        SitTarget 
   script variable is now emitted against `::TES4NoSuchVariable_var` — reads
   0, exactly TES4's value for a missing variable — instead of being dropped
   (fail-open). SE08's five Xedilian victims no longer force-greet/flee
-  unconditionally. Func 171 `IsPlayerInJail` stays dropped: Skyrim has no
-  equivalent function (`GetArrestedState` is the arrest, not the sentence).
+  unconditionally. Func 171 `IsPlayerInJail` becomes the player's
+  `GetDaysInJail` against 0
+  ([conditions](tes5_import_conditions.md#is-player-in-jail)).
 * **AddScriptPackage** (not in the original audit): packages forced on by
   script and gated on a quest are attached to the actor's alias as ALPCs
   (`pack_aliases.build_script_assigned_packages`; 15 Oblivion / 4 Nehrim,
@@ -889,6 +907,25 @@ TES4 Ambush means: wait at the PLDT location; once the target is within its radi
 act on it (non-hostile: walk up to PTDT.Count). `MQ04CyrusGreetJauffre` waits at
 MQ04CyrusWaitMarker (r 1800) and walks up to Jauffre (210); `MQ13NarinaCarvainToMartin`
 waits at MarkerMQ11ChapelNarinaCarvain in the Chapel (r 500) for Martin (180).
+
+**An Ambush on the player** is the ForceGreet template, and its place is the template's NPC Wait
+and Trigger locations (input 1 "NPC hangs out here", input 2 "Player here causes forcegreet") with the
+authored radius. We had set only the greet distance, so the trigger stayed at the template default (1000
+around wherever the package started). Run si_14g: SE07AKithlanAmbush (Ambush the player at 00052F8E,
+r 4000, SE07A 10..27) was current on Kithlan in Syl's palace, 2,497 from the player at Syl's bed, and his
+"Don't be fooled, the Ritual isn't over." (stage 25) never came. Census (temp/si/persuade/ambush_census.py):
+Oblivion 62 of 64 player ambushes have a place, Nehrim 13 of 13 (a radius-0 place keeps the default).
+
+The radius is where the actor WAITS, not where the player must stand: Oblivion's ambush wait
+(fnv_decomp `HighProcess::ProcessAmbushWait`, same lineage) waits at the location and turns on its target
+once `FindPackageTarget` (a detection search) finds it. Using the radius as the trigger broke
+MQ15MartinGreetPlayer (r 800 at MQ15MartinWaitMarker): back from Paradise the player stands 836 from the
+marker and Martin never greeted (run mq_final8b). REVERTED: widening the trigger to the larger of the
+authored radius and the template's 1000 (37 packages) broke Martin's MQ16 escort to the Temple District
+(MQ16MartinEscortPCToTempleDistrict picked but not started until an `evp`): from one checkpoint, 3 passes in
+7 runs with the widening against 17 in 18 on every plugin without it (bisect over that day's imports; the
+only other change in the window touched no MQ16 record). How the widening reaches the escort is not found;
+none of Martin's force greets is valid during it. The trigger is the place at its authored radius again.
 
 We converted an Ambush on an actor to a plain Follow of the target, dropping the
 place. Run 41a: the Countess stood still in BrumaCastleGreatHall on that Follow
@@ -1059,8 +1096,12 @@ exists only while its quest runs, so every package of a quest died at that quest
 work to do). And `AddScriptPackage` puts a package ABOVE the actor's list from the call until the
 package completes, is removed, or another is added.
 
-* **One host quest** (`TES4Packages`): start-game-enabled, never stopped, priority 100, no
-  stages. An actor with any quest-gated package gets ONE alias there carrying its WHOLE authored
+* **One host quest** (`TES4Packages`): start-game-enabled, never stopped, priority 99, no
+  stages. The force-greet / force-flee pool (`TES4ForceGreets`, a script's `StartConversation`)
+  sits at 100 above it: at 90 under a host of 100, Kiliban's always-valid wander from his own
+  list (SE03A, run si_3f) outranked his StartConversation slot and he never greeted; TES4
+  StartConversation interrupts whatever the actor is doing. `TES4ForceFlees` and
+  `TES4CombatApproaches` share the pool builder and its priority. An actor with any quest-gated package gets ONE alias there carrying its WHOLE authored
   package list in authored order, ungated packages included, because Oblivion picks the first
   package in the list whose conditions hold. `PACK.QNAM` and the alias indices in PTDA / PLDT name
   the host; a source quest keeps only its objective aliases. Each package alias runs
@@ -1080,6 +1121,25 @@ package completes, is removed, or another is added.
 * A forced package that IS on some actor's list (32 of Oblivion's 107, 5 of Nehrim's 36) keeps its
   list position and its own conditions and is not armed: one PACK record cannot be gated for one
   actor and open for another. Its `AddScriptPackage` is a re-evaluation, as before.
+
+<a id="script-packages-on-a-runtime-actor"></a>
+### A forced package reaches an actor the script chose at runtime
+
+**Code:** `packages/hosts.py` `write_forced_lists`, `TES4Polyfill.AddScriptPackage`. NOT yet confirmed
+in game.
+
+The armed faction above selects nothing on an actor no alias names, and a receiver that is a
+reference variable filled at runtime cannot be resolved offline. SE05: the torture choice sets
+`SEHerdirRef.TargetRef to GetSelf` (whoever the player is talking to) and `SE05QuestScript` then runs
+`HerdirTarget.AddScriptPackage SE05TortureHoldPosition`. Ma'zaddha, tortured in his pew, was never
+held: his worship ended and he walked home during the spell (run si_9j, measured: outdoors at
+42491 16008 when the torture counter rose). Kithlan and Anya never had a schedule to leave on.
+
+So the import writes `TES4ScriptPackagePool`: 2 empty aliases per armed package, at its index in
+`TES4ScriptPackageList` x 2, each carrying that package (already gated on its faction). The
+converted call passes the pool; after arming, the polyfill fills one of the package's slots with the
+actor (`FillPoolSlot`, the force-greet pool's), so the package reaches it. A filled slot stays filled
+after the package ends; with the faction gone it selects nothing.
 
 ### What led here (history)
 
@@ -1196,6 +1256,42 @@ from the wheel on `MQ05BaurusOpenSewerDoor` with AI procedure -1 for 3600 ticks 
 never started. One console `evp` with it current started it at once (27c measured the same). A re-check made
 inside the end is the one that leaves it unstarted. Headless only, not confirmed in game.
 
+## A force greet opens the GREETING pool when another quest outranks its own
+<a id="a-force-greet-opens-the-greeting-pool"></a>
+
+**Code:** `packages/greet_topic.py` `GreetTopics.outranked`, `packages/aliases.py` `PackagePlan.greet_pooled`,
+`packages/converter.py` `patch_forcegreet_topics`.
+
+A TES4 or Fallout force greet that names GREETING speaks from every quest's GREETING lines, the highest-priority
+quest's passing line first. Skyrim's ForceGreet takes one topic, so the import gives it the quest its conditions
+name (or the quest its speakers' lines point to). That quest's own topic only holds that quest's lines. FO3
+MQ03: Harkness's gangplank greet `HarknessGreetPlayer` is gated on `DialogueRivetCity.SafeEntry == 0`, so it opened
+DialogueRivetCity's greeting (priority 25), "Is there a problem?". It should have opened MQ03's (priority 60) "Hold it
+right there." with "I'm looking for a Doctor Li." (headless fo3 r27). When a quest owning the speaker's GREETING
+lines outranks the chosen quest, the force greet opens the Hello subtype instead, which pools every quest's
+GREETING lines as the engine did ([Haskill's fix](../audits/oblivion_quest_runs.md)). A Fallout lead topic still
+wins ([fallout follow-ups](tes5_import_dialogue.md#fallout-follow-ups)).
+
+## A force greet rests after its greeting
+<a id="a-force-greet-rests-after-its-greeting"></a>
+
+**Code:** `packages/done_latch.py::rests_after_greeting`, `static_scripts/TES4_ForceGreetRest.psc`. Confirmed
+headless (SI si_13a-13c: the global is set at every goodbye; se06_torch PASS), not yet by the user in game.
+
+Oblivion keeps an NPC from greeting again for `fAIGreetingTimer` seconds (20.0) after a conversation ends
+(Oblivion.exe: the setting at 0xB36AE8, handed to the speaker's process at 0x59DEA6 when a conversation ends,
+stored in an actor timer at 0x62AD00 / 0x62AF79). Skyrim re-picks a completed force greet in the next frame. So
+an authored force greet whose conditions stay true after its line, with no Once Per Day, loops: Arctus's
+`SE06ArctusGreetPlayer` (an Ambush on the player, valid at SE06 190..199 until his Dementia line sets 195) greeted
+the player ~20 ticks after every goodbye on the Mania path, and the player never reached the torch (SI ledger
+si_12g-12n).
+
+Fix: such a force greet (no Once Per Day, not armed by a script) gets a float GLOB `TES4GreetRest_<fid>`,
+the first condition `GetGlobalValue(GameDaysPassed) >= <it>`, and `TES4_ForceGreetRest`: OnEnd sets the global
+to now + `fAIGreetingTimer` (Skyrim's own setting, also 20) in game days and re-evaluates; OnBegin keeps the exit
+hold of `TES4_ForceGreetHold`. The rest is per package, not per speaker: a different force greet of the same NPC
+(Baurus's 86 then 87, the Emperor's 42 then 44) is not delayed.
+
 ## Follow with a destination is FollowTo
 <a id="follow-with-a-destination-is-followto"></a>
 
@@ -1285,6 +1381,31 @@ over, so it neither pulls back an actor a script `MoveTo`'d nor lets one wander.
 Other NPCs keep `DefaultMasterPackageList`. Creatures are unchanged, since their
 PKID always ends in vanilla's always-valid `DefaultMasterPackageCreature`.
 
+<a id="current-location-radius-0-is-near-self"></a>
+## A radius-0 current location is near self
+
+**Code:** `resolve_location` in `packages/converter.py` (`T4_CURRENT_LOCATION`, `STAY_PUT`)
+
+PLDT type 2 has the same number in both games but not the same meaning: TES4
+calls it "Current Location", Skyrim "Near package start location" (xEdit
+`wbLocationEnum`). Skyrim anchors it where the package started and keeps it
+there; Oblivion's follows the actor, so a script may move the actor after the
+package is picked. SE05 stage 130 runs `SEMuurineRef.EvaluatePackage` and then
+`moveto SE05MuurineCageMarker`; her `SE05MuurineHoldinCell` (Wander, current
+location, radius 0) must then hold her in the cage, where Syl's button shocks
+her. Copied as type 2, the package anchored her in the street where she stood at
+the evaluation: a console `moveto` into the cage, followed by `evp` or `resetai`,
+put her straight back (measured live, 11-28), and the execution never ran.
+
+A radius-0 TES4 current location now becomes type 12 "near self", radius 0, the
+form of vanilla's own stay-put (`DefaultBardStayAtCurrentLocation`, Skyrim.esm:
+394 type-12 locations, 341 type-2). It is the same `STAY_PUT` constant that a
+Morrowind distance-0 wander already used. A current location with a radius
+keeps type 2: near self would let a wander drift with the actor. Oblivion.esm:
+108 radius-0 current-location packages (90 converted PACKs changed, nothing
+else), 129 with a radius unchanged. Confirmed in game: se05_chamber passed
+(si_10f) after failing twice without the rule.
+
 <a id="a-completion-gate-replaces-once-per-day"></a>
 ## A completion gate replaces Once Per Day
 
@@ -1310,8 +1431,8 @@ converter had set 0x04 on every package (`DEFAULT_INTERRUPT` 0x44, force-greets
 0xFEFF), and in the finale (run 60a, 29th) Martin spectated the endless Dagon fight
 instead of running his stage-30 force-greet `MQ16MartinAskPC`; the spectator GMSTs at
 0 did not stop it (another start path), and a runtime hook that refused converted
-actors only masked this. `build_pkdt` now drops the bit for non-Fallout sources (FNV
-authors its own). Finale replays without any hook: Martin's walk and greeting pass.
+actors only masked this. `build_pkdt` now drops the bit for non-Fallout sources (a Fallout
+package authors its own: [behavior flags](#fallout-behavior-flags)). Finale replays without any hook: Martin's walk and greeting pass.
 
 The same goes for 0x08 "Greet corpse behavior". MEASURED (1.6.1170): the dead-body
 reaction check 0x70ae90 calls 0x661f50(actor, 3), which reads bit 3 of the RUNNING
@@ -1323,3 +1444,425 @@ from vanilla, did. With the escort restart removed, Baurus (run 60, sewer replay
 MQ05BaurusOpenSewerDoor (0xFFFB), went to react to a rat the player killed by the
 wheel (lying 17 above the floor), and stood on type-25 package FF000EB8 for 3600 ticks
 ("Over here!"); `evp` ended it. `build_pkdt` drops 0x08 too.
+
+## <a id="fallout-behavior-flags"></a>A Fallout package keeps its authored speech flags
+
+**Code:** `tes4_export/record_types/package_falloutnv.py` (`PKDT.Behavior`),
+`tes5_import/packages/interrupt_falloutnv.py`
+
+A FO3 / FNV PKDT is 12 bytes; its u16 at +6 is the "Fallout Behavior Flags" (xEdit
+wbDefinitionsFO3 PACK): hellos to player, random conversations, observe combat, (bit 3,
+unnamed), reaction to player actions, friendly fire comments, aggro radius, idle chatter,
+avoid radiation. Bits 0-7 are Skyrim's PKDT interrupt flags bit for bit (xEdit
+wbPKDTInterruptFlags). The exporter had dropped the field, so every Fallout package got
+the TES4 default. The converter now takes the SPEECH bits (0x01 hellos, 0x02 random
+conversations, 0x10 reactions, 0x20 friendly fire comments, 0x80 idle chatter) as
+authored for every Fallout package, force greets and "operate an object" packages
+included; the combat bits (0x04, 0x08, 0x40) keep the converter's value, because in
+Skyrim they decide whether an actor on a package breaks off to fight (see the
+`DEFAULT_INTERRUPT` comment in converter.py) and taking FO3's 0000 there was not
+measured.
+
+Why it matters (Fallout 3 CG02, run fo3-52): `CG02AmataGreetPlayerBeginning` is a force
+greet gated `GetTalkedToPC == 0` and authored with behavior 0000 (no hellos). Written
+with 0xFEFF, Amata could bark her say-once HELLO "Wow, the Pip-Boy really makes you look
+all grown up." while walking up, Skyrim's GetTalkedToPC counts any line to the player
+(CK wiki), and her own force greet stopped being valid: the party stalled at stage 12
+whenever the hello timer beat the walk. Census, Fallout3.esm: 3,266 packages, 2,205
+author 0000, the rest set per package (447 read 0xCDCD = MSVC fill, which the game reads
+as set bits; the high byte is masked). Vanilla Skyrim: 190 of 302 ForceGreet-template
+packages leave the hello bit clear, 98 use 0000, so a silent force greet is legal.
+
+## <a id="fallout-object-types"></a>Fallout object types are their own enum
+
+**Code:** `tes5_import/packages/object_types.py`, `object_types_falloutnv.py`
+
+A package target or location of type "Object Type" stores an enum value, and each game
+numbers it differently (xEdit `wbObjectTypeEnum`): Oblivion has Apparatus at 2 and Soul
+Gems at 17; FO3/FNV have neither, put Ranged / Melee / NONE weapons at 21 / 22 / 23,
+call spells Actor Effects (24-27) and add Actors: Any (29 in the FO3 definition, 28 in
+FNV's). The importer read every source through Oblivion's table, so Fallout's 11
+Furniture became Flora, 18 Food became Keys and 12 Weapons became Furniture. Values in
+use: FO3 / FNV PACKs use 0, 5, 10, 11, 12, 13, 14, 17, 18, 21, 22, 23 and (FNV, once) 28.
+
+Seen in Fallout 3's CG03: the students' "find furniture within 350" packages
+(CG03AmataSitInClass, type 11) became a sandbox, so at test pace the students hopped
+desks, one sat at the player's chosen desk, and `CG03ClassroomTriggerSCRIPT` never saw
+the player seated (stage 50).
+
+## <a id="fallout-use-weapon"></a>FO3/FNV Use Weapon packages become Skyrim's UseWeapon
+
+**Code:** `tes5_import/packages/use_weapon_falloutnv.py`, `converter._pick_use_weapon`;
+export `tes4_export/record_types/package_falloutnv.py` (`_emit_use_weapon`).
+
+A Use Weapon package (PKDT type 16) stands its actor at the package location and fires at
+a target: PTDT names the WEAPON (an Object ID), PTD2 the thing to shoot, and PKW3 the fire
+settings (xEdit wbDefinitionsFO3: flags Always Hit / Do No Damage / Crouch To Reload / Hold
+Fire When Blocked, Fire Rate Auto / Volley, Fire Count Number of Bursts / Repeat Fire, the
+burst count, shots per volley min / max, pause between volleys min / max). Neither PKW3 nor
+PTD2 was exported and type 16 had no handler, so it sandboxed. Fallout 3's
+`MQ11PrimeToGatePKG02bus01` (Liberty Prime blasting the Enclave vertibird before the second
+gate: PTD2 = `MQ11Partybus01DestroyTrig`, 3 bursts of 1-6 shots, 1-2 s apart) left Prime
+standing at MQ11LD 20 (fo3 m11_6).
+
+It is now Skyrim's `UseWeapon` template (0001C338), input order copied from its vanilla
+instance `MGRArniel04UseWeaponPackage`: Use Weapon Location = the package location, Target
+to Attack (and its private copy, UNAM 28) = PTD2 through the same target resolver as PTDT,
+the four flags, Never End = Repeat Fire, End after N Barrages = the burst count, Pause
+between Barrages = Volley Fire, min / max pause and attacks per barrage from PKW3. The rest
+keep the instance's values (Use Inventory Weapons on, the weapon type selector). FO3: 56
+type-16 packages; FNV: 82.
+
+UseWeapon first finds and acquires a weapon item (Travel -> Find -> Wander -> Acquire),
+which a creature such as Prime never does: in fo3 m11_7 he wandered 3,850 from his firing
+place. A package run only by creatures (every runner's base a CREA) is vanilla's
+`UseWeaponCreature` (0004F750, Travel -> UseWeapon -> Wait; its root's input order, as the
+Faldar's Tooth wolf and dog instances), the same settings in its slots.
+
+The Weapon input is the PTDT weapon (Object ID), in both templates. UseWeaponCreature's own
+default is the object-type selector 18, which is Skyrim's "Weapons: None" (xEdit
+`wbObjectTypeEnum`): with it the procedure takes the creature's gun off, and Prime, laser
+equipped by console, was holding nothing 46 s later ("holds no gun", fo3 m11_11).
+
+<a id="use-weapon-trigger-gate"></a>**The trigger gate.** In both templates the UseWeapon step
+sits under its own condition: `GetWithinDistance(Trigger Ref, Trigger Radius) == 1`, run on
+the Target to Attack (package data 20 and 22 in UseWeaponCreature, 28 and 30 in UseWeapon;
+CTDA function 639 with the Use Packdata flag). We wrote Trigger Ref = Self and Trigger
+Radius 0, so the bus was never within 0 of Prime and the step never began: at MQ11LD 20,
+package current and laser equipped, his tree sat in its first Travel and no UseWeapon exec
+state existed (read live, fo3 m11_20). Vanilla points the Trigger Ref at the target itself
+(Arniel radius 350, Gormlaith 1500; template defaults 350 and 500), which holds always. FO3's
+own `HighProcess::ProcessUseWeapon` (FNV decomp, 0x008f7730) has no such gate: it fires once
+the actor is within the package radius; its only distance check is to the player
+(`fUseWeaponMaxDistance`). So both templates now take the target as Trigger Ref and keep the
+template's own radius. FO3: 96 PACKs change (56 type-16 + the 40 `useWeapon` pool packages),
+0 FormIDs moved. Aiming the package at the bus instead of its trigger box changed nothing
+(m11_19): the target's 3D is not a requirement.
+
+
+## <a id="continue-during-combat"></a>FO3/FNV "Continue During Combat" is a combat override list
+
+**Code:** `tes5_import/packages/continue_in_combat_falloutnv.py`; `dialogue/quest.quest_aliases`,
+`record_types/npc.py` and `creature.py` call `ecor_subrecord`.
+
+FO3/FNV PKDT General Flags bit 26, "Continue During Combat" (`wbPackageFlags`; Oblivion and Skyrim leave the bit
+unused), keeps an actor on its package through a fight. The converter dropped it, so a fight replaced the
+package outright. Liberty Prime's whole MQ11 march carries it (all 12 of his packages). With his laser able to
+fire, he stopped on the river
+bank to fight `MQ11Fodder01a`, an Enclave soldier on the bridge deck above whom neither could see
+(`GetLineOfSight` false both ways), fired 150+ rounds into the bridge, and never marched on (fo3 m11_38,
+MQ11LD 10, procedure -1, combat state 1).
+
+Mapping it onto Skyrim's "Ignore Combat" (bit 20) would be wrong: FO3 sets it on guards holding a post (135
+Guard packages), followers (33) and patrols (20) that DO fight, and Ignore Combat takes the actor out of combat
+altogether. Skyrim's own mechanism is the Combat Override Package List (ECOR, a FormList on the NPC_ or on a
+quest alias): in combat the engine runs the first listed package whose conditions hold. Census, Skyrim.esm: 140
+ECOR lists, mostly hold-position packages (Civil War defenders hold their markers and fight), some travel ones
+(`C00TrainerGetBackToTrainingSpotPackage`, `dunFrostmereCrypt_EisaFleesIgnoreCombat`).
+
+So a carrier of flagged packages gets an ECOR whose FormList stands for exactly those packages, in its own
+package order: a quest alias for its ALPC packages (key: quest FormID, alias reference), an actor for its own
+PKID list (key: the actor's FormID). FO3: 366 of 3,266 packages carry the bit; FNV: 399 of 4,163.
+
+<a id="combat-copies"></a>**A list member is a COPY of the flagged package with PKDT Interrupt Override =
+Combat** (byte 5 = 4; EditorID + `Combat`, FormID from `CONTINUE_IN_COMBAT_PACK` keyed on the source FormID,
+and on `(source FormID, 'OwnList')` for an own-list copy). Census, Skyrim.esm: 186 of 193 ECOR members are
+(type 18, override 4); none of the 5,640 other packages is. Listing the flagged packages themselves (override
+0) left Prime standing at MQ11's gate 2 in combat with a `CombatPathingRequestGeneric<...FindCover>` request
+failing in 293 of 300 samples; writing 4 to the live package's override byte (TESPackage +0x25) and `evp`
+marched him 5,000 units through the fight at once (fo3 f4). Override 4 on the ORIGINAL packages is not the
+answer either: the actor then never picks them out of combat (Prime ran engine package type 32 and never left
+the march start), so the original stays as authored and the copy fights. FO3: +556 PACK (366 flagged and their
+own-list copies), 387 lists re-pointed, no FormID moved. Confirmed fo3 g1: through gate 2 in combat on
+`MQ11PrimeToGatePKG03Combat`. A plugin's master-owned flagged package takes the master's copy by EditorID.
+The earlier reading, "a Travel in an override list preempts combat" (CK wiki), was wrong for this case.
+
+## <a id="fallout-travel-walks-to-the-point"></a>FO3/FNV Travel walks to the point, whatever its radius
+
+**Code:** `tes5_import/packages/types_falloutnv.travel_goal`, `converter._pick_travel`
+
+Fallout's Travel paths to the goal location itself. `HighProcess::ProcessTravel` (@fnv 0x008e5e90) tests
+arrival (`IsActorWithinPackageRadius`) only while `Actor::IsPathingComplete`, and asks for a path only when
+that test fails; the path is built to the goal point, the request's radius only accepts an end edge when the
+goal is off the mesh (`PathBuilder::CheckClosestEdgeToGoal` @fnv 0x006cb6a0, pathbuilder.cpp:561), and
+`DetailedActorPathHandler::fGoalRadiusSqr` is written and saved but never read. Skyrim's Travel ends the moment
+the actor is inside the location's radius. Liberty Prime's `MQ11PrimeToGatePKG03` (marker 00060A3E, radius
+256) so stopped 250.8 from the marker, about one unit short of touching `MQ11LDTrigGate03`, the trigger that
+drops the gate-3 force field; the marker lies inside that box (fo3 m11_55, m11_60, g1; entered 1 run in 3).
+
+So a Fallout Travel's place is written with radius 0, where Skyrim takes its default marker radius
+(`fAIMarkerDestinationRadius`, CK wiki "Package Templates"), as Fallout's own radius-0 Travel does
+(`TESPackage::GetPackageRadiusActorToLocation` @fnv 0x00678670: 10 or 20). FO3: 224 of 907 Travel packages
+carry a radius. Confirmed fo3 g2 (A/B on a scratch plugin: Prime walked through gate 3).
+
+Known divergence left: an actor that is ALREADY inside the authored radius when the package starts stays put
+in Fallout and now walks to the point. A procedure-tree gate cannot express it: a running procedure whose
+condition turns false becomes invalid (CK wiki), so a "farther than the radius" gate would stop the walk at
+the radius edge again.
+
+## <a id="fallout-dialogue-packages"></a>FO3/FNV Dialogue packages become a ForceGreet
+
+**Code:** `tes5_import/packages/types_falloutnv.py`, `converter._pick_dialogue`
+
+FO3/FNV add package types TES4 lacks (Sandbox 12, Patrol 13, Guard 14, Dialogue 15, Use
+Weapon 16). A Dialogue package walks the actor to its location and talks to its target;
+its PKDD names the topic (none = the quest's own greeting) and whether it is a
+Conversation or a Say To. With no handler it sandboxed at its location, so New Vegas's
+Doc Mitchell stood silent at stage 115 (VCG01DocMitchellFarewellDialogueStart: a
+Conversation with the player, radius 420, at marker 00105BCF) and the farewell never came.
+A Conversation with the player is now Skyrim's ForceGreet (as the ThyMrMan fork does):
+wait location = the package's location, force-greet distance = PTDT.Count, topic = PKDD's
+(GREETING / HELLO = the owning quest's greeting, filled like Oblivion's). A Say To and a
+Dialogue with another actor become Skyrim's Say package or a
+[scene](tes5_import_dialogue.md#fallout-conversation-scenes); Patrol, Guard and Use Weapon
+are not ported yet.
+
+<a id="placed-player-conversation"></a>A Conversation with the player whose place is a
+placed reference (PLDT type 0) triggers only there: the ForceGreet's trigger location is the package's place, its radius
+widened by PTDT.Count. Vanilla's default trigger is "within 300 of the player", which fired
+at once wherever the speaker stood. Fallout 3's `CG02DadToInsideTargetRange` (stage 44,
+place = the range marker 000304DC) then had Dad say his away-from-the-range goodbye "Come on.
+We'll show you the place." every few seconds beside the player and never walk to the range,
+where his real greeting (`0001F9C9`, `GetDistance(000304DC) < 200`, sets 50) waits (test run
+21). With the place as the trigger he travels and sandboxes there (the template's wait
+branches) and greets once the player arrives. A package placed at its own current location (type 2, e.g.
+CG02AmataGreetPlayerBeginning) keeps the default trigger: limiting it to 150 around her start
+stopped Amata's stage-12 greeting (test run 22).
+
+The Dialogue package authors its trigger itself: `PLD2` (xEdit "Location 2",
+after `PKDD`), the place the player must be near, with its own radius, which
+Skyrim's ForceGreet template takes as its trigger location. CG02's package
+has PLD2 = the range marker, radius 150, the same as its PTDT.Count, so the
+rule above matched it by coincidence. FO3 MQ05's
+`MQ05Stage75DoctorLiGreetPlayer` (Doctor Li after Dad's death: "James... he's
+gone...") has PLD2 = `MQ05DoctorLiStage75Marker`, radius 1000, and Count
+150; converted, she stood at her marker with the player 639 away and never
+spoke (fo3 r69). A PLD2 near a placed reference with a radius now is the
+trigger; otherwise the rule above. Census of the Dialogue-with-the-player
+packages: FO3 170, 141 with PLD2, 96 of them near a reference with a radius;
+FNV 277, 91, 29.
+
+<a id="forcegreet-walks-up-to-300"></a>
+## The ForceGreet template: its inputs, and the walk-up distance
+
+**Code:** `packages/templates.py` (`FORCE_GREET`), `packages/converter.py` (`force_greet_inputs`, `_pick_find`).
+
+Skyrim has no Papyrus "walk over and talk to the player" call; a forced conversation is a PACKAGE whose
+first data input is the dialogue topic to open (ANAM=Topic + PDTO -> a DIAL record). Without that input
+the actor just stands there: converting Oblivion's force-greet packages to Follow / HoldPosition produced
+exactly that (Uriel at the prison cell, walking no closer than 211 units and never entering dialogue).
+
+Slots, copied from MS05InductionForcegreet (0001703F): [0] Topic, [1] trigger location, [2] greet
+location, [3] forcegreet distance, [4, 5] Bools, [6] SingleRef = who to greet, [7] leash location, the
+rest Bools and one Float. Slot 5 ("Player must be detected?") is 1 in vanilla.
+
+Every Location default matters. An unset Location slot falls back to `_null_location()` = type 3 "near
+EDITOR location", which sends the actor walking back to where the CK placed him instead of to the player
+(Uriel turning around and going up the stairs mid force greet). Vanilla anchors slots 3 and 7 on the
+PLAYER (type 0, ref 0x14) and uses type 2 "near current location" for the greet spot.
+
+### Slot 3 is how close the actor walks; the conversation opens only within about 300
+
+The default for slot 3 is (player, 350). Measured on a frozen Ocato in the finale
+(MQ16OcatoToTempleEND, a TES4 Find of the player, Count 150, no location), four catches on kept games:
+
+- he stops 348.2 - 348.5 from the player every time, his path arbiter reading "complete": inside 350, so
+  the walk is over;
+- with the player stepped toward him, nothing happens at 340 or 320 and the greeting starts at 300;
+- clearing Must Complete on his running package does not move him; the Temple's mesh between them is
+  clean (temp/ocato/temple_walk.png).
+
+So a force-greeter that walks up to a standing player ended in the 300 - 350 band and stood there for
+good, unless it overshot (about half the runs: the "coin flip"). Vanilla census of slot 3 over Skyrim.esm's
+ForceGreet instances: 300 x85, 5000 x154 (packages whose actor stays put and greets whoever comes near),
+500 x15, 512 x7, 200 x7, 150 x6; none uses 350, and 300 is the template root's own value.
+
+TRIED AND REMOVED, 11-30: a default of (player, 300) plus the authored Find distance (PTDT.Count, 64 .. 300;
+105 PACKs). Ocato stayed silent at 148.8 with it, so the 300 - 350 band is not the cause. Without it his
+pair passed 4 of 4 from its checkpoint and failed once in a new game (340.6 from the player).
+
+<a id="the-pathing-queue-cap"></a>
+## The pathing queue cap: why test-speed NPCs freeze on a valid package
+
+**Code:** `tools/live/test_instance.py` (`FAST_INI`). `packages/converter.py` writes Must Complete as authored.
+
+**Symptom.** An NPC stands still forever on the right package: package current, conditions true,
+`GetCurrentAIProcedure` -1, idle chatter only. `evp` does nothing; `moveto` itself, `resetai`, disable +
+enable or the player walking into greeting range frees it. Seen in headless `--fast` runs on Renault at
+the chargen secret wall, Baurus at Luther Broad's cellar, Ocato in the finale, Martin's walk to Cloud
+Ruler and others, roughly one new game in three; a save taken in that state reloads frozen, at any
+speed.
+
+### Mechanism (SkyrimSE 1.6.1170, measured on a frozen Renault)
+
+- Her `BGSProcedureActivate` step is ticked every frame (0x457bd0 -> 0x458470) and its exec state
+  still holds its walk request (+0x20); nothing restarts.
+- Her `MovementPathManagerArbiter` (state at +0x48, request at +0x50) reads state 0 with a request:
+  "path failed". Every other actor reads 3 (complete). States: 1 = build queued, 2 = following,
+  3 = complete, 0 = failed or cleared (`0x11b86d0` sets it and posts the path-failed message).
+- The arbiter enters 0 when `0x11d68e0` (submit a path build) returns false. With
+  `bBackgroundPathing:Pathfinding` on (the default) that is `0x11d8ea0`, whose first test is
+  `pending requests >= iMaxQueuedPathingRequests:Pathfinding` (setting value at 0x2030990, default 50):
+  past the cap the request is REFUSED, not queued.
+- A package flagged Must Complete never asks again: at 0x459805 the Activate step, seeing a failed
+  path, re-requests only when the package's Must Complete bit (TESPackage +0x20 bit 2) is clear.
+  Other packages retry on a later frame, which is why most refusals pass unseen.
+- Both interventions freed her on the spot without re-placing her: delivering the arbiter's
+  "build the path" message by hand (`0x11b8240(arbiter, 3)`), and clearing the package's Must Complete
+  bit in memory.
+- Dose test, chargen_emperor_in_cell .. chargen_secret_wall from the checkpoint: cap forced to 1 ->
+  frozen 3 of 3 with exactly that signature; cap 1000 -> the wall opened 6 of 6.
+
+### It is the test speed, not the conversion
+
+The queue is served by worker threads in real time, and requests arrive in game time. Pending
+requests on the Bruma battlefield (mwtest_mq13_to_the_field), cap lifted, 40 s each:
+
+| Run | median | p99 | max | samples at 50 or more |
+|---|---|---|---|---|
+| normal speed (60 frames/s, 1x) | 0 | 8 | 20 | 0.0 % |
+| `--fast` (about 25x) | 163 | 671 | 757 | 88.9 % |
+
+So at the speed a person plays, the busiest scene of the main quest never comes near the cap of 50,
+and at `--fast` it is past it most of the time (a quiet prison cell at `--fast`, cap 50: 5,532
+requests refused and 11,863 accepted in 30 s). Converted Oblivion adds its persistent NPCs to Skyrim's
+own and has 1,079 Must Complete packages of 7,202 (Skyrim: 141 of 5,961), which is why a refusal
+finds one so often.
+
+### The fix: the harness scales the cap with its speed
+
+`tools/live/test_instance.py` `FAST_INI` sets `Pathfinding:iMaxQueuedPathingRequests=1250` (the default 50 x the
+25x target) for every `--fast` launch, so the queue has the headroom a 1x game has. Only the instance's own
+Skyrim.ini changes; nothing ships to players and the game's speed is untouched (USER 12-11).
+
+The runtime used to hand a refused request the engine's "build the path" message again in paced games
+(`RetryRefusedPaths`). REMOVED 12-11 (USER): neither a player nor the engine does that, so it hid every pathing
+freeze in every test run.
+
+### What was tried and removed
+
+A `<plugin>.ini` shipped beside every converted plugin (Skyrim loads it with the plugin; measured
+live). Two settings, both taken out again the same day:
+
+- `iMaxQueuedPathingRequests=1000`. Refusals gone (0 refused, 12,565 accepted). A new game then
+  passed 82 main-quest cases in a row, every former freeze spot included, and ten more after the
+  known Bruma-battle crawl; it ended in a pathfinder deadlock right after
+  `player.moveto MQ16MartinElderCouncilMarker`. That deadlock (below) needs requests in flight when a
+  cell change cancels them, and a deeper queue holds more of them.
+- `bBackgroundPathing=0` (paths built where they are asked for: no queue, no cap, no workers). On the
+  battlefield 0 submissions failed, 9,420 accepted in 25 s. But mq04_cloud_ruler, run in one session
+  after its two preceding cases, failed 2 of 6 (and once in the full run) against 0 of 6 on default
+  settings: Jauffre stood on MQ04JauffreAccompanyMartin with a path the engine called complete, at
+  the same spot each time, 2,220 from the marker he had just been moved to. Reading: a path built in
+  the frame after a cross-cell move is built before the new area's navmesh is in. Cost, frames
+  uncapped: prison cell about 780 frames/s against 370-590, battlefield about 400 against 245.
+
+Neither is safe to ship to players for a fault they do not have at 1x; the cap now lives in the harness's
+`FAST_INI` (above).
+
+### The pathfinder deadlock (one of the "job-list hang" shapes)
+
+Capture of 2026-11-29 (temp/crash/hang_1129_172017.txt), the same shape as worklog row 535:
+- One job worker is in the path manager's per-frame pass `0x11d7150 -> 0x11d91b0 -> 0x11da110`.
+  `0x11da110` takes the results lock (server +8) and, holding it, drops last frame's collected jobs;
+  a job whose count reaches zero is destroyed (`0x11db150`), and that destructor waits for the job's
+  tasklet to stop running (`0xcff440`, a `Sleep(0)` spin).
+- All six path workers stand in `0x11d7cd0 -> 0x11d8d80 -> 0x1af7d0`: `0x11d8d80` posts a result and
+  needs that same results lock.
+- So the collector waits for a worker that waits for the collector. It is Bethesda's own lock order
+  and exists at the default cap too (row 535 was at 50); what a run controls is how many requests are
+  in flight when a cell change cancels them.
+
+### Still open
+
+- The pathfinder deadlock above is not fixed. Its jobs are destroyed through a virtual call under an
+  inline lock, so there is no call site to move; seen twice (row 535, and once with the cap at 1000).
+- A slower governor was tried first (hold the step while the queue is half full): the queue stayed
+  shallow, but 93 holds in 13 cases broke a case's real-time tick budget. Removed.
+- A cell change at 1x can still burst past 50; no such refusal has been measured in normal play.
+
+## <a id="own-list-copies"></a>Own-list copies: load-time placement sees the authored package list
+
+**Code:** `tes5_import/packages/own_copies.py`; `actor_wiring.npc_packages` / `own_list` put each copy on
+the actor's PKID; `pipeline_records` emits it beside its original. Test: `tests/test_own_copies.py`.
+
+**What both engines do at load (measured).** An off-screen actor starts where the first package on its OWN
+list that holds at load would put it. Real Fallout 3 on the headless Fallout instance, fresh load, AI frozen at
+once (`tai`): Red stands exactly on `xMS01RedLockedUp` (1312.00, 1240.74) in Germantown Police HQ, not in her
+Big Town clinic where she is placed; the AntAgonizer and the Mechanist stand on their `MS02...Battle` markers.
+Skyrim does the same with its PKID: with Red's PKID holding only her Big Town schedule, at the game-select prompt
+she already stood exactly on the `BigTownTownHall` spot of `BigTownRedEat8x2` (the first entry that held at 8:00).
+The FO3 decomp's `LowProcess::SetMobileObjectState` is NOT this: it replays MISSED Must Complete packages
+(`PackageList::CollectEligiblePackages` collects only those), and `MS01RedLockedUp` has no Must Complete.
+
+**Why our conversion diverged.** A package whose conditions read a quest or a quest-owned script variable is
+quest-owned: it reaches the actor only through a `TES4Packages` alias and may never sit on an NPC's PKID (the
+engine wedges at the main menu). Red's PKID kept only her schedule, Skyrim started her at her meal, her alias
+jail Travel walked her out through Big Town, and within 5000 of `xMS01BigTown` the higher `MS01RedToBigTown`
+took over; its OnPackageDone set MS01 80, so every new game announced "Big Trouble in Big Town".
+
+**The fix.** Each quest-owned package an actor lists gets an unowned copy (`<EditorID>OwnList`, FormID
+`derive_formid('PACK', (source FormID, 'OwnList'))`) in the same place of the actor's PKID: the one PACK converter
+with ownership hidden (direct references for alias inputs, no QNAM, Once Per Day cleared as on the quest-gated
+original). Converter-added gates (done latch, dialogue gate, conversation guards) are shared state, so a copy holds
+exactly when its original does, and in play the alias stack, which outranks the PKID, runs the original. A force
+greet is not copied (its Topic is patched after conversion by the original's FormID). A copy of a type other than
+Find, Follow, Eat, Sleep, Wander or Travel (0, 1, 3, 4, 5, 6) is a hold: the original's conditions and schedule on a
+Travel to the editor location, radius 0. Measured on the 29 actors where the two forms disagree, each from a fresh
+FO3 load: the hold matched 16 (Uncle Roe and the Canterbury residents in Roe's house, Mabel, Martha, Butch, two
+caravan brahmin), the full copy 6, both 2, neither 5. For a plugin with masters the owner is the real quest; when
+it is not running the copy runs where the alias does not, as the package did in the source game.
+
+<a id="own-copies-of-overridden-packages"></a>**A master package the plugin overrides gets its copy too.**
+`plan_own_copies` plans a copy for every quest-owned package of the plugin's export an actor lists, overrides
+of master packages included, so `pipeline_records.pack_records` writes the copy on the override branch as well.
+It used to skip it, and the PKID then named a missing PACK, which loops the engine's load forever
+([why](tes5_import_override.md#unresolvable-list-entry-loops)): Better Cities Full.esp had 92 such entries on 56
+NPCs, 0 after (confirmed in game 2026-12-16).
+
+**Blast radius.** No FormID moved (copies are new PACKs; only PKID lists change). Each game was started on the
+Skyrim test instance through TESGameSelect, as a player starts it, and every persistent actor's position read
+once the game had begun: for a build without copies, then twice for the build with them. Moves the two runs of
+the same build disagree on are noise (actors mid-door, sandbox picks); a move counts only when both runs agree.
+
+| Plugin | Copies | Actors | Noise | Real moves (with copies) | Start clock |
+|---|---|---|---|---|---|
+| Fallout3.esm | 1,139 | 1,835 | 19 | 25 (22) | 8:02 |
+| Oblivion.esm | 1,757 | 1,977 | 42 | 43 (38) | 8:01 |
+| FalloutNV.esm | 739 | 3,681 | 60 | 51 (5) | 23:02 |
+| Nehrim.esm | 517 | 2,451 | 3 | 4 (3) | 8:02 |
+
+- Fallout 3, against real FO3 on the headless Fallout instance: of the 22 copy moves, 18 now stand where real
+  FO3 has them (Red in her cell, Machete, Dominic, Uncle Roe and Joe Porter in Roe's house, the Mechanist and
+  the AntAgonizer, Princess, Zip, Sticky, Sammy, Forty, Mr. Brotch, Scribe Rothchild, Jericho, ...); Janet
+  Rockwell, Diego and one protectron are in the right room but not on the spot (closer than before); Doctor Li is
+  509 units off inside his 1,024-unit lab sandbox. The birth case (`fallout3_main` `cg00_birth`, MS01 80 not
+  done) passes 3/3 from a new game.
+- New Vegas, against real FNV at the same clock (23:02, Sunday): Ruby Nash (Vikki and Vance) and Marie Pappas
+  (asleep at home) stand where the new build puts them; Carlitos is 500 units off in the same Vault 21 room; Manny
+  Vargas is mid-patrol in both. Easy Pete starts on his porch chair (`EasyPeteChairRef`).
+- Oblivion and Nehrim have no headless source-game instance. Every Oblivion move read follows its own authored
+  package at 8:00: the Imperial Trading Company workers at work, Itius Hayn on his gate rounds, the Cloud Ruler
+  Blades in the great hall, Dairihill at the steward's audience, Bruma's priests at morning worship, Jeelius in
+  `MQ06JeeliusPrisoner`'s cell, the Fringe border guards at their wander center. Nehrim's 3 are within their own
+  patrol or work areas (up to 1,353 units).
+- Tested Oblivion quests: the full run on the 17:56 build with copies (main 94 of 95, the stop
+  `mq16_to_temple_district` = the escort walk class seen since run 53b). SE06's open stops were A/B'd from their
+  checkpoints against a scratch import of the same converter with copies switched off: `se06_kaneh_plans` (no
+  conversation; Kaneh on her own `aaaCreatureExterior1500`) and `se06_enter_passage` (Kaneh never reaches
+  XPCylarne01) fail identically on both, so neither comes from the copies.
+
+<a id="measure-through-the-selector"></a>An earlier measurement without TESGameSelect in the instance read every
+position during Skyrim's own cart opening (New Game had no game to start) and reported regressions such as Easy
+Pete indoors that do not happen when the game is chosen; `test_instance build` now always links the selector.
+
+<a id="start-clock"></a>**Compare start positions at the same clock.** Most actors start where their schedule
+puts them, so a comparison is only valid when both games start at the same hour and weekday. A converted game
+starts on Skyrim's clock (8:00, `GetDayOfWeek` 0), because `convert_GLOB` drops the engine globals; Fallout3.esm
+starts on its own (`GameHour` 12, `GameDaysPassed` 5, so a Friday). For the matched-clock measurement, a
+two-record FO3 `.esp` (GLOB `0x38` = 8.02, `0x39` = 7.33) was added to the headless Fallout instance. Placement
+happens at load, so the hour must be the load hour: at 7.95, Father Clifford took his 6-8 Eat package.
+
+**Tried and removed:** writing the start placement into the ESM (each actor re-placed at the end of its opening
+Travel, judged offline). Skyrim's own load-time placement overrides the ACHR position, so Red still started at her
+meal.

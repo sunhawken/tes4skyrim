@@ -1,6 +1,6 @@
 # asset_convert/nif/nif_converter.py - shader values
 
-**Code:** `asset_convert/nif/shaders.py`, `asset_convert/nif/geometry_shader.py`, `asset_convert/nif/nif_converter.py`, `asset_convert/texture/spec_mask.py`, `asset_convert/texture/luminance_textures.py`
+**Code:** `asset_convert/nif/shaders.py`, `asset_convert/nif/geometry_shader.py`, `asset_convert/nif/nif_converter.py`, `asset_convert/texture/spec_mask.py`, `asset_convert/texture/uncompressed_textures.py`
 
 ## Sky geometry takes the sky shader, not a world one
 <a id="sky-object-types"></a>
@@ -40,6 +40,23 @@ are the placed `SkySunBeam01-03` activators, set inside caves and mines. Routed
 through the sky shader they lost their alpha, z-buffer and double-sided
 properties and showed through walls; they take the ordinary FX path instead
 (effect shader, z-test on, z-write off, double-sided).
+
+## <a id="placeable-water"></a>FO3/FNV water geometry takes the water shader
+
+**Code:** `_build_water_shader` in `asset_convert/nif/geometry_shader.py`; `collect_shader_inputs`
+sets `is_water` in `asset_convert/nif/shaders.py`.
+
+FO3/FNV mark a water surface with `WaterShaderProperty`, a block with no texture: 8 FNV meshes,
+all under `water_placeable\`, and 26 FO3 meshes (25 there plus `architecture\urban\tenpenwater01.nif`).
+Every placed one is a PWAT model (13 of the FO3 meshes are named by no record). The converter used to ignore it, so the quad fell through to the
+lit path with the `white.dds` fallback and rendered as a flat white sheet. It now gets
+`BSWaterShaderProperty` with the values every vanilla flat plane (`Water512x512`, `Water1024`,
+`Water2048`, `Water2048x1024`) writes: SLSF1 `Z_Buffer_Test`, SLSF2 `ZBuffer_Write`, UV scale
+(1,1), water flags `Enabled | Highlight_Layer_Toggle | Water_Toggle`, water direction 0 (pyffi
+defaults it to 3). A mesh with vertex colors also gets `Vertex_Alpha`/`Vertex_Colors`, as
+`WaterPuddle01` does. The surface's color and reflections come from the ACTI's `WNAM`, see
+[placeable water](tes4_export_falloutnv.md#placeable-water). The collision (a water-material
+phantom box) already converted to vanilla's form.
 
 ## Lit or unlit: choosing the Effect shader
 <a id="fx-shader-discriminator"></a>
@@ -347,7 +364,18 @@ mod ships ONLY under `lowres`. Dropping the segment pointed them at nothing.
 So the shape's diffuse and authored normal keep the authored `lowres` path when
 `resolve_source_texture` finds its source, and otherwise take the full-res twin
 (`resolve_texture` in `shaders.py`); when neither exists the twin is kept. A
-derived `_n`/`_g` map for a `lowres` diffuse also tries the twin's.
+derived `_n`/`_g` map for a `lowres` diffuse also tries the twin's. A twin a hybrid chain borrows
+resolves into the shared mod's namespace
+([hybrid LOD meshes](tes4_export_morrowind.md#hybrid-lod-meshes)).
+
+**The reverse case falls back too** (`lowres_twin`): a full-res name with no source file but a `lowres`
+copy resolves to that copy. Morroblivion's hand-made `_far` meshes name `textures\morro\x\tx_daed_wall_01`
+and 12 other textures that it ships only under `textures\lowres\`. Hybrid Morrowind.esm reuses 7 of those
+meshes as its own LOD, and before this fallback their paths were written into the plugin's namespace
+(`textures\morrowind\morro\x\...`), where no file exists: 170 of 1,514 WrldMorrowind object tiles
+rendered purple. `borrow_assets` borrows the `lowres` copy on the same rule (`_texture_to_borrow`).
+Resolution order: the named file, the full-res twin of a `lowres` name, the `lowres` copy of a full-res
+name, the [top-level file](#top-level-texture-fallback).
 
 **A leading `data\` is stripped.** It is an authoring slip Oblivion tolerates (it
 resolves paths from the Data folder either way) and Skyrim does not. Measured
@@ -397,6 +425,13 @@ the extracted file is `textures/dungeons/ayleidruins/arstone02.dds`. The own
 tree's case-blind pass comes before the first fallback root, so a mod's own
 copy under another spelling is found before its master's, as on a filesystem
 that ignores case.
+
+A mesh outside any `meshes` tree has no own tree and goes straight to the
+fallback roots. Morrowind's worn armor and clothing are assembled in a temp
+folder (`assembled_armor_*`) before conversion; the resolver used to give up on
+them at once, so those 268 meshes never found a source texture. That hid, for
+one, the cut-out mask on `TX_C_Shirt_Expensive_1_a_UA`
+([blend-only-depth](#blend-only-depth)).
 
 The resolver runs about three times for every textured shape, so the folder
 listings behind that second pass are remembered (`_source_listing`), each with
@@ -495,6 +530,94 @@ median of 0.6 is the wrong number — it is dominated by vertex-faded shapes.
 
 Note the shape keeps `BSLightingShaderProperty` and needs no `NiAlphaProperty`:
 vanilla's refraction shapes carry neither an effect shader nor alpha blending.
+
+### <a id="fallout-refraction"></a>FO3/FNV author refraction in the shader flags
+
+**Code:** `shaders._harvest_pp_lighting`
+
+FO3/FNV have no `refractF` material name. They set `sf_refraction` (and
+`sf_fire_refraction`) on `BSShaderPPLightingProperty` and author a
+`refraction_strength`. Mister Handy's jet (`effects\fxmrhandyjet.nif`,
+`RefractCloud04:0`: `FXWHITE.dds`, strength 0.04) was read as an ordinary lit
+surface and drew as opaque white squares around every Mister Handy. The flag now
+marks the shape refractive and its authored strength replaces the vanilla median.
+
+## <a id="fallout-shader-clamp"></a>FO3/FNV clamp mode comes from the shader property
+
+**Code:** `uv_transform.apply_static_uv` (`clamp`), `shaders.collect_shader_inputs`
+
+FO3/FNV `BSShaderPPLightingProperty` and `BSShaderNoLightingProperty` carry
+their own `texture_clamp_mode`. A shape may also keep an `NiTexturingProperty`
+(the one its texture-transform controllers animate), whose base map can say
+something else. On the Overseer's terminal (`VMonitorBank:2`,
+`VOverseerTerminal01:1`) and Mister Handy's jet plane, the shader property says
+3 (wrap) and the `NiTexturingProperty` says 0 (clamp). We copied the 0, so the
+scrolling screen texture clamped to one edge color and the screens drew flat
+pale blue. The shader property's mode now wins; Oblivion has no such property
+and keeps the base map's.
+
+## <a id="opaque-fx-writes-depth"></a>An effect shader with no alpha property writes depth
+
+**Code:** `geometry_shader._build_effect_shader`
+
+Vanilla census (500 of the 2,199 meshes in `references/Skyrim Meshes` that
+carry a `BSEffectShaderProperty`, 916 shapes): every effect-shader shape with
+no `NiAlphaProperty` has `slsf_2_z_buffer_write` on (77 of 77), and depth write
+is off only on shapes an `NiAlphaProperty` blends (631). We wrote it off on
+every effect shape, so an unblended one, such as FO3's terminal screens
+(`BSShaderNoLightingProperty` on `VOverseerTerminal01.nif`'s `VMonitorBank:2`
+and `VOverseerTerminal01:1`), drew as a see-through hole. Depth write now
+follows the alpha property.
+
+## <a id="blend-only-depth"></a>A lit shape blending a cut-out mask gets vanilla's plant cut
+
+**Code:** `geometry_shader.cut_mask_cards`, `shaders.is_cutout_mask`
+
+Morrowind authors its foliage blend-only (`0x00ED`: blend SRC_ALPHA /
+INV_SRC_ALPHA, no test); its own engine and OpenMW draw blended objects sorted
+back to front last. In Skyrim a blend-only lit shape draws its leaf cards as
+hard-edged dark or pale triangles over whatever lies behind them. Reproduced on
+the headless instance on the High preset (the Low preset hides it) with
+`flora_bush_01` (vanilla `Tx_leaves_03`, clean alpha) in the Ascadian Isles.
+
+Vanilla census (`references/Skyrim Meshes`, `plants`, `landscape/trees`,
+`landscape/grass`; 259 meshes): every plant cut-out is test-only, GREATER,
+never blended; thresholds 112 (97 shapes), 128 (91), 127 (67), the rest
+scattered from 10 to 160. Over `plants`, `landscape`, `clutter` and
+`architecture` (5,246 meshes) blend-only lit shapes exist only on genuinely
+see-through surfaces (glass, honey, a forge); the one blend-only landscape
+shape is a stump.
+
+So a lit shape whose blend is SRC_ALPHA / INV_SRC_ALPHA, with no test or a test
+at threshold 0, and whose diffuse alpha `parallax.classify_alpha` calls a
+cut-out mask (`binary` or `bimodal`, the TES4AutoParallaxer limits) becomes
+test-only GREATER 128, the cut our SpeedTree leaves and LOD billboards already
+use. Every other alpha stays as authored. The textures this touches split
+cleanly: the masks (leaves, lichens, thatch, banners, hair) hold at most ~32%
+texels between 1 and 254; glass, window panes, water, lava and glows hold
+44-100% there, and the glass has no fully clear texel at all, so it keeps its
+blend. Other blend modes (additive and the rest) are left alone, and effect
+shaders already turn depth write off when they blend
+([above](#opaque-fx-writes-depth)). Authored tests above 0 (Morroblivion's
+twin cuts at 32 and 64) are kept.
+
+Measured A/B on the same bush (loose override, same scene):
+
+- blend-only `0x00ED`: the card triangles.
+- blend + GREATER 1 (the first version of this fix, meant to cut only fully
+  clear texels): no triangles from the side, but a black blocky outline round
+  every leaf and black card-shaped patches seen from above. The test also
+  stops Skyrim blending the shape, so the same rule would have turned glass,
+  panes and glows solid.
+- blend + GREATER 128 and test-only GREATER 128: clean.
+
+Hybrid Morrowind.esm after the rule: test-only lit shapes went from 629 to
+1,561. Of the 299 lit shapes still blending without an effective test, no
+diffuse is a mask: 67 are flat-alpha glass, panes, water and lava (`empty`), 105
+have no alpha channel, 103 are soft or see-through (`quantised`/`height`: glows,
+clouds, smoke, the Bitter Coast pod plant, one moss), and 53 name a texture
+Morrowind never shipped. The shared Morroblivion Hybrid Assets mod: 29 left,
+none a mask.
 
 ## The emissive color, and when `own_emit` is cleared
 <a id="emissive-own-emit"></a>
@@ -893,7 +1016,7 @@ own. All-white is neutral and is what the in-game test shipped.
 **Code:** `SPEC_STRENGTH` in `asset_convert/nif/shaders.py`
 
 EVERY shape gets the same specular strength. Where a source has no usable mask,
-`landscape_normals.normalize_specular_alpha` bakes a constant 64/255 into the
+the texture repair (`_normal_mask` in `texture_repair.py`) bakes a constant 64/255 into the
 texture instead — 64/255 = 0.251, i.e. EXACTLY the per-mesh 0.25 this used to
 write, so the two encodings render identically.
 
@@ -1014,6 +1137,16 @@ glow and does not is far more noticeable than one that is merely flat.
 A named glow path that resolves nowhere is counted and dropped, never invented —
 absence of glow is the neutral state.
 
+**Only an Oblivion-made diffuse derives.** Morrowind's engine reads glow from the
+NiTexturingProperty glow slot alone (OpenMW's `nifloader.cpp` walks the slots and
+never derives a name), and Morrowind's own `_G` files are gauntlet and greave
+textures: `TX_A_chitin_G`, `TX_A_netch_G`, `TX_C_pantscommon_3b_G`. Deriving them
+made **609** shapes in Morrowind.esm glow-shaded, most of them armor and clothing
+lit up by their own greave texture. So a Morrowind source (`MORROWIND_SOURCE`, set
+by `run_morrowind_fixups` from the NIF version) derives only when its diffuse is a
+Morroblivion twin, whose `_g` Morroblivion authored as a real Oblivion glow map
+(`txuwuwaraxeuglassu00_g` on the glass weapons).
+
 ## Shader float controllers: the flags Oblivion does not set
 <a id="shader-float-controller-flags"></a>
 
@@ -1053,6 +1186,22 @@ Harvesting skips `TT_ROTATE` (no Skyrim equivalent), non-base texture slots
 cannot be translated — a `NiBlendFloatInterpolator` is driven by a
 `NiControllerManager` sequence rather than inline keys (**46/127** in Nehrim, all
 on skull/fireball meshes), and a single key is a constant, not an animation.
+
+## <a id="skinned-effect-shapes"></a>Skinned effect shapes carry SLSF1_Skinned too
+
+**Code:** `_mark_skinned` in `asset_convert/nif/geometry_shader.py`
+
+The renderer applies bone deforms only to a shape whose shader sets
+`SLSF1_Skinned`; without it a skinned shape draws frozen in its bind pose.
+The flag was set only on `BSLightingShaderProperty`, so a skinned shape
+converted to `BSEffectShaderProperty` (a flip-book or unlit FX surface) stood
+in bind pose while the lit body beside it animated: the Oblivion flame
+atronach's fire layer (`Flame Atronach:0`) held its arms straight out over a
+walking body. Every skinned effect shape in vanilla's actor meshes sets the
+flag (`atronachflame.nif`, `fxatronachstormskinlightning.nif`,
+`wolffire.nif`, ...; none leave it clear), so both shader classes now get it.
+Confirmed on the headless instance: the same shipped mesh with only this bit
+set animates its fire with the body.
 
 ## The Oblivion property enums the converter keys off
 <a id="ob-enums"></a>

@@ -16,17 +16,23 @@ from script_convert.message_menus import (CHARGEN_BIRTHSIGN_GLOBAL, CHARGEN_CLAS
 from tes4_export.record_types.morrowind import MW_SKILL_TO_TES4
 from tes4_export.record_types.morrowind_quiz import QUIZ_SIG
 
+from core.plugin_masters import is_tes3_export
 from ..base.equivalents import RACE_MAP, SKYRIM_VAMPIRE_RACES
 from ..base.owned_records import (CHARGEN_REQUEST_GLOBAL, DIALOGUE_OPEN_GLOBAL, PLAYER_ATTRIBUTE_GLOBALS,
-                                  TES4_ATTRIBUTE_NAMES, WELL_KNOWN_PROPERTIES, owner_row)
+                                  TALKED_TO_PC_FACTION, TES4_ATTRIBUTE_NAMES, WELL_KNOWN_PROPERTIES, owner_row)
 from ..base.race_lookup import tes4_race_edid
-from ..base.text_reader import get_float, get_int, get_str, parse_export_file
-from ..dialogue.morrowind_sidecar import (ACTORS_TABLE, RACES_TABLE, SIDECAR_DIR,
-                                          SKILLS_TABLE, is_tes3_export, plugin_stem)
-from ..dialogue.morrowind_teleport import TELEPORTS_TABLE, copy_rows
+from ..base.text_reader import get_float, get_formid, get_int, get_str, parse_export_file
+from ..dialogue.morrowind_sidecar import (ACTORS_TABLE, GMST_TABLE, PERSUADE_INDEX, RACES_TABLE, SIDECAR_DIR,
+                                          SKILLS_TABLE, plugin_stem)
+from ..dialogue.morrowind_teleport import EFFECT_FORMS_TABLE, TELEPORTS_TABLE, copy_rows
 from ..record_types.crime import bounty_rows
+from ..record_types.projectile_falloutnv import blast_damage
+from .custom_skill_items import custom_skill_item_rows, reset_skill_effects
+from .disposition import disposition_rows
+from .karma_falloutnv import karma_rows
 from .misc_stats import stat_lines
-from .stat_factions import faction_rows
+from .special_falloutnv import START_ATTRIBUTE, custom_governing_rows, skill_rows
+from .stat_factions import FALLOUT_SKILL_AVS, faction_rows
 
 #: Player attribute globals `strength=Plugin.esm|FormID`, then stat factions `faction.<TES4 av>=...`.
 ATTRIBUTES_TABLE = 'attributes_formid.txt'
@@ -36,6 +42,20 @@ CHARGEN_TABLE = 'chargen.txt'
 
 #: The Statistics tab's standing globals, misc stats and their labels.
 STATS_TABLE = 'stats.txt'
+
+#: Morrowind.esm's persuasion settings and window text, `name=type,value` (#persuasion-in-skyrims-dialogue).
+PERSUASION_GMSTS = (
+    'fFatigueBase=f,1.25', 'fFatigueMult=f,0.5', 'fPersonalityMod=f,5.0', 'fLuckMod=f,10.0',
+    'fReputationMod=f,1.0', 'fLevelMod=f,5.0', 'fBribe10Mod=f,35.0', 'fBribe100Mod=f,75.0',
+    'fBribe1000Mod=f,150.0', 'fPerDieRollMult=f,0.30000001192092896', 'fPerTempMult=f,1.0',
+    'iPerMinChance=i,5', 'iPerMinChange=i,10',
+    'sPersuasionMenuTitle=s,Persuasion', 'sAdmire=s,Admire', 'sIntimidate=s,Intimidate', 'sTaunt=s,Taunt',
+    'sBribe 10 Gold=s,Bribe 10 Gold', 'sBribe 100 Gold=s,Bribe 100 Gold', 'sBribe 1000 Gold=s,Bribe 1000 Gold',
+    'sAdmireSuccess=s,Admire Success', 'sAdmireFail=s,Admire Fail',
+    'sIntimidateSuccess=s,Intimidate Success', 'sIntimidateFail=s,Intimidate Fail',
+    'sTauntSuccess=s,Taunt Success', 'sTauntFail=s,Taunt Fail',
+    'sBribeSuccess=s,Bribe Success', 'sBribeFail=s,Bribe Fail', 'sGold=s,Gold', 'sCancel=s,Cancel',
+)
 
 #: TES4 skill index (actor value - 12) -> its namesake TES3 skill index.
 TES4_SKILL_TO_MW = {0: 1, 1: 8, 2: 5, 3: 0, 4: 4, 5: 26, 6: 3, 7: 16, 8: 11, 9: 13,
@@ -127,6 +147,11 @@ def actor_lines(npcs: list, creatures: list, specs: dict) -> list:
     return lines
 
 
+def persuade_lines(npcs: list) -> list:
+    """`FormID=EditorID` for each NPC_ the runtime persuades in Skyrim's dialogue: its NPC_.txt row's key."""
+    return [f"{get_str(rec, 'FormID')}={get_str(rec, 'EditorID')}" for rec in npcs if get_str(rec, 'EditorID')]
+
+
 def global_lines(plugin: str, masters: list) -> list:
     """attributes_formid.txt rows for the attribute globals this plugin itself holds."""
     rows = []
@@ -135,7 +160,13 @@ def global_lines(plugin: str, masters: list) -> list:
         fid = WELL_KNOWN_PROPERTIES.get(edid, 0)
         if fid and fid >> 24 == len(masters):
             rows.append(f'{name}={plugin}|{fid:08X}')
-    return rows
+    return rows + talked_rows(plugin, masters)
+
+
+def talked_rows(plugin: str, masters: list) -> list:
+    """The `talkedtopc` row for the talked-to-player faction this plugin itself holds."""
+    fid = WELL_KNOWN_PROPERTIES.get(TALKED_TO_PC_FACTION, 0)
+    return [f'talkedtopc={plugin}|{fid:08X}'] if fid and fid >> 24 == len(masters) else []
 
 
 def chargen_lines(plan: dict, plugin: str, masters: list) -> list:
@@ -208,9 +239,80 @@ def _write(path: str, lines: list) -> int:
     return 1
 
 
-def write_attribute_tables(by_type: dict, writer, output_path: str) -> int:
+def weapon_skill_rows(weapons: list, plugin: str, masters: list) -> list:
+    """`weapon.<skill>=Plugin|FormID` for each WEAP whose authored skill is a custom skill,
+    plus `|<damage>` when its projectile explodes (what one blast trains).
+    See: docs/commentary/tes_runtime_custom_skills.md#explosives-experience
+    """
+    rows = []
+    for rec in weapons:
+        skill = FALLOUT_SKILL_AVS.get(get_int(rec, 'DNAM.Skill', -1))
+        if skill:
+            row = owner_row(f'weapon.{skill.lower()}', get_formid(rec, 'FormID'), plugin, masters)
+            blast = blast_damage(get_formid(rec, 'DNAM.Projectile'))
+            rows.append(f'{row}|{blast:g}' if blast > 0 else row)
+    return rows
+
+
+#: Each custom skill's own AVIF, by FO3/FNV actor value: AVIF FormID is 0x490 + actor value.
+_SKILL_AVIF_AV = {'Science': 40, 'Explosives': 35, 'Guns': 41}
+#: Skills that merge several Fallout skills keep the runtime's own name, not one source AVIF's FULL.
+_MERGED_SKILLS = frozenset({'Guns'})
+_AVIF_FORMID_BASE = 0x490
+
+
+def skill_text_rows(avifs: list) -> list:
+    """`name.<skill>=FULL` (not for a merged skill) and `desc.<skill>=DESC` from each custom skill's AVIF."""
+    by_fid = {get_formid(rec, 'FormID') & 0xFFFFFF: rec for rec in avifs}
+    rows = []
+    for skill, av in _SKILL_AVIF_AV.items():
+        rec = by_fid.get(_AVIF_FORMID_BASE + av)
+        if not rec:
+            continue
+        if skill not in _MERGED_SKILLS:
+            rows.append(f'name.{skill.lower()}={table_field(get_str(rec, "FULL"))}')
+        rows.append(f'desc.{skill.lower()}={table_field(get_str(rec, "DESC"))}')
+    return rows
+
+
+def write_skill_table(by_type: dict, writer, output_path: str, fallout: bool, master_export=None) -> int:
+    """Stage a plugin's custom skill rows for MorrowindRuntime: a FO3/FNV
+    plugin's stat factions, attribute globals, training weapons, names, karma and
+    start tables, and any plugin's skill books and skill effects; files written.
+
+    See: docs/commentary/tes_runtime_custom_skills.md#design
+    See: docs/commentary/tes_runtime_karma.md#design
+    """
+    plugin = os.path.basename(output_path)
+    out_dir = os.path.join(os.path.dirname(output_path), SIDECAR_DIR, plugin_stem(plugin))
+    lines = (faction_rows(plugin, writer.masters)
+             + weapon_skill_rows(by_type.get('WEAP', []), plugin, writer.masters)
+             + skill_text_rows(by_type.get('AVIF', []))
+             + karma_rows(by_type, master_export, plugin, writer.masters, table_field)
+             + global_lines(plugin, writer.masters) + custom_governing_rows() if fallout else [])
+    lines += custom_skill_item_rows(by_type.get('BOOK', []), plugin, writer.masters)
+    reset_skill_effects()
+    tables = {ATTRIBUTES_TABLE: lines, **(_fallout_start_tables(plugin, writer.masters) if fallout else {})}
+    if any(tables.values()):
+        os.makedirs(out_dir, exist_ok=True)
+    return sum(_write(os.path.join(out_dir, table), rows) for table, rows in tables.items())
+
+
+def _fallout_start_tables(plugin: str, masters: list) -> dict:
+    """A FO3/FNV plugin's SKIL rows, its player's start (every attribute at the
+    shared start) and its attribute-screen request row, by table.
+    See: docs/plans/character_sheet.md#special
+    """
+    start = {'EditorID': 'Player', **{f'DATA.{name}': START_ATTRIBUTE for name in TES4_ATTRIBUTE_NAMES}}
+    request = WELL_KNOWN_PROPERTIES.get(CHARGEN_REQUEST_GLOBAL, 0)
+    return {SKILLS_TABLE: skill_rows(),
+            ACTORS_TABLE: [_actor_line(start, [0] * len(MW_SKILL_TO_TES4))],
+            CHARGEN_TABLE: [owner_row('form.request', request, plugin, masters)] if request else []}
+
+
+def write_attribute_tables(by_type: dict, writer, output_path: str, persuasion: bool = True) -> int:
     """Stage this TES4 plugin's own SKIL, RACE, NPC_/CREA, global, attribute-effect
-    and statistics tables; files written."""
+    and statistics tables, and the persuasion tables when its game persuades; files written."""
     plugin = os.path.basename(output_path)
     out_dir = os.path.join(os.path.dirname(output_path), SIDECAR_DIR, plugin_stem(plugin))
     specs, skills = skill_lines(by_type.get('SKIL', []))
@@ -218,7 +320,10 @@ def write_attribute_tables(by_type: dict, writer, output_path: str) -> int:
               ACTORS_TABLE: actor_lines(by_type.get('NPC_', []), by_type.get('CREA', []), specs),
               ATTRIBUTES_TABLE: (global_lines(plugin, writer.masters)
                                  + faction_rows(plugin, writer.masters)),
-              TELEPORTS_TABLE: copy_rows(plugin, len(writer.masters))}
+              TELEPORTS_TABLE: copy_rows(plugin, len(writer.masters)),
+              EFFECT_FORMS_TABLE: disposition_rows(plugin, writer.masters),
+              PERSUADE_INDEX: persuade_lines(by_type.get('NPC_', [])) if persuasion else [],
+              GMST_TABLE: list(PERSUASION_GMSTS) if persuasion else []}
     if not any(tables.values()) and not os.path.isdir(out_dir):
         return 0
     os.makedirs(out_dir, exist_ok=True)

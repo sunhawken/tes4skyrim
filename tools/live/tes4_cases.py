@@ -11,6 +11,7 @@ See: docs/commentary/headless_testing.md#tes4-quest-cases
 import os
 import re
 import struct
+import time
 
 from tes5_import.base.tes5_reader import masters, subrecords, walk, zstr
 from tools.live.game_bridge import Bridge, BridgeError
@@ -21,13 +22,20 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 VANILLA_MASTERS = ('skyrim.esm', 'update.esm', 'dawnguard.esm', 'hearthfires.esm', 'dragonborn.esm')
 #: The TES4 header flag that makes a plugin light: it takes no full load index.
 LIGHT_FLAG = 0x200
+#: The TES4 header flag that loads a plugin among the masters, before every plain plugin.
+MASTER_FLAG = 0x1
 #: Steps whose argument is a single reference the runner acts on.
 TARGET_STEPS = ('talk', 'activate', 'take', 'approach', 'defend', 'follow')
 COMPARE = re.compile(r'^(.*?)\s*(==|!=|>=|<=|>|<)\s*(-?\d+(?:\.\d+)?)\s*$')
 QUEST_VAR = re.compile(r'^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$')
 TARGETED = re.compile(r'^([A-Za-z_]\w*|[0-9A-Fa-f]{8})\.(.+)$')
+#: A `run` line that runs only while its condition holds: `when <condition>: <console line>`.
+GUARDED = re.compile(r'^when\s+(.+?):\s+(.+)$', re.I)
+#: Seconds a console line refused as E_LOADING (a loading screen or a game-freezing PlayBink) is offered again.
+LOADING_RETRY_SECONDS = 150
 NUMBER = re.compile(r'(?:>>|=)\s*(-?\d+(?:\.\d+)?)')
-TOKEN = re.compile(r'\w+')
+#: A console token: a name or FormID, or `#<token>`, which goes to the game as written (a Skyrim FormID).
+TOKEN = re.compile(r'#?\w+')
 HEX_ID = re.compile(r'^[0-9A-Fa-f]{8}$')
 POINT = re.compile(r'^-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?$')
 #: The prefix a converted record carries when its TES4 EditorID is taken in Skyrim.esm (MQ00 -> TES4MQ00).
@@ -97,10 +105,11 @@ class Names:
 
 
 def load_order(plugins_txt: str) -> list:
-    """The lowercased plugins holding a full load index, in index order."""
+    """The lowercased plugins holding a full load index, in index order: masters first, as the engine sorts them."""
     with open(plugins_txt, encoding='utf-8') as f:
         enabled = [line.strip().lstrip('*').lower() for line in f if line.strip().startswith('*')]
-    return list(VANILLA_MASTERS) + [name for name in enabled if not is_light(name)]
+    full = [name for name in enabled if not header_flags(name) & LIGHT_FLAG and not name.endswith('.esl')]
+    return list(VANILLA_MASTERS) + sorted(full, key=lambda n: not (n.endswith('.esm') or header_flags(n) & MASTER_FLAG))
 
 
 def converted_esm(name: str) -> str:
@@ -113,15 +122,13 @@ def converted_esm(name: str) -> str:
     return ''
 
 
-def is_light(name: str) -> bool:
-    """Whether plugin `name` loads as a light plugin (.esl, or the ESL flag)."""
-    if name.endswith('.esl'):
-        return True
+def header_flags(name: str) -> int:
+    """The TES4 header flags of converted plugin `name` (0 when it was not converted here)."""
     path = converted_esm(name)
     if not path:
-        return False
+        return 0
     with open(path, 'rb') as f:
-        return bool(struct.unpack('<I', f.read(12)[8:12])[0] & LIGHT_FLAG)
+        return struct.unpack('<I', f.read(12)[8:12])[0]
 
 
 def index_plugin(names: Names, path: str, order: list) -> None:
@@ -168,9 +175,22 @@ def prepare(cases: str, names: Names, out: str) -> str:
     into its runtime FormID; `out`. Fails before launch on a name no plugin has."""
     with open(cases, encoding='utf-8') as f:
         lines = [prepared_line(line, names) for line in f]
+    check_inside_cases(lines, cases)
     with open(out, 'w', encoding=GAME_ENCODING) as f:
         f.writelines(lines)
     return out
+
+
+def check_inside_cases(lines: list, path: str) -> None:
+    """Raises ValueError on a step outside `case` ... `end`: the runner adds it to the case before."""
+    inside = False
+    for number, line in enumerate(lines, 1):
+        word = line.strip().split(' ', 1)[0].lower()
+        if not word or word.startswith('#'):
+            continue
+        if not inside and word != 'case':
+            raise ValueError('%s:%d: a step outside any case: %s' % (path, number, line.strip()))
+        inside = word != 'end'
 
 
 def prepared_line(line: str, names: Names) -> str:
@@ -179,6 +199,9 @@ def prepared_line(line: str, names: Names) -> str:
     a `hear` speaker that is not `any`."""
     word, _, rest = line.strip().partition(' ')
     word, rest = word.lower(), rest.strip()
+    if word == 'follow' and len(rest.split()) == 2:
+        target, gap = rest.split()
+        return 'follow %s %s\n' % (names.target(target.strip('"')), gap)
     if word in TARGET_STEPS and rest:
         return '%s %s\n' % (word, names.target(rest.strip('"')))
     if word == 'walk' and rest and not POINT.match(rest):
@@ -201,9 +224,11 @@ def resolved(text: str, names: Names) -> tuple:
         return ref, command
 
     def swap(match) -> str:
-        """A name's or TES4 FormID's runtime id, a quest's EditorID, else the token."""
+        """A name's or TES4 FormID's runtime id, a quest's EditorID, else the token; a short number stays one."""
         token = match.group(0)
-        if token.lower() in CONSOLE_WORDS:
+        if token.startswith('#'):
+            return token[1:]
+        if token.lower() in CONSOLE_WORDS or (token.isdigit() and not HEX_ID.match(token)):
             return token
         fid = names.runtime(token) or (names.from_tes4(token) if HEX_ID.match(token) else 0)
         return '%08X' % fid if fid else names.quest(token) or token
@@ -213,20 +238,41 @@ def resolved(text: str, names: Names) -> tuple:
 
 def console(bridge: Bridge, text: str, names: Names) -> tuple:
     """(ok, output) of one console line, names resolved; not ok when the
-    engine rejected the command or the bridge failed."""
-    try:
-        ref, command = resolved(text, names)
-        output = bridge.console(command, ref=None if ref is None else int(ref, 16))
-    except (BridgeError, SystemExit) as error:
-        return False, 'ERROR %s' % error
-    return not Bridge.is_unknown_command(output.splitlines()), output.strip()
+    engine rejected the command or the bridge failed. A line the game could not
+    take yet (E_LOADING: loading screen, outro movie) is offered again for up to
+    LOADING_RETRY_SECONDS.
+    See: docs/commentary/headless_testing.md#a-movie-is-not-a-hang
+    """
+    give_up = time.time() + LOADING_RETRY_SECONDS
+    while True:
+        try:
+            ref, command = resolved(text, names)
+            output = bridge.console(command, ref=None if ref is None else int(ref, 16))
+            return not Bridge.is_unknown_command(output.splitlines()), output.strip()
+        except BridgeError as error:
+            if error.code != 'E_LOADING' or time.time() > give_up:
+                return False, 'ERROR %s' % error
+            time.sleep(1.0)
+        except SystemExit as error:
+            return False, 'ERROR %s' % error
+
+
+def run_line(bridge: Bridge, line: str, names: Names) -> tuple:
+    """(ok, output) of one `run` line; `when <condition>: <line>` runs its line only while the condition holds.
+
+    See: docs/commentary/headless_testing.md#guarded-run-lines
+    """
+    guarded = GUARDED.match(line.strip())
+    if guarded and not judge(bridge, guarded.group(1), names).startswith('1 '):
+        return True, 'skipped: %s is not true' % guarded.group(1)
+    return console(bridge, guarded.group(2) if guarded else line, names)
 
 
 def run_body(bridge: Bridge, body: str, names: Names) -> str:
     """The runner's answer to a `run`: `1`, or `0 "<the failing line and output>"`."""
     for line in body.splitlines():
         if line.strip():
-            ok, output = console(bridge, line, names)
+            ok, output = run_line(bridge, line, names)
             print('run %s -> %s' % (line.strip(), output))
             if not ok:
                 return '0 "%s: %s"' % (line.strip().replace('"', "'"), output.replace('"', "'")[:200])
@@ -257,10 +303,14 @@ def script_variable(bridge: Bridge, ref: str, name: str, names: Names):
 
 
 def judge(bridge: Bridge, condition: str, names: Names) -> str:
-    """The runner's answer to a `judge`: the first ` || ` alternative that holds, else the last one's."""
+    """The runner's answer to a `judge`: the first ` || ` alternative that holds, else the last one's. An
+    alternative of ` && ` parts holds when every part does, and answers with its first part that does not."""
     verdict = '-1 null'
     for choice in condition.split(' || '):
-        verdict = judge_one(bridge, choice, names)
+        for part in choice.split(' && '):
+            verdict = judge_one(bridge, part, names)
+            if not verdict.startswith('1 '):
+                break
         if verdict.startswith('1 '):
             break
     return verdict

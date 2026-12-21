@@ -23,21 +23,25 @@ import struct
 
 from asset_convert.sources import source_registry
 from output_layout import plugin_esm
+from core.runtime_paths import SIDECAR_DIR
 from core.skyrim_language import text_codec
-from core.plugin_masters import (export_root, export_source,
+from core.plugin_masters import (export_root, is_tes3_export,
                                  get_masters_from_binary,
                                  masters_from_export_header)
-from tes4_export.morrowind_ids import encode_editor_id, load_index
-from tes4_export.morrowind_patch import PATCH_NAME, START_SCRIPTS_SIG
+from asset_convert.nif.morroblivion_textures import PATCH_NAME
+from tes4_export.morrowind_ids import START_SCRIPTS_SIG, encode_editor_id, load_index
 
 from .morrowind_placements import (PLACED_EXPORTS, SCRIPTED_EXPORTS, SCRIPTED_TYPES, TES4_PLUGIN_PREFIX,
                                    cell_place, export_records, first_placements, folder_tables,
                                    forget_folder_tables, master_scripted,
                                    placement, rebased_formid)
+from asset_convert.sources.tes3_chain import source_chain
 from .morrowind_sidecar_source import (forget_gathered, gather,
-                                       own_dialogue_blocks, source_chain,
+                                       own_dialogue_blocks,
                                        spell_kinds, weapon_kinds)
+from .morrowind_owner_gates import OWNER_GATES_TABLE, owner_gate_rows
 from .morrowind_temples import skyrim_rows
+from ..base.equivalents import tes3_lockpick_form
 from ..record_types.magic_morrowind import effect_form_rows
 from ..record_types.weather_morrowind import weather_rows
 from ..actors.brawl import brawl_rows
@@ -51,17 +55,17 @@ from .morrowind_travel import (CELL_REGIONS_TABLE, EXTERIOR_NAMES_TABLE, TRAVEL_
                                marker_index, shown_exterior_names, travel_lines)
 from .say_morrowind import SAY_TABLE, say_rows
 
-#: Where the runtime looks, relative to a plugin's output root.
-SIDECAR_DIR = os.path.join('SKSE', 'Plugins', 'MorrowindRuntime')
-
 #: The dialogue as the SIDECAR names it; topics first, a response needs one.
 DIALOGUE_FILES = ('DIAL.txt', 'INFO.txt')
 
 #: The same two in the EXPORT, which keeps tes4_export's TES3 signatures.
-_EXPORT_DIALOGUE = ('MWDI.txt', 'MWIN.txt')
+EXPORT_DIALOGUE = ('MWDI.txt', 'MWIN.txt')
 
 #: The FormID -> TES3 id index the activation hook routes on.
 ACTOR_INDEX = 'NPC__index.txt'
+
+#: The same index for actors that keep Skyrim's dialogue and are only persuaded through the runtime.
+PERSUADE_INDEX = 'NPC__persuade.txt'
 
 #: The compiler's tables: `name=type,value`, `script=t:var,...`, `object=script`.
 GLOBALS_TABLE = 'GLOB.txt'
@@ -166,8 +170,8 @@ _DECLARATION = re.compile(r'^\s*(short|long|float)\s+([A-Za-z_][A-Za-z0-9_]*)',
                           re.IGNORECASE)
 
 def plugin_stem(plugin_name: str) -> str:
-    """`Morrowind.esm` -> `Morrowind`, the per-plugin sidecar folder name."""
-    return os.path.splitext(os.path.basename(plugin_name))[0]
+    """`Morrowind.esm` -> `Morrowind`, the per-plugin sidecar folder name; trailing spaces stripped."""
+    return os.path.splitext(os.path.basename(plugin_name))[0].rstrip()
 
 
 def sidecar_dir(output_path: str, plugin_name: str) -> str:
@@ -568,6 +572,19 @@ def _weapon_types(gathered: dict) -> dict:
             in weapon_kinds(gathered.get('table_records', [])).items()}
 
 
+def item_lines(dirs: list, root: str, gathered: dict) -> list:
+    """The items table, each TES3 lockpick naming the Skyrim.esm form it becomes.
+
+    See: docs/commentary/tes5_import_pipeline.md#morrowind-lockpicks
+    """
+    picks = gathered.get('lockpicks', set())
+    lines = _owned_lines(dirs, root, gathered.get('items', {}), _ITEM_EXPORTS,
+                         _ITEM_TYPES, _weapon_types(gathered))
+    return [f'{edid}=Skyrim.esm|{tes3_lockpick_form(edid):08X}'
+            if edid.lower() in picks else line for edid, line in
+            ((line.split('=', 1)[0], line) for line in lines)]
+
+
 def _line_ids(gathered: dict, table: str) -> dict:
     """`{lower id: id}` for a gathered table whose values are `id=...` lines."""
     return {key: line.split('=', 1)[0]
@@ -730,9 +747,7 @@ def write_script_tables(export_dir: str, out_dir: str, plugin_name: str,
                                                            by_formid),
                                            plugin_name))
             + _write_lines(os.path.join(out_dir, ITEMS_TABLE),
-                           _owned_lines(dirs, root, ids.get('items', {}),
-                                        _ITEM_EXPORTS, _ITEM_TYPES,
-                                        _weapon_types(ids)))
+                           item_lines(dirs, root, ids))
             + _write_lines(os.path.join(out_dir, REFS_TABLE),
                            _ref_lines(dirs, root, ids.get('objects', {})))
             + _write_lines(os.path.join(out_dir, BASES_TABLE),
@@ -780,7 +795,7 @@ def _stage_dialogue(export_dir: str, out_dir: str, present: list,
     """
     if not chain:
         for name in present:
-            staged_as = DIALOGUE_FILES[_EXPORT_DIALOGUE.index(name)]
+            staged_as = DIALOGUE_FILES[EXPORT_DIALOGUE.index(name)]
             shutil.copyfile(os.path.join(export_dir, name),
                             os.path.join(out_dir, staged_as))
         return len(present) + _write_lines(
@@ -835,11 +850,6 @@ def _journal_quests(writer, out_dir: str, plugin_name: str,
     packages = write_ai_packages(writer, out_dir, plugin_name, export_dir)
     print(f'    sidecar: {packages} AI package(s) written as PACK')
     return 1 if quests else 0
-
-
-def is_tes3_export(export_dir: str) -> bool:
-    """True when this export came from TES3, by its `_HEADER.txt` source."""
-    return export_source(export_dir) == 'TES3'
 
 
 def _converted_sounds(esm_path: str, own_only: bool = False) -> dict:
@@ -1043,7 +1053,7 @@ def _teleport_tables(export_dir: str, output_path: str, plugin_name: str,
                            + brawl_rows(plugin_name, writer.masters)
                            + vampirism_rows(plugin_name, writer.masters)
                            + weather_rows(plugin_name, writer.masters,
-                                          master_index)))
+                                          master_index, writer.records_of('WTHR'))))
 
 
 def _apparatus(export_dir: str, output_path: str, plugin_name: str,
@@ -1071,7 +1081,7 @@ def write_morrowind_sidecar(export_dir: str, output_path: str,
     if not (is_tes3_export(export_dir)
             or os.path.basename(plugin_name) == PATCH_NAME):
         return _apparatus(export_dir, output_path, plugin_name)
-    present = [name for name in _EXPORT_DIALOGUE
+    present = [name for name in EXPORT_DIALOGUE
                if os.path.isfile(os.path.join(export_dir, name))]
     out_dir = sidecar_dir(output_path, plugin_name)
     os.makedirs(out_dir, exist_ok=True)
@@ -1086,6 +1096,8 @@ def write_morrowind_sidecar(export_dir: str, output_path: str,
                              say_rows(export_dir,
                                       os.path.basename(plugin_name)))
               + _write_lines(os.path.join(out_dir, CRIME_TABLE), _crime_lines())
+              + _write_lines(os.path.join(out_dir, OWNER_GATES_TABLE),
+                             owner_gate_rows(export_dir, plugin_name))
               + _teleport_tables(export_dir, output_path, plugin_name, out_dir,
                                  writer, master_index)
               + _journal_quests(writer, out_dir, plugin_name,

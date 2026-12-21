@@ -7,10 +7,8 @@ collision on a child node instead of the root.
 
 See: docs/commentary/asset_convert_collision.md#keyless-transform-stubs
 """
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
 
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 
 def _text(value) -> str:
@@ -100,6 +98,32 @@ def clip_moves_node(root, node) -> bool:
     return any(_controls_node(cb, want) and _interp_moves(cb.interpolator)
                for seq in _root_sequences(root)
                for cb in (getattr(seq, 'controlled_blocks', None) or []))
+
+
+def node_path(root, node) -> list:
+    """The nodes from a child of `root` down to `node`, both ends included; [] when `node` is not below `root`."""
+    for child in getattr(root, 'children', None) or []:
+        if child is None:
+            continue
+        if child is node:
+            return [child]
+        below = node_path(child, node)
+        if below:
+            return [child] + below
+    return []
+
+
+def moving_ancestor(root, node) -> bool:
+    """True when a clip really moves a node between `root` and `node` (both excluded).
+
+    See: docs/commentary/asset_convert_collision.md#animated-ancestor
+    """
+    return any(clip_moves_node(root, n) for n in node_path(root, node)[:-1])
+
+
+def node_moves_with_clip(data, root, node) -> bool:
+    """True when a sequence moves `node`, or a clip moves a node between it and `root`."""
+    return node_transform_is_animated(data, node) or moving_ancestor(root, node)
 
 
 def node_transform_is_animated(data, node) -> bool:

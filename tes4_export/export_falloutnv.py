@@ -10,10 +10,11 @@ See: docs/commentary/tes4_export_falloutnv.md#ltex-moved-its-texture-to-a-txst
 """
 
 import struct
+from pathlib import Path
 
 from .record_types.common import escape_value
 from .record_types.falloutnv import (EFFECT_TYPES, FALLOUT_BASE_EXPORTERS,
-                                     MGEF_EDITOR_IDS, SUPERSEDED_ACTOR_KEYS,
+                                     ITEM_ALIASES, MGEF_EDITOR_IDS, SUPERSEDED_ACTOR_KEYS,
                                      SUPERSEDED_EFFECT_KEYS, SUPERSEDED_IDLE_KEYS,
                                      export_deltas)
 from .record_types.quest_falloutnv import SUPERSEDED_QUEST_KEYS
@@ -35,6 +36,17 @@ _LANDSCAPE_PREFIX = 'landscape' + chr(92)
 def base_exporter(sig: str):
     """The exporter for a FO3/FNV-only base-object type, or None."""
     return FALLOUT_BASE_EXPORTERS.get(sig)
+
+
+def exported_signature(sig: str) -> str:
+    """The signature a record is exported as: its own, but MISC for a FNV item type."""
+    return ITEM_ALIASES.get(sig, sig)
+
+
+def remove_aliased_files(output_dir: str) -> None:
+    """Delete the type file an older export wrote for each signature now exported as MISC."""
+    for sig in ITEM_ALIASES:
+        Path(output_dir, f'{sig}.txt').unlink(missing_ok=True)
 
 
 def superseded_keys(rec: Record) -> tuple:

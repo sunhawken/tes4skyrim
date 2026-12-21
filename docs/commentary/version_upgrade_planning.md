@@ -46,16 +46,120 @@ Why each member qualifies:
 
 | Step | Why it belongs to no plugin |
 |---|---|
-| `modify_body_meshes` ("Body Slot Patch") | Takes no `-f`. Patches the vanilla Skyrim body records for the user's whole load order and writes ONE shared `Body Slots Patch.zip` (the plugin plus the split skin meshes) into Finished Mods, not into any per-plugin folder. `main()` must not bail with "No files to process" when only this step is asked for (an end user's config has no `files` list, so it never ran and the GUI re-ticked it), and it is recorded once under the global key, since stamping it per plugin left every other plugin looking like it had never run. |
+| `modify_body_meshes` ("Body Slot Patch") | Takes no `-f`. Patches the vanilla Skyrim body records for the user's whole load order and writes ONE shared `Body Slots Patch` mod folder (the plugin plus the split skin meshes) in `output/`, not into any per-plugin folder. `main()` must not bail with "No files to process" when only this step is asked for (an end user's config has no `files` list, so it never ran and the GUI re-ticked it), and it is recorded once under the global key, since stamping it per plugin left every other plugin looking like it had never run. |
 | `create_lod` | LOD tiles are files on a fixed grid shared by every plugin that edits a worldspace, so baking them per plugin generates the contested tiles once per sibling and then discards all but one. It reconciles SEVERAL plugins against each other. This is why LOD is no longer a numbered per-plugin step at all. |
 | `pack_lod` | Inherits it: zips that one shared folder into one shared archive, so it is no more per-plugin than the bake it packages. |
 | `make_master` ("Convert to Master") | The ESM flag has to be applied to a whole dependency CHAIN at once, since an ESM may not master a plain ESP. |
-| `convert_ui` ("Convert Oblivion UI") | The purest case: `tools/misc/convert_ui.py` takes no plugin argument at all. It reads the Oblivion and Skyrim installs and writes one `Oblivion UI` zip. |
+| `convert_ui` ("Convert Oblivion UI") | The purest case: `tools/misc/convert_ui.py` takes no plugin argument at all. It reads the Oblivion and Skyrim installs and writes one `Oblivion UI` mod folder. |
+
+### <a id="group-steps"></a>Steps shared by an added mod's plugins (`GROUP_STEPS`)
+
+Plugins added from one mod read the same meshes, textures and trees and write
+into one output folder, so Meshes or SpeedTrees run for one of them converts the
+payload for all of them. These steps are recorded once per mod (key
+`mod:<group_id>`), as `GLOBAL_STEPS` is once per load order; without it, a
+three-plugin resource pack showed Meshes owed for two plugins after it ran.
+
+They also RUN once per mod. The mesh plan already merges every exported member
+(`_exported_members`), so a second member's Meshes repeats identical work:
+TamRes's three plugins converted its 6,313 NIFs three times and its SpeedTrees
+twice in one 19-minute run (one user's log, 2026-12-15). `convert.py` runs a
+`GROUP_STEPS` step for the first plugin of each mod only (`first_of_each_mod`),
+and the GUI gives every plugin of a mod the shared steps any of them owes
+(`runner._shared_steps`), so the mod's plugins land in one `convert.py`
+instead of the loader `.esp`, owing no SpeedTrees, getting one of its own. The
+mod registry was read from `SCRIPT_DIR/export` before 2026-12-16; in a release
+that is `app/export`, which holds no registry, so a released build never found
+a group and stamped these steps per plugin.
+
+The record-driven steps (export, import_, scripts, creatures) read that
+plugin's own dump and stay per plugin. Sounds stays per plugin too: its effects
+are shared, but voice is per plugin end to end (`sound/voice/<plugin>/`, that
+plugin's FormID shift, its own voicemap), so a group-wide stamp would claim a
+sibling's voice lines were converted when they were never touched. Extract was
+a member until the step was removed (2026-12-13).
 
 `make_master` and `convert_ui` were each absent from this set while listed in
 `GLOBAL_ACTIONS`, and two tests in `tests/test_version_upgrade.py` assert the two
 tables agree precisely because that divergence is invisible at runtime — the step
 still works, it just never stops being offered.
+
+## <a id="stamped-as-each-step-finishes"></a>A step is recorded the moment it finishes
+
+**Code:** `_run_steps`, `_run_phase`, `_record_version` in `convert.py`
+
+Each step's version is written as soon as that step succeeds for a plugin, and a step that raises is
+printed and counted as failed while the run goes on to its report. Recording used to wait until every
+step had run, so an exception in one step (the book-art template lookup at the end of Meshes) ended the
+process before anything was recorded: Export and Extract finished yet stayed owed, and each retry re-ran
+them for about 16 minutes before crashing at the same place.
+
+## <a id="saved-table"></a>The release table is saved between starts
+
+`steps_table()` reads each release's checklist from GitHub, which took about
+0.9 s and held up the Choose screen at every start. Every read now saves the
+table to `.release_steps.json` beside the state file. While that saved copy
+already lists this build's own release, it is used without the network: a
+release's checklist never changes once it is cut, and an upgrade plan only asks
+about releases up to this build's. A build newer than the saved copy (or a
+development build with no release of its own) still fetches, and saves again.
+The file records the parser that wrote it (`TABLE_PARSER`); a copy from another
+parser is fetched again, because its lists may hold the holes described next.
+
+## <a id="checklists-match-by-name"></a>Checklist entries match by step name, not number
+
+A release's checklist is written once, with the step numbers of its day, and
+never changes. Commit 8436f32b (2026-12-13) removed "2. Extract" and renumbered
+the rest ("3. Meshes" became "2. Meshes", "6. Import" became "5. Import",
+"8. Scripts" became "7. Scripts"). The parser matched whole labels, so every
+older entry whose number had moved was dropped without a word: measured on
+2026-12-16, 32 of the 40 newest release checklists lost steps, among them every
+"8. Scripts" before 0.697, and the saved `.release_steps.json` held
+`"0.696": ["1. Export", "Package SKSE Mod"]` for a release that owed Meshes and
+Import too. An upgrade across those releases left a root master's static
+scripts (`TES4Polyfill.psc` and the rest) at the old version while the GUI
+showed it up to date; each dependent plugin's Scripts step then failed with
+"Oblivion.esm's converted scripts are missing or older than this converter", and
+nothing in the GUI offered the fix the error names.
+
+`steps_from_tag_message` now strips the number and matches the name; the two
+renamed steps map through `_FORMER_NAMES` ("Patch Skyrim" was
+`modify_body_meshes`, "Convert UI" was `convert_ui`). Names that no longer
+exist ("Extract", "Pack BSAs", "Pack Mod Zip") are dropped: those steps were
+folded into others.
+
+## <a id="development-builds"></a>Development builds count as the release that holds their commit
+
+`steps_between(from, to)` unions every release checklist in (from, to]: an
+upgrade that skips four releases owes all four. Only the releases inside the
+range are read (one request each ran the anonymous 60-an-hour limit out). A
+release missing from the table makes the answer unknown, which re-runs
+everything rather than calling stale output current.
+
+That is right for a released build, whose stamp is a bare tag. A development
+build stamps `<tag>+g<sha>`, where the tag is merely the newest one the
+checkout had fetched, so judging it by tag was wrong in both directions.
+Measured 2026-11-26: 111 steps were stamped `0.689+g0c6c217` because the
+checkout had never fetched 0.690 and 0.691; `0c6c217` is the new-GUI commit,
+part of 0.692, yet the plan charged them every step of 0.690, 0.691 and 0.692.
+
+So a development stamp counts as run at the **first release that contains its
+commit** (`commit_steps`), and owes only the releases after that one; a stamp
+no release contains yet (this development cycle) owes nothing. A development
+run happens in a working tree whose uncommitted edits become the next
+release's commits, so that release is what it ran. The lookup is one
+`git tag --contains <sha>` (`release_notes.first_release_containing`), saved in
+`.commit_steps.json` once a release holds the commit. It needs the checkout's
+history: from source the checkout itself, in a development TESRACT.exe the
+checkout its `data_root.txt` names (`release_notes.GIT_ROOT`). A sha git cannot
+read (a stamp from another machine) falls back to the stamp's tag.
+
+Tried first and reverted (2026-11-26): diffing the files between the stamp's
+commit and this build with the notes' rules. A commit cannot see uncommitted
+work, so Morrowind steps run at 22:01-22:04 on `dd3c88c`, with the rented-bed
+work still uncommitted and later committed as 0.692's `63c938e5`, were charged
+for their own changes; every Morrowind plugin read out of date though all were
+current. It also cost 27 s on the first start.
 
 ## <a id="what-a-release-owes"></a>What a release owes: `tools/release/release_notes.py`
 
@@ -93,9 +197,10 @@ itself a modified unit when an entry is added.
 With the change filtered to real units, 0.652, 0.663 and 0.664's
 `output_layout.py` edits (new helpers only) and this release's cost nothing.
 
-### <a id="convert-py"></a>2. `convert.py` costs the phases that reach the change
+### <a id="convert-py"></a>2. `convert_pipeline.py` costs the phases that reach the change
 
-`convert_py_steps()` builds `convert.py`'s call graph (which top-level names each
+`convert_py_steps()` builds `convert_pipeline.py`'s call graph (`PIPELINE_FILE`; the thin `convert.py`
+entry costs nothing) (which top-level names each
 unit loads) and charges each `phase_*` in `PHASE_STEPS` whose reachable set
 contains a modified unit. A modified unit no phase reaches — `main`,
 `_run_pipeline`, the dispatch helpers — is orchestration: it decides which
@@ -127,9 +232,12 @@ swallow it. The non-obvious entries:
 - Five `tools/` scripts ARE global actions (`create_lod`, `pack_lod`,
   `package_start_mod`, `package_runtime_dll`, `tools/misc/convert_ui.py`)
   and sit above the blanket `^tools/` rule.
-- `core/worker_budget|subprocess_flags|process_job` and `output_layout.py` imply
-  every step: pool plumbing and the output layout feed every stage. A new
-  helper in either costs nothing (layer 1); a modified one does.
+- `core/worker_budget|subprocess_flags|process_job` and `output_layout.py` cost
+  nothing. They once implied every step ("pool plumbing and the output layout
+  feed every stage"), and 0.692 asked users to re-run all sixteen steps for a
+  worker-budget and data-folder change. Output is byte-identical at any worker
+  count, so pool plumbing never changes what a run writes; the layout decides
+  where output goes, not what it holds, like `convert.py`'s orchestration.
 - `core/run_log|plugin_masters` only report. The bare `^core/` tail reads a new
   module as a GUI change (no re-run) rather than leaving it unmapped.
 - `tes_runtime/` and `TESGameSelect/` are committed prebuilt plugins no phase
@@ -138,8 +246,10 @@ swallow it. The non-obvious entries:
   gate, parse or locate inputs; a fix there makes a failing run work but never
   changes what a working run wrote. `game_bridge/` is a live-debug tool,
   `navmesh_cache/` a README.
-- Packaging: 9./10. are added whenever a per-plugin producing step fires, Pack
-  LOD only with Create LOD; the standalone global actions pull in neither.
+- Packaging: packing BSAs is not a step (every producing run ends in one), so a
+  packer change (`bsa_pack`, `bsa_write`, `phase_pack`) owes Import, the step every
+  plugin with archives has (`REPACK_STEPS`). Old releases' checklists still list
+  "9. Pack BSAs"; an unknown label is ignored. Pack LOD comes only with Create LOD.
 
 `tests/test_release_notes.py` fails when any tracked path matches no rule, so
 a new top-level file is caught at PR time instead of surfacing as "Unmapped

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "activation.h"
+#include "custom_skills.h"
 #include "addresses.h"
 #include "dialogue_state.h"
 #include "scope.h"
@@ -43,6 +44,9 @@ void* ItemForm(const std::string& item);
 // running the current script, or a staged placement.
 void* OwnerRef(const std::string& owner);
 void* PlayerRef();
+// The ref's own extra data of `type`, or null (also when unresolved). SE and VR's lookup takes no lock of
+// its own, so the list's read lock is held around it there.
+void* ExtraOfType(void* ref, std::uint8_t type);
 void* RefByRuntimeId(std::uint32_t runtimeFormId);
 void* TestRef(std::uint32_t id);
 // The reference a player action names: its id, or its live FormID in hex.
@@ -203,8 +207,13 @@ void* PlayerControls();
 // OnGround steps hold each still non-player controller, and the tick names
 // the nearby actors that are not Morrowind's. game_calls_still.cpp.
 void InstallStillCalls();
+// Bounds the wait of a spell-preload release for a load still in flight.
+void InstallPreloadCalls();
 void HoldStill(void* controller, bool isPlayer);
 void TickStillActors(void* player);
+// Whether an NPC controller's body touches any collision (a contact point);
+// true when it cannot be read. Game thread.
+bool ControllerTouches(void* controller);
 // The summed magnitude of every active instance of a runtime-carried effect
 // on `actor`, read off its active-effect list; with `attribute` set, only the
 // instances of that attribute's variant. Game thread.
@@ -213,6 +222,8 @@ float ActiveMagnitude(void* actor, int tes3Index, int attribute = -1);
 // one walk of the list for a caller that needs many sums. Game thread.
 void ForEachActiveEffect(void* actor,
                          const std::function<void(const RuntimeEffect&, float)>& fn);
+// Every live active effect on `actor`: its base MGEF's FormID and magnitude. Game thread.
+void ForEachActiveMagic(void* actor, const std::function<void(std::uint32_t, float)>& fn);
 // Whether a live active effect on `actor` came from a spell whose FormID
 // `match` accepts. Game thread. game_calls_flight.cpp.
 bool AnyEffectSource(void* actor,
@@ -245,6 +256,17 @@ constexpr std::uint32_t kUnarmedWeapon = 0x000001F4;
 // Keeps the player's and each watched actor's Sanctuary faction rank at its
 // summed Sanctuary. game_calls_sanctuary.cpp.
 void TickSanctuary(void* player);
+// Hands each ownership-gated reference to the player while its global is set,
+// and back to its authored owner after. game_calls_owner.cpp.
+void TickOwnerGates();
+void InstallOwnerCalls();
+// The engine's float game setting `name`, read and written in place; null when
+// absent. Game thread. game_calls_query.cpp.
+float* GameSettingFloat(const char* name);
+// Scales the jump height by what the player's Jump and Acrobatics effects add
+// in OpenMW's getJump. game_calls_jump.cpp.
+// See: docs/commentary/morrowind_runtime.md#jump-and-acrobatics
+void TickJump(void* player);
 // Game thread: notes which actors our follow slots have following the player,
 // for the Follow procedure's spacing hook, and resumes a paused follow once the
 // player is back near that follower. game_calls_ai.cpp.
@@ -268,6 +290,23 @@ void ShowButtonMessage(const std::string& text,
 // The engine's modal with `buttons`, whose click goes to `result`.
 void ShowBox(const std::string& text, const std::vector<std::string>& buttons,
              void (*result)(unsigned int button));
+// The custom skills' engine side. game_calls_skills.cpp.
+// See: docs/commentary/tes_runtime_custom_skills.md#engine-facts-161170
+// Whether `weapon` (a WEAP whose own skill is actor value `av`) trains a
+// custom skill, which it then names.
+bool WeaponTrainsSkill(void* weapon, std::uint32_t av, CustomSkill* out);
+// A hit `byPlayer` with weapon `source` (runtime FormID) on `target`: an
+// explosive weapon's on an actor other than the player pays Explosives, once per blast. Main thread.
+void NoteSkillHit(std::uint32_t target, std::uint32_t source, bool byPlayer);
+// A book opening: a custom skill's book raises it by one point, once per book.
+void ReadSkillBook(void* book);
+// Skyrim's skill-increase notice with `text`.
+void ShowSkillIncreased(const std::string& text);
+// The current game, the player's skill effects, Fallout skill ranks and
+// Unarmored's armor; posts itself to the game thread.
+void TickCustomSkills();
+// Resolves the notice and hooks weapon damage and the hit's armor experience.
+void InstallSkillCalls();
 // Skyrim's corner notification, which is what OpenMW's buttonless message box
 // is: the line a refused action shows. Nothing for empty text.
 void Notify(const std::string& text);

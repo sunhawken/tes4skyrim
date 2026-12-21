@@ -14,7 +14,9 @@ import os
 import re
 import struct
 
-from asset_convert.havok.hkx_behavior_falloutnv import alias_clips
+from asset_convert.havok.gun_vocabulary_falloutnv import GUN_HAND_TYPE, GUN_STANCE
+from asset_convert.havok.hkx_behavior_falloutnv import alias_clips, claim_gun_clips
+from asset_convert.sources import source_files
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +80,7 @@ EQUIP_STANCES = {
               ['bowunequip', 'bowattackunequip'], (7,)),
     'Staff': (['staffequip', 'staffattackequip'],
               ['staffunequip', 'staffattackunequip'], (8,)),
+    GUN_STANCE: ([], [], (GUN_HAND_TYPE,)),
 }
 
 #: Combat idles, most-armed stance first. See: docs/commentary/asset_convert_creature.md#combat-idle-clips
@@ -160,7 +163,7 @@ def read_animgroup(kf_path: str):
     See: docs/commentary/asset_convert_creature.md#9-clip-claiming-animgroup-binding
     """
     try:
-        with open(kf_path, 'rb') as f:
+        with source_files.open_binary(kf_path) as f:
             d = f.read(131072)
     except OSError:
         return None
@@ -370,13 +373,13 @@ def getup_clips(creature_dir: str) -> list:
 
     See: docs/commentary/asset_convert_creature.md#getup-from-ragdoll
     """
-    sub = next((os.path.join(creature_dir, d) for d in os.listdir(creature_dir)
+    sub = next((os.path.join(creature_dir, d) for d in source_files.listdir(creature_dir)
                 if d.lower() == 'idleanims'
-                and os.path.isdir(os.path.join(creature_dir, d))), None)
+                and source_files.is_dir(os.path.join(creature_dir, d))), None)
     if not sub:
         return []
     kfs = {os.path.splitext(f)[0].lower(): os.path.join(sub, f)
-           for f in os.listdir(sub) if f.lower().endswith('.kf')}
+           for f in source_files.listdir(sub) if f.lower().endswith('.kf')}
     out = []
     for names, role in GETUP_ROLES:
         kf = next((kfs[n] for n in names if n in kfs), None)
@@ -399,7 +402,7 @@ def classify_clips(creature_dir: str) -> dict:
     See: docs/commentary/asset_convert_creature.md#the-clip-claim-tables
     """
     kfs = {}
-    for fn in os.listdir(creature_dir):
+    for fn in source_files.listdir(creature_dir):
         if fn.lower().endswith('.kf'):
             kfs[os.path.splitext(fn)[0].lower()] = os.path.join(
                 creature_dir, fn)
@@ -407,8 +410,11 @@ def classify_clips(creature_dir: str) -> dict:
 
     out = {'idle': None, 'locomotion': {}, 'attacks': [], 'single': {},
            'extra': [], 'run': None, 'equip': {}, 'cast': {}, 'swim': {},
-           'block': {}, 'combat_idle': None, 'run_back': None}
+           'block': {}, 'combat_idle': None, 'run_back': None, 'bow': None}
     used = set()
+    out['gun'], gun_equip = claim_gun_clips(creature_dir, kfs, used)
+    if gun_equip:
+        out['equip'][GUN_STANCE] = gun_equip
     _claim_gaits(out, kfs, used)
     _claim_single_play(out, kfs, used)
     _claim_equip(out, kfs, used)
@@ -578,6 +584,25 @@ def cast_phase_defs(clips: dict) -> list:
             for phase in CAST_PHASES]
 
 
+#: The bow attack's phases: the draw, the drawn hold, the release.
+BOW_PHASES = ('Draw', 'Drawn', 'Release')
+
+
+def bow_phase_defs(clips: dict) -> list:
+    """(state_name, kf_path, phase, anim_stem) per bow STATE, cut from the one bow clip."""
+    kf = clips.get('bow')
+    if not kf:
+        return []
+    stem_base = clip_state_name(kf)
+    return [(f'Bow_{phase}', kf, phase, f'{stem_base}_{phase.lower()}')
+            for phase in BOW_PHASES]
+
+
+def bow_anim_stems(clips: dict) -> dict:
+    """{state_name: animation stem} for the bow states."""
+    return {st: stem for st, _kf, _p, stem in bow_phase_defs(clips)}
+
+
 def state_defs(clips: dict) -> list:
     """The graph's clip-generator list, shared by the behavior XML and the
     animationdata manifest: (state_name, kf_path, looping, enter_evt,
@@ -607,7 +632,24 @@ def state_defs(clips: dict) -> list:
     _append_swim_states(defs, clips)
     _append_block_states(defs, clips)
     _append_cast_states(defs, clips)
+    _append_bow_states(defs, clips)
+    defs += [(gun_state_name(cls), kf, False, None, 'returnToDefault')
+             for cls, kf in clips.get('gun', {}).items()]
     return defs
+
+
+def gun_state_name(cls: str) -> str:
+    """The graph state that fires gun class `cls`'s shot clip."""
+    return f'Gun_{cls}'
+
+
+def _append_bow_states(defs: list, clips: dict) -> None:
+    """Add the bow phases: the draw ends on bowDrawn, the hold loops, the release returns to default."""
+    for st, kf, phase, _stem in bow_phase_defs(clips):
+        enter = 'bowAttackStart' if phase == 'Draw' else None
+        end_evt = {'Draw': 'bowDrawn', 'Drawn': None,
+                   'Release': 'returnToDefault'}[phase]
+        defs.append((st, kf, phase == 'Drawn', enter, end_evt))
 
 
 def _append_equip_states(defs: list, clips: dict) -> None:

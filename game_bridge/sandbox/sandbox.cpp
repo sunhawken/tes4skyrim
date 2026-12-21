@@ -5,7 +5,8 @@
 // log) and LocalAppData (Plugins.txt) at the folders named by
 // TES_SANDBOX_DOCUMENTS / TES_SANDBOX_LOCALAPPDATA, so a test run never reads
 // or writes the player's own profile. With TES_SANDBOX_MUTE=1 it also keeps the
-// game's audio session muted; with TES_SANDBOX_MUTE=0 it unmutes it (Windows
+// game's audio session muted, with 2 holds it unmuted at about -40 dB for a
+// recording of the game's audio; with TES_SANDBOX_MUTE=0 it unmutes it (Windows
 // remembers a session's mute per exe path, so a muted test run would otherwise
 // silence the player's next launch of the same exe).
 //
@@ -16,8 +17,6 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <audiopolicy.h>
-#include <mmdeviceapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 
@@ -28,7 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
-#include <initializer_list>
+#include "session_volume.h"
 
 namespace {
 
@@ -189,55 +188,6 @@ void PatchLoadedModules() {
     CloseHandle(snap);
 }
 
-// Mutes this process's audio session on the default output device; the HRESULT.
-HRESULT MuteSession(BOOL mute) {
-    IMMDeviceEnumerator* devices = nullptr;
-    IMMDevice* device = nullptr;
-    IAudioSessionManager* sessions = nullptr;
-    ISimpleAudioVolume* volume = nullptr;
-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                  IID_PPV_ARGS(&devices));
-    if (SUCCEEDED(hr)) hr = devices->GetDefaultAudioEndpoint(eRender, eConsole, &device);
-    if (SUCCEEDED(hr)) hr = device->Activate(__uuidof(IAudioSessionManager), CLSCTX_ALL, nullptr,
-                                             reinterpret_cast<void**>(&sessions));
-    if (SUCCEEDED(hr)) hr = sessions->GetSimpleAudioVolume(nullptr, FALSE, &volume);
-    if (SUCCEEDED(hr)) hr = volume->SetMute(mute, nullptr);
-    for (IUnknown* p : {static_cast<IUnknown*>(volume), static_cast<IUnknown*>(sessions),
-                        static_cast<IUnknown*>(device), static_cast<IUnknown*>(devices)}) {
-        if (p) p->Release();
-    }
-    return hr;
-}
-
-// Keeps the game silent at the OS level whatever its own settings say: the
-// session is re-muted every 2 s, which also covers a late-opened stream or a
-// change of default output device. COM is not allowed in DllMain, hence the thread.
-DWORD WINAPI MuteThread(LPVOID) {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    HRESULT last = S_FALSE;
-    for (;;) {
-        const HRESULT hr = MuteSession(TRUE);
-        if (hr != last) Log("audio session mute: hr=0x%08lX", static_cast<unsigned long>(hr));
-        last = hr;
-        Sleep(2000);
-    }
-}
-
-// Clears the mute Windows remembers for this exe's session, for the first minute
-// only (the game opens its audio streams a few seconds in; after that the player's
-// own mixer choice stands).
-DWORD WINAPI UnmuteThread(LPVOID) {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    HRESULT last = S_FALSE;
-    for (int tries = 0; tries < 30; ++tries) {
-        const HRESULT hr = MuteSession(FALSE);
-        if (hr != last) Log("audio session unmute: hr=0x%08lX", static_cast<unsigned long>(hr));
-        last = hr;
-        Sleep(2000);
-    }
-    return 0;
-}
-
 bool ReadFolder(const wchar_t* variable, wchar_t* out) {
     const DWORD n = GetEnvironmentVariableW(variable, out, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) out[0] = 0;
@@ -265,10 +215,7 @@ void Install() {
     g_redirects[1] = {"SHGetFolderPathW", reinterpret_cast<void*>(&HookFolderPathW), reinterpret_cast<void*>(g_realW)};
     g_redirects[2] = {"SHGetKnownFolderPath", reinterpret_cast<void*>(&HookKnownFolderPath),
                       reinterpret_cast<void*>(g_realKnown)};
-    wchar_t mute[8] = {};
-    if (GetEnvironmentVariableW(L"TES_SANDBOX_MUTE", mute, 8) && (mute[0] == L'1' || mute[0] == L'0')) {
-        CloseHandle(CreateThread(nullptr, 0, mute[0] == L'1' ? MuteThread : UnmuteThread, nullptr, 0, nullptr));
-    }
+    session_volume::StartFromEnvironment(&Log);
     Log("Documents -> %ls", g_documents);
     Log("LocalAppData -> %ls", g_localAppData);
     PatchExports(shell32);

@@ -9,9 +9,7 @@ value; rotation has no Skyrim equivalent and is not carried.
 See: docs/commentary/asset_convert_shader.md#texture-transform
 """
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 from asset_convert.nif.nif_flags import (TT_SCALE_U, TT_SCALE_V,
                                          TT_TRANSLATE_U, TT_TRANSLATE_V)
@@ -54,15 +52,19 @@ def _offset(scale, translate, center, is_max):
     return scale * (translate - center) + center if is_max else translate
 
 
-def apply_static_uv(shader, desc):
-    """Stamp the map's authored UV scale, offset and clamp mode on `shader`."""
+def apply_static_uv(shader, desc, clamp=None):
+    """Stamp the map's authored UV scale, offset and clamp mode on `shader`; `clamp` overrides the map's.
+
+    See: docs/commentary/asset_convert_shader.md#fallout-shader-clamp
+    """
     u, v = _axes(desc)
     shader.uv_scale.u, shader.uv_scale.v = u[0], v[0]
     shader.uv_offset.u = _offset(*u)
     shader.uv_offset.v = _offset(*v)
-    if desc is not None:
-        shader.texture_clamp_mode = ((int(shader.texture_clamp_mode) & ~_CLAMP_MASK)
-                                     | int(desc.clamp_mode))
+    if clamp is None and desc is not None:
+        clamp = int(desc.clamp_mode)
+    if clamp is not None:
+        shader.texture_clamp_mode = (int(shader.texture_clamp_mode) & ~_CLAMP_MASK) | clamp
 
 
 def translate_affine(desc, op):

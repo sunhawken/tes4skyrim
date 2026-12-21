@@ -15,18 +15,16 @@ Supported games, in menu order:
 |---|---|---|
 | Skyrim | the vanilla opening | — |
 | Cyrodiil | Oblivion's `Charactergen` stage 5 — the Imperial Prison cell | `Oblivion.esm` |
-| Vvardenfell | vanilla Morrowind's own opening — the Imperial Prison Ship | `Morrowind.esm` |
-| Vvardenfell | Morroblivion's `fbmwChargen` stage 1 — the prison ship | `Morrowind_ob.esm` |
+| Vvardenfell | vanilla Morrowind's own opening — the Imperial Prison Ship, or Morroblivion's `fbmwChargen` stage 1 — the prison ship | `Morrowind.esm` or `Morrowind_ob.esm` (never both) |
 | Nehrim | Nehrim's `Charactergen` stage 5 + `MQ00` stage 1 | `Nehrim.esm` |
 | Arktwend | Arktwend's own opening — Melee monastery | `Arktwend_English.esm` |
+| Myar Aranath | Myar Aranath's own opening | `MA_RoK_Eng v0001.esm` (the English translation) |
 | Mojave | FalloutNV's `VCG00` stage 0 — the shallow grave | `FalloutNV.esm` |
-
-Fallout 3 (vanilla or Tale of Two Wastelands) has its place reserved after
-Mojave, for when its conversion exists.
+| Capital Wasteland | Fallout 3's `CG00` stage 0 — the birth in Vault 101 | `Fallout3.esm` (vanilla or Tale of Two Wastelands) |
 
 **The TES3 games are the odd ones out.** Every other game is started by
 setting a stage on its character-generation quest. Vanilla Morrowind and
-Arktwend have no such quest: their openings are object scripts on placed
+Arktwend (and Myar Aranath) have no such quest: their openings are object scripts on placed
 references, set running by a TES3 global, `CharGenState`. The `Main` start
 script polls `CharGenState == 1` and launches `CharGen`, which moves the player
 itself. The TES3 engine set that global when NEW GAME was picked; this plugin
@@ -46,7 +44,7 @@ Nothing is prebuilt in this repo — the plugin is built on demand, because its
 python tools/release/package_start_mod.py
 ```
 
-Either produces `output/Finished Mods/TESGameSelect.zip`, whose root IS the
+Either produces the mod folder `output/TESGameSelect/`, whose root IS the
 `Data` folder, so it installs like any other converted mod:
 
 ```
@@ -136,6 +134,7 @@ Each game's own player record, worn:
 | Vvardenfell (Morroblivion) | Oblivion's set — Morroblivion does not override the player record |
 | Nehrim | Flickweste, Geschnürte Lederhose, Jägermokassins, plus torch, Tagebuch and the anonymous MQ00 note (`Nehrim.esm` NPC 00000007) |
 | Arktwend | Common Robe, Shirt, Pants and Shoes (Arktwend's own `Player`) |
+| Myar Aranath | Common Shirt, Pants and Shoes (Myar Aranath's own `Player`) |
 | Mojave | nothing — `VCG00` stage 0 strips the Pip-Boy the player record carries |
 
 ## Configuring
@@ -157,11 +156,19 @@ the low 24 bits — the id *within that plugin's own file*, which is what
 | `NehrimMainQuestID` / `NehrimMainQuestStage` | `00000811` / `1` |
 | `ArktwendChargenStateID` | `006472DD` |
 | `FalloutNVChargenID` / `FalloutNVStartMarkerID` / `FalloutNVChargenStage` | `00102037` / `00103E6B` / `0` |
+| `Fallout3ChargenID` / `Fallout3StartMarkerID` / `Fallout3ChargenStage` / `Fallout3ProbeID` | `0001F388` / `00039562` / `0` / `00014E83` |
+
+Tale of Two Wastelands' `Fallout3.esm` masters `FalloutNV.esm`, and there
+`CG00` is a `FalloutNV.esm` record that `Fallout3.esm` overrides. The selector
+looks `CG00` up in `Fallout3.esm`, then in `FalloutNV.esm`, and detects Fallout 3
+by `CG01`, which `Fallout3.esm` owns in both copies.
 | `OblivionWristIronsID` / `OblivionShirtID` / `OblivionPantsID` / `OblivionShoesID` | `000BE335` / `00027319` / `00027318` / `0002731A` |
 | `MorrowindShirtID` / `MorrowindPantsID` / `MorrowindShoesID` | `007E3DE2` / `00A5FBF7` / `00C73369` |
 | `NehrimShirtID` / `NehrimPantsID` / `NehrimShoesID` | `0002ECAD` / `000229AB` / `0001C82B` |
 | `NehrimTorchID` / `NehrimDiaryID` / `NehrimNoteID` | `00000D49` / `00000B96` / `00000AED` |
 | `ArktwendShirtID` / `ArktwendPantsID` / `ArktwendShoesID` / `ArktwendRobeID` | `007E3DE2` / `00A5FBF7` / `00C73369` / `00B75B56` |
+| `MyarAranathPlugin` / `MyarAranathChargenStateID` | `MA_RoK_Eng v0001.esm` / `006472DD` |
+| `MyarAranathShirtID` / `MyarAranathPantsID` / `MyarAranathShoesID` | `007E3DE2` / `00A5FBF7` / `00C73369` |
 
 Arktwend must be converted in authored mode (`convert.py -f
 Arktwend_English.esm --morrowind-source vanilla`, or Settings > Morrowind

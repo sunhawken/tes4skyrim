@@ -8,9 +8,7 @@ See: docs/commentary/asset_convert_nif.md#bsxflags-value-selection
 
 import re
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 from asset_convert.collision.collision import bake_node_transform_into_body
 from asset_convert.collision.collision_falloutnv import is_fallout_source
@@ -20,7 +18,7 @@ from asset_convert.nif.nif_flags import (BSX_FLAGS_ANIMATED,
                                          BSX_FLAGS_STATIC,
                                          NIF_FLAGS)
 from asset_convert.nif.sequences import (AUTOLOOP_SEQUENCE, AUTOPLAY_SEQUENCE,
-                                         SCRIPT_DRIVEN_SEQUENCES)
+                                         CYCLE_CLAMP, SCRIPT_DRIVEN_SEQUENCES)
 from tes5_import.record_types.sound import sndr_editor_id
 
 
@@ -301,16 +299,13 @@ def fix_controller_flags(data):
     return fixed
 
 
-def collect_sequence_names(data):
-    """NiControllerSequence names a script can reach via PlayAnimation().
+def _reachable_sequences(data):
+    """(name, NiControllerSequence) a script can reach via PlayAnimation(): graph states and their events.
 
-    These become both the behaviour-graph state names and the events that
-    select them.  Order is the manager's own, deduplicated, so the generated
-    graph is byte-reproducible.  Empty when the mesh has no controller
-    manager: a static mesh must not get a BGED.
+    Order is the manager's own, first of each name, so the generated graph is
+    byte-reproducible. Nothing for a mesh without a controller manager.
     See: docs/commentary/asset_convert_nif.md#which-sequences-earn-a-graph
     """
-    names = []
     seen = set()
     for root in data.roots:
         if root is None:
@@ -329,8 +324,17 @@ def collect_sequence_names(data):
                         name.lower() not in SCRIPT_DRIVEN_SEQUENCES):
                     continue
                 seen.add(name)
-                names.append(name)
-    return names
+                yield name, seq
+
+
+def collect_sequence_names(data):
+    """Sequence names a script can reach via PlayAnimation(), in graph state order; [] = no graph."""
+    return [name for name, _ in _reachable_sequences(data)]
+
+
+def clamped_sequence_names(data):
+    """The reachable sequences that play once and stop on their last frame (CycleType CLAMP)."""
+    return frozenset(name for name, seq in _reachable_sequences(data) if seq.cycle_type == CYCLE_CLAMP)
 
 
 def add_animobject_bged(data, graph_file):

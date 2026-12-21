@@ -783,7 +783,7 @@ def _rebuild_packages(plugin_rec, master_rec, old_subs):
     "package is owned by quest ND00 and cannot be assigned to an npc record".
     The engine wedges at the main menu resolving it.
     """
-    from ..packages.actor_wiring import is_quest_package
+    from ..packages.actor_wiring import is_quest_package, own_list
 
     def export_fids(rec):
         return [f for f in (get_formid(rec, f'AIPackage[{i}]')
@@ -793,8 +793,7 @@ def _rebuild_packages(plugin_rec, master_rec, old_subs):
     old_pkids = [struct.unpack_from('<I', payload)[0]
                  for s, payload in old_subs if s == b'PKID']
     excluded = set(export_fids(master_rec)) - set(old_pkids)
-    new = [f for f in export_fids(plugin_rec)
-           if f not in excluded and not is_quest_package(f)]
+    new = own_list([f for f in export_fids(plugin_rec) if f not in excluded])
     new += [f for f in old_pkids
             if f not in set(export_fids(master_rec))
             and not is_quest_package(f)]
@@ -939,6 +938,15 @@ _RUN_REBUILDERS = {
     ('LAND', 'Layer[]'): _RUN_LAND_LAYERS,
     ('LAND', 'LayerCount'): _RUN_LAND_LAYERS,
 }
+
+
+def _run_families(sig_name: str) -> set:
+    """Signatures `sig_name`'s run rebuilders own; the generic diff leaves them alone.
+
+    See: docs/commentary/tes5_import_override.md#run-families
+    """
+    return {s for (sig, _key), run in _RUN_REBUILDERS.items()
+            if sig == sig_name and run.span is None for s in run.family}
 
 
 def _insert_at_anchor(out: list, anchors: tuple, items: list):
@@ -1291,7 +1299,7 @@ def apply_changes(master_record: bytes, changes: dict,
                                  applied, unmapped)
 
     if substitutions:
-        out = _apply_generic(out, substitutions, buckets.claimed())
+        out = _apply_generic(out, substitutions, buckets.claimed() | _run_families(sig_name))
 
     return join_subrecords(master_record[:RECORD_HEADER_SIZE], out), applied, unmapped
 

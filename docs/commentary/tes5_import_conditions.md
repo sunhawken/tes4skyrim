@@ -24,6 +24,7 @@ Parameter remapping and the crash rule are in
 - [GameDaysPassed reads a whole-day copy](#whole-days)
 - [GetIsRace on a plugin-authored race becomes a faction test](#plugin-authored-races)
 - [GetVampire becomes a test for the vampirism effect](#get-vampire)
+- [IsPlayerInJail becomes the player's GetDaysInJail against 0](#is-player-in-jail)
 
 ## <a id="engine-fixed-params"></a>Engine-fixed FormID parameters
 
@@ -440,14 +441,29 @@ FalloutNV.esm census of `GetActorValue`/`GetBaseActorValue` conditions read:
 | Melee Weapons (38), Repair (39) | 16 | Fame, Infamy |
 | Variable01-10 (62-71) | 48 | resistances, or dropped |
 
+**Science, Explosives and the gun skills are custom skills (2026-11-29).** Science
+(40), Explosives (35), Guns / Small Guns (41), Big Guns (33) and Energy Weapons (34)
+become `GetFactionRank` on the skill's stat faction (`TES4SkillScience`,
+`TES4SkillExplosives`, `TES4SkillGuns`; `stat_factions.fallout_skill_faction`)
+on any subject, the player included: MorrowindRuntime holds the player's rank at
+the skill ([custom skills](tes_runtime_custom_skills.md)). The rows below for
+those values are only the fallback when no faction exists.
+
 The table maps a value to its Skyrim counterpart where one exists. The Fallout
 skills fold where converted content makes them: Guns, Energy Weapons and Big
 Guns to Archery (guns convert to crossbows), Melee Weapons to One-Handed (and
 Two-Handed, [split](../plans/character_sheet.md#bug-blade-blunt)), Unarmed to
 One-Handed like TES4 Hand to Hand, Barter and Speech to Speech, Lockpick to
-Lockpicking, Repair to Smithing, Medicine to Restoration. SPECIAL, Karma,
-Action Points, XP, limb condition, rads, Explosives, Science and Survival have
-none and drop (fail open), for the reason TES4 attributes do (below).
+Lockpicking, Repair to Smithing, Medicine to Restoration. Karma reads its own global or
+faction rank ([karma](tes_runtime_karma.md#conditions)). SPECIAL (5-11) reads
+the [shared attribute](../plans/character_sheet.md#special) against the
+comparand × 10: the player's `TES4Player<Attribute>` global on the target or
+the player by reference, any other actor's attribute faction rank
+(`conditions._special_ctda`); Charisma is Personality, Perception is Agility. A
+comparand global flagged Constant (0x40) is inlined at its value × 10 (FO3's
+speech checks against `SpeechSpecialHigh` 7 and its Medium and Low siblings,
+92 of FO3's 125 SPECIAL checks); any other global comparand drops. Action Points, XP, limb condition, rads and Survival
+have none and drop (fail open), for the reason TES4 attributes do (below).
 `Variable01`-`10` keep their names, as the converted FNV scripts do.
 
 ## <a id="convert-ctda-phases"></a>`convert_ctda`: the three phases and why each is shaped as it is
@@ -507,6 +523,35 @@ derived values translate through `_TES4_AV_TO_TES5`. Race parameters translate
 to the Skyrim race the converted NPCs actually use (`_map_race_param`), except
 a plugin-authored race in `GetIsRace` (below).
 
+### <a id="authored-voice-types"></a>GetIsVoiceType names the voice type the importer wrote
+
+**Code:** `owned_records.FALLOUT_VTYP_BY_SOURCE`, `_convert_params` in
+`conditions.py`, `build_npc_to_vtyp_map` in `dialogue/converter.py`
+
+A FO3/FNV plugin's VTYP records are written under FormIDs derived from their
+EditorIDs (`create_vtyp_records`), not at their source FormIDs. NPC voices
+followed that move, but `GetIsVoiceType` (Fallout 427 -> Skyrim 426) went
+through the plain load-order remap and kept pointing at the source FormID,
+where nothing exists. Every such line was dead: Fallout 3's birth stalled at
+CG00 10 because Dad's first line, "Let's see... Are you a boy or a girl?"
+(INFO 0001F387, `GetIsVoiceType MaleUniqueDad && GetStage CG00 < 20`), never
+passed, with the correct MaleUniqueDad written on the NPC. The source FormID now
+maps to the written one, through the same map the NPC voices use. Authored
+voice-type conditions: Fallout3.esm 774 on 516 INFOs and 22 quests,
+FalloutNV.esm 16,982 on 2,880 INFOs and 18 quests. The same fix was found in
+the ThyMrMan fork.
+
+An authored voice type is also the line's **audience**
+(`conditions_falloutnv.authors_voice_type`, read by `has_audience_condition`
+and `groups._build_injected_ctdas`). Without that, the identity gate injected
+the topic's GetIsID list onto every such line: CG00's Mom ("Oh... Oh James...
+We did it... A son...", `GetIsVoiceType FemaleUniqueMom`) was gated to twelve
+other NPCs, Dad among them but not her, so she never spoke and the birth
+stopped at CG00 22. Such a line gets neither the GetIsID chain nor an injected
+voice chain; its own GetIsVoiceType is the gate, as in Fallout. Oblivion and
+Nehrim are untouched (no GetIsVoiceType source; `is_fallout_source` is false).
+Also from the ThyMrMan fork.
+
 ### <a id="plugin-authored-races"></a>GetIsRace on a plugin-authored race becomes a faction test
 
 **Code:** `tes5_import/base/race_factions.py`, `_authored_race_faction` in
@@ -557,6 +602,36 @@ compares the same 1/0 and keeps the operator, run-on and OR flag. Skyrim's own
 converted actor uses. A plugin with no VAMP effect in reach keeps dropping it.
 Counted in the exports: 13 conditions in Oblivion.esm, 95 in Morrowind_ob.esm.
 
+### <a id="is-player-in-jail"></a>IsPlayerInJail becomes the player's GetDaysInJail against 0
+
+**Code:** `_jail_ctda` in `conditions.py`, `count_operator` in `ctda_bool.py`
+
+Oblivion's IsPlayerInJail (function 171) is 1 while the player serves a
+sentence. Dropping it failed open: NQDGuard's GREETING "No talking. And, by
+the way, we execute escaping prisoners." (INFO `00082EAD`, `IsPlayerInJail ==
+1`, `IsGuard == 1`) became every guard's greeting to a free player (TT, thread
+1583215475226185841; reproduced by case `mq02_chorrol`).
+
+Skyrim's `GetArrestedState` (656, Papyrus `IsArrested`) is not it. Its
+condition handler (1.6.1170 `0x337e90`) asks the subject's process (`+0xF8`)
+whether it is being arrested. Measured on a test instance, after the engine's
+own `SendPlayerToJail` (PlayerCharacter vtable slot 185, `+0x5c8`) put the
+player in the jail cell:
+
+| Player | GetArrestedState | GetDaysInJail |
+|---|---|---|
+| free, before | False | 0 |
+| in the jail cell | False | 1 |
+| after ServeTime | False | 0 |
+
+`GetDaysInJail` (499; handler `0x337510`) reads PlayerCharacter `+0x728`, the
+sentence's days, for any actor subject. SendToJail stores it clamped to at
+least 1 (`0x747497`), and serving the sentence clears it to 0
+([serve time](tes_runtime_crime.md#serve-time)). So a 0/1 test of
+IsPlayerInJail becomes the same test of that count against 0, run on
+`PlayerRef`: `== 1` is `!= 0`, `== 0` stays `== 0`; a comparison that passes
+both values becomes `>= 0`, neither `< 0`. A global comparand stays dropped.
+
 ### <a id="run-on-target"></a>Run On = Target under a script-driven topic
 
 TES4's run-on-target flag bit becomes TES5 Run On = 1 (Target) and the bit is
@@ -604,3 +679,20 @@ target identity test, 628 test "is the player" and stay as they were. 70 HELLO
 lines name another NPC and 31 test "not the player"; these can no longer reach
 the player. Three `GetIsClass` lines are unchanged. Tests:
 `tests/test_dialog.py::TestCTDAConversion::test_player_target_identity_is_settled`.
+
+## <a id="fallout-objective-conditions"></a>FO3/FNV objective conditions read mirror globals
+
+**Code:** `tes5_import/base/objectives_falloutnv.py`, `conditions._ctda_head`,
+`script_convert/commands_falloutnv.quest_native`
+
+FO3/FNV conditions test quest objectives (GetObjectiveCompleted 420, GetObjectiveDisplayed 421).
+Skyrim's condition list has no such function (its objective reads are Papyrus-only), so the
+importer dropped these CTDAs, and a line gated on an objective passed whenever its other
+conditions did. New Vegas: at VCG01 115 Doc's farewell force greet opened with "It's important
+that you're relaxed for this next test." (GREETING 00107223, gated on objective 40 not yet
+completed) instead of "Here. These are yours." (nv-17). As the ThyMrMan fork does, each objective
+state a condition of this plugin tests gets a global `TES4Obj<Done|Shown>_<quest>_<n>`
+(derive_formid by EditorID: new records, no existing id moves); the condition becomes
+`GetGlobalValue(global)` with the same comparison, and every converted SetObjectiveCompleted /
+SetObjectiveDisplayed of that objective also writes the global. CompleteAllObjectives does not
+write them yet.

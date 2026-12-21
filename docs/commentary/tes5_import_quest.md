@@ -1982,6 +1982,11 @@ A reference-typed property naming an actor BASE means the placed instance
 it and the property reads None. The SCRO's base is rebound to its one placed
 ref, which also binds names the SCROs missed.
 
+A declared name that no SCRO names binds by its EditorID through the INFO path's
+`bind_script_properties`. `pme Z003` names an effect CODE, and the converter
+plays that effect's shader (`effectEnchantConjuration`), which is in no SCRO, so
+SE13 stage 20's and MS10's `Play()` read None (si_21d).
+
 ### <a id="quest-priority-arbitration"></a>Quest priority is the dialogue arbitrator
 
 Oblivion picks the first passing INFO in QUEST PRIORITY order (highest first),
@@ -2041,9 +2046,22 @@ the greeting). They inherit as translated `GetVMScriptVariable` /
 "we are at or past N", the only monotonic reading available from static data.
 
 The CTDA operator is the top 3 bits of the type byte. A trailing OR flag with
-nothing after it is invalid and is cleared. Revealer gates build an OR-chain of
-one condition per revealer; mixed AND-groups across revealers use the first
-revealer's group.
+nothing after it is invalid and is cleared.
+
+Several revealers mean "any revealer's AND group holds" (`bark_choice_gate_bytes`).
+Skyrim evaluates a run of OR-flagged conditions as one group ANDed with the rest,
+so the gate is written as the conditions every revealer shares, then one OR group
+per pick of one remaining condition from each revealer (the exact product form,
+absorbed; at most `MAX_GATE_CLAUSES` 16 groups, else the first revealer's group).
+A revealer with nothing beyond the shared conditions leaves just those. Before
+(2026-11-27) mixed groups took the FIRST revealer's group: FO3's G.O.A.T. answers
+("Wow! That's what I've always wanted to be ...") are offered by 15 job greetings
+of Mr. Brotch, the first gated `skillFirst == 1`, so only a would-be chaplain could
+answer him and every other player was stuck at CG03 70 (no topic, no menu). Blast
+radius of the change: Oblivion 50 of 401 promoted choices (each read: same meaning,
+fewer duplicates, or the wider any-revealer gate, e.g. MQ13BattleReady, SE42,
+Dark19), FO3 103 of 419, Nehrim 4 of 103, FNV 70 of 1,095. Revealer gates with
+OR flags of their own keep the old rule.
 
 ### <a id="stage-log-entry-conditions"></a>Stage log entry conditions
 
@@ -2222,3 +2240,16 @@ matter how many objectives its scripts display.
 Target conditions go through `convert_ctda_list_with_strings` so a
 `GetQuestVariable` gate (160 of FNV's 1,229 target conditions) becomes the
 `GetVMQuestVariable` read with its CIS2 name, rather than a dropped marker.
+
+### <a id="fallout-stage-log-text"></a>Fallout stage log text is a developer note
+
+**Code:** `stage_log_texts` in `tes5_import/dialogue/quest.py`.
+
+FO3/FNV never show a stage's log text: the Pip-Boy lists only quests with
+displayed objectives, and the GECK's "Log Entry" box holds notes like
+`CG03Test`'s "Check if barter skill (skill 1) is now one of the 3 highest
+skills?". Treating it as journal text made such helper quests list as side
+quests (the G.O.A.T. tally quest appeared after the exam) and wrote the note as
+a journal entry. For a Fallout source the text reads as empty everywhere: no
+`CNAM`, no derived objective, and journal type 8 comes only from authored
+`Objective[]` blocks. The stage's result script and conditions are untouched.

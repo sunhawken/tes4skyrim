@@ -187,7 +187,7 @@ PAPYRUS_BOOL_FUNCTIONS = {
     'istrespassing', 'isavrecoverydisabled', 'isfurnitureinuse',
     'isflightblocked', 'isinterior', 'islocked',
     'isactor', 'isactorsaioff', 'isplayable', 'isplayable2',
-    'getdead', 'getdisabled', 'getlocked', 'getghost', 'getisalerted',
+    'getdead', 'getdisabled', 'getghost', 'getisalerted',
     'getincombat', 'getnobleedoutrecovery', 'getisplayablerace',
     'getcurrentweatherpercent', 'getiscurrentpackage',
     'hasspell', 'hasmagiceffect', 'hasperk', 'haseffectkeyword',
@@ -320,7 +320,7 @@ _RECORD_TYPE_PAPYRUS = {
     'MESG': 'Message', 'MSTT': 'Static',
     'FLST': 'FormList', 'KYWD': 'Keyword', 'LVLI': 'LeveledItem',
     'LVLN': 'LeveledActor', 'LVSP': 'LeveledSpell',
-    'WEAP': 'Weapon', 'ARMO': 'Armor', 'BOOK': 'Book',
+    'WEAP': 'Weapon', 'ARMO': 'Armor', 'BOOK': 'Book', 'NOTE': 'Book',
     'ALCH': 'Potion', 'INGR': 'Ingredient', 'LIGH': 'Light',
     'MISC': 'MiscObject', 'KEYM': 'Key', 'AMMO': 'Ammo',
     # TES4-only item types, typed by what the IMPORTER writes them as (measured
@@ -330,22 +330,22 @@ _RECORD_TYPE_PAPYRUS = {
     # with "cannot be bound because (...) is not the right type" and read None,
     # so `player.removeitem <ring>` silently did nothing.
     'CLOT': 'Armor', 'APPA': 'MiscObject', 'SLGM': 'SoulGem',
-    # LVLC is Oblivion's leveled CREATURE list; the importer writes it as a
-    # Skyrim LVLN (measured: 682 in Oblivion.esm). SGST (sigil stone) becomes a
-    # SCRL (150). Both are base objects, so leaving them on the
-    # 'ObjectReference' default made their properties fail to bind
-    # (SE12GnarlSpawnerNewSCRIPT's PlaceAtMe spawners among them).
-    'LVLC': 'LeveledActor', 'SGST': 'Scroll',
+    # See: docs/commentary/tes5_import_actors.md#a-script-spawned-leveled-list
+    'LVLC': 'ActorBase', 'SGST': 'Scroll',
     'ACTI': 'Activator', 'DOOR': 'ObjectReference',
     'CONT': 'ObjectReference', 'STAT': 'ObjectReference',
     'FURN': 'ObjectReference', 'FLOR': 'ObjectReference',
-    'EFSH': 'EffectShader', 'WTHR': 'Weather',
+    'EFSH': 'EffectShader', 'WTHR': 'Weather', 'IMAD': 'ImageSpaceModifier',
     'CSTY': 'Form', 'CLAS': 'Form',
     'EYES': 'ObjectReference', 'HAIR': 'ObjectReference',
     'TREE': 'ObjectReference', 'GRAS': 'ObjectReference',
     'ACHR': 'Actor', 'ACRE': 'Actor',
     'REFR': 'ObjectReference',
 }
+
+#: TES4 record types an inventory can hold: a script on one runs its GameMode while carried.
+CARRIED_SIGNATURES = frozenset({'WEAP', 'ARMO', 'CLOT', 'BOOK', 'ALCH', 'INGR', 'LIGH', 'MISC', 'KEYM',
+                                'AMMO', 'APPA', 'SLGM', 'SGST'})
 
 
 # ===========================================================================
@@ -610,6 +610,9 @@ _REF_TYPES = frozenset({
 #: TES4 spellings of "the object this script runs on".
 SELF_NAMES = ('self', 'myself', 'getself')
 
+#: Reads of the player's sleep state; a bare MenuMode block with one is the sleep idiom (FO3 adds GetPCSleepHours).
+SLEEP_STATE_READS = frozenset({'getpcissleeping', 'ispcsleeping', 'isplayersleeping', 'getpcsleephours'})
+
 #: Export signatures of a PLACED reference (as opposed to its base record).
 PLACED_REF_SIGS = ('ACHR', 'ACRE', 'REFR')
 
@@ -622,6 +625,9 @@ SEQUENCE_OBJECT_SIGS = ('ACTI', 'DOOR', 'CONT', 'FLOR', 'FURN', 'LIGH', 'MISC', 
 #: Zero-argument commands whose result is traceable to the records the script is attached to.
 TRACEABLE_SOURCES = ('getself', 'getparentref')
 
+#: The importer's FLST of every actor's talking-as list, which SetTalkingActivatorActor's FormList property names.
+TALKING_LISTS_PROPERTY = 'TES4TalkingAsLists'
+
 #: The importer's force-greet alias quest, which StartConversation's Quest property names.
 FORCE_GREET_QUEST = 'TES4ForceGreets'
 
@@ -630,6 +636,9 @@ CONV_WALK_VAR = 'TES4_WalkUntil'
 
 #: The importer's flee alias quest, which ForceFlee's Quest property names.
 FORCE_FLEE_QUEST = 'TES4ForceFlees'
+
+#: The importer's UseWeapon alias quest, which UseWeapon's Quest property names.
+USE_WEAPON_QUEST = 'TES4UseWeapons'
 
 #: The importer's combat-approach alias quest, which StartCombat and StopCombat's Quest property names.
 COMBAT_APPROACH_QUEST = 'TES4CombatApproaches'

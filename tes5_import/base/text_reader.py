@@ -15,6 +15,8 @@ from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from core.worker_budget import worker_count
+from tes5_import.base.land_vertices import pack_land_vertices
+from tes5_import.base.record import SHARED_LAYOUT_TYPES, SharedRecord
 
 _WORKER_COUNT = worker_count()
 
@@ -55,11 +57,17 @@ def unescape_value(value: str) -> str:
     return ''.join(result)
 
 
+#: Longest value the parser interns: numbers, flags and FormIDs, which repeat across records.
+SHARED_VALUE_LEN = 16
+
+
 def parse_record_block(lines: list) -> dict:
     """Parse a single record block (list of KEY=VALUE lines) into a dict.
 
     Returns a dict where keys map to values. Duplicate keys get list values.
     Special handling for indexed keys like Item[0].FormID — stored as nested lists.
+    Keys, and values of up to SHARED_VALUE_LEN characters, are interned so a million records share them.
+    See: docs/commentary/performance.md#parse-interning
     """
     record = {}
     for line in lines:
@@ -69,8 +77,10 @@ def parse_record_block(lines: list) -> dict:
         eq = line.find('=')
         if eq < 0:
             continue
-        key = line[:eq]
+        key = sys.intern(line[:eq])
         value = unescape_value(line[eq + 1:])
+        if len(value) <= SHARED_VALUE_LEN:
+            value = sys.intern(value)
 
         if key in record:
             # Convert to list if duplicate key
@@ -109,6 +119,19 @@ def find_delim_line(buf, needle: bytes, pos: int) -> int:
         pos = i + 1
 
 
+def _held(record: dict):
+    """`record` as the import holds it: a LAND with its per-vertex keys packed, a placed reference as a
+    SharedRecord, anything else as parsed.
+
+    See: docs/commentary/performance.md#land-vertex-packing
+    and docs/commentary/performance.md#shared-layout-records
+    """
+    sig = record.get('Signature')
+    if sig == 'LAND':
+        return pack_land_vertices(record)
+    return SharedRecord(record) if sig in SHARED_LAYOUT_TYPES else record
+
+
 def parse_file_range(args: tuple) -> list:
     """Parse the records whose ---RECORD_BEGIN--- line starts in [start, end).
 
@@ -116,14 +139,14 @@ def parse_file_range(args: tuple) -> list:
     ProcessPoolExecutor on Windows (spawn). Chunk boundaries partition the
     file: every record belongs to exactly one chunk (the one containing its
     BEGIN delimiter's byte offset), so parsing ranges in order reproduces the
-    whole-file parse exactly.
+    whole-file parse exactly. Each record is held as `_held` makes it.
     """
     filepath, start, end = args
     records = []
     with open(filepath, 'rb') as f:
         try:
             mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        except ValueError:  # empty file
+        except ValueError:
             return records
         try:
             begin = find_delim_line(mm, DELIM_BEGIN, start)
@@ -137,7 +160,7 @@ def parse_file_range(args: tuple) -> list:
                 block = mm[nl + 1:rec_end].decode('utf-8')
                 record = parse_record_block(block.splitlines())
                 if record:
-                    records.append(record)
+                    records.append(_held(record))
                 begin = find_delim_line(mm, DELIM_BEGIN,
                                         rec_end + len(DELIM_END))
         finally:
@@ -274,9 +297,8 @@ def group_records_by_type(records: list) -> dict:
     return dict(by_type)
 
 
-def get_int(record: dict, key: str, default: int = 0) -> int:
-    """Get an integer value from a record dict."""
-    val = record.get(key)
+def parse_int(val, default: int = 0) -> int:
+    """`val` as an int, else `default`."""
     if val is None:
         return default
     try:
@@ -285,31 +307,20 @@ def get_int(record: dict, key: str, default: int = 0) -> int:
         return default
 
 
-# The +/-FLT_MAX sentinel. Anything at or past it is a poison marker rather
-# than data: it is what a float field holds when a tool wrote "no value", and
-# no real record quantity in either game reaches 3.4e38.
+def get_int(record: dict, key: str, default: int = 0) -> int:
+    """Get an integer value from a record dict."""
+    return parse_int(record.get(key), default)
+
+
+#: The +/-FLT_MAX sentinel: a float at or past it is a "no value" poison marker, never data.
 _FLT_MAX = 3.4028234663852886e+38
 
 
-def get_float(record: dict, key: str, default: float = 0.0) -> float:
-    """Get a float value from a record dict.
+def parse_float(val, default: float = 0.0) -> float:
+    """`val` as a float; unparsable, NaN or +/-FLT_MAX (finite, so isfinite misses it) give `default`.
 
-    NaN and +/-FLT_MAX fall back to `default`. Neither is legal record data
-    in either game, but real plugins ship both -- TWMP Valenwood/Elsweyr has
-    505 REFRs whose DATA RotZ is literally 0x7FC00000 (NaN) or 0xFF7FFFFF
-    (-FLT_MAX), authored by whatever tool made the plugin. The export is a
-    pure dump, so those bytes arrive here verbatim and `float("nan")` parses
-    without complaint; the poison then flows into the written ESP and out
-    again into the LODGen input, where the C# parser rejects the line
-    ("Input string was not in a correct format" for NaN, "Value was either
-    too large or too small for a Single" for the FLT_MAX literal, which
-    "%.4f" expands to 40 digits) and the worldspace bakes zero .bto tiles.
-
-    Note FLT_MAX is *finite*, so an isfinite() check alone does not catch it.
-    Clamping at this choke point fixes every float consumer at once rather
-    than at each one that happens to notice.
+    See: docs/commentary/tes5_import_world.md#float-poison
     """
-    val = record.get(key)
     if val is None:
         return default
     try:
@@ -319,6 +330,11 @@ def get_float(record: dict, key: str, default: float = 0.0) -> float:
     if not math.isfinite(f) or abs(f) >= _FLT_MAX:
         return default
     return f
+
+
+def get_float(record: dict, key: str, default: float = 0.0) -> float:
+    """A record's float value through parse_float."""
+    return parse_float(record.get(key), default)
 
 
 # The PLAYER's ids. Both games hardcode them at the SAME values, and Skyrim.esm
@@ -354,7 +370,7 @@ def get_float(record: dict, key: str, default: float = 0.0) -> float:
 # at), while REFERENCES to 0x07/0x14 resolve to Skyrim.esm's real player.
 PLAYER_REF_FID = 0x14    # ACHR PlayerRef
 PLAYER_BASE_FID = 0x07   # NPC_ Player
-_ENGINE_FIXED_FORMIDS = frozenset({PLAYER_REF_FID, PLAYER_BASE_FID})
+ENGINE_FIXED_FORMIDS = frozenset({PLAYER_REF_FID, PLAYER_BASE_FID})
 
 
 # INJECTED FormIDs: raw TES4 FormID -> the id it must take in our own space.
@@ -393,20 +409,25 @@ def remap_formid(fid: int, offset: int = None,
     redirected into our own space instead of dangling in the master's.
 
     `is_own_id` marks a record's OWN FormID rather than a reference to another
-    record. Own ids skip the _ENGINE_FIXED_FORMIDS passthrough: that table
+    record. Own ids skip the ENGINE_FIXED_FORMIDS passthrough: that table
     exists so a REFERENCE to the player lands on Skyrim.esm's copy, but
     Oblivion.esm defines its own record at 0x07, and writing it unshifted makes
-    it an override of the real Player. See _ENGINE_FIXED_FORMIDS.
+    it an override of the real Player. See ENGINE_FIXED_FORMIDS.
     """
     if offset is None:
         offset = _formid_index_offset
     redirect = _injected_formids.get(fid)
     if redirect is not None:
         return redirect
-    if fid and offset and (is_own_id or fid not in _ENGINE_FIXED_FORMIDS):
+    if fid and offset and (is_own_id or fid not in ENGINE_FIXED_FORMIDS):
         high = (fid >> 24) & 0xFF
         return ((high + offset) << 24) | (fid & 0x00FFFFFF)
     return fid
+
+
+def export_formid(fid: int) -> str:
+    """The export text of an output-space FormID: remap_formid's inverse, for a record minted into `by_type`."""
+    return f'{((fid >> 24) - _formid_index_offset) & 0xFF:02X}{fid & 0x00FFFFFF:06X}'
 
 
 #: Engine-fixed base objects: a REFERENCE to one lands on Skyrim.esm's copy.
@@ -426,13 +447,24 @@ def get_formid(record: dict, key: str, default: int = 0) -> int:
     try:
         raw = int(val, 16)
     except (ValueError, TypeError):
-        return default
+        return skyrim_form(val, default)
     is_own_id = (key == 'FormID')
     if not is_own_id:
         sub = _ITEM_SUBSTITUTIONS.get(raw)
         if sub is not None:
             return sub
     return remap_formid(raw, is_own_id=is_own_id)
+
+
+#: An export value naming a Skyrim.esm form (`Skyrim:<hex>`), which every output masters first.
+SKYRIM_PREFIX = 'Skyrim:'
+#: An export value naming a record the importer makes, by its EditorID (`Generated:TES4ForceGreets`).
+GENERATED_PREFIX = 'Generated:'
+
+
+def skyrim_form(val, default: int = 0) -> int:
+    """A `Skyrim:<hex>` value as Skyrim.esm's FormID, else `default`."""
+    return int(val[len(SKYRIM_PREFIX):], 16) if isinstance(val, str) and val.startswith(SKYRIM_PREFIX) else default
 
 
 # Module-level FormID remapping: when converting TES4→TES5, the file's load

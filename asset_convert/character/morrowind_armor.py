@@ -22,14 +22,12 @@ from pathlib import Path
 
 import numpy as np
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 from asset_convert import paths
 from asset_convert.character.body_wrap import field_path
 from asset_convert.character.morrowind_arm_fit import rotation_between, stretch_along
-from asset_convert.character.morrowind_weights import bone_share, limb_centre, skin_reference
+from asset_convert.character.arm_weights import bone_share, limb_centre, skin_reference
 from asset_convert.character.prn_skin import (rigid_skin_data,
                                               rigid_skin_instance)
 from asset_convert.character.skin_retarget import (
@@ -40,7 +38,7 @@ from asset_convert.character.skyrim_overrides import OBLIVION_TO_SKYRIM_BONE_MAP
 from asset_convert.character.wearable_plan import iter_records
 from asset_convert.nif.nif_flags import NIF_FLAGS
 from asset_convert.nif.sse_nif import read_nif
-from asset_convert.sources import base_plugins
+from asset_convert.sources import base_plugins, source_files
 from asset_convert.sources.morrowind_assets import resolve_mesh
 from tes4_export.morrowind_armor import WORN_DIR
 
@@ -141,7 +139,7 @@ def _full_transform(node, part_root) -> np.ndarray:
 
 def bind_worlds(path) -> dict:
     """{Bip01 bone: 4x4} of a part file's bind skeleton, root transform included."""
-    root = read_nif(str(path)).roots[0]
+    root = read_nif(source_files.read_bytes(path)).roots[0]
     return {get_block_name(n): _full_transform(n, root) for n in root.tree()
             if isinstance(n, NifFormat.NiNode) and get_block_name(n).startswith(_BONE_PREFIX)}
 
@@ -312,7 +310,7 @@ class RestSkeleton:
 
     def __init__(self, path, skyrim: dict, bind: dict = None, female: bool = False):
         """Index `path` against the Skyrim skeleton `skyrim` and the bind skeleton `bind`."""
-        data = read_nif(str(path))
+        data = read_nif(source_files.read_bytes(path))
         old_root = data.roots[0]
         self.skyrim, self.bind, self.female, self._corrections = skyrim, bind or {}, female, None
         self._centrings = None
@@ -714,7 +712,7 @@ def assemble(skel: RestSkeleton, parts, roots, out_name: str,
         node_name = PART_ATTACH_NODES.get(slot)
         if node_name not in skel.attach:
             raise ValueError(f'slot {slot} has no attach node in the skeleton')
-        loaded.append((slot, node_name, read_nif(str(path)).roots[0]))
+        loaded.append((slot, node_name, read_nif(source_files.read_bytes(path)).roots[0]))
     skinned = rigid_world or any(
         slot != _SHIELD_SLOT and shape.skin_instance is not None
         for slot, _node, part_root in loaded for shape in _geometries(part_root))
@@ -787,16 +785,19 @@ def rest_skeletons(roots) -> dict:
     return {False: rest_skeleton(male, False), True: rest_skeleton(female, True)}
 
 
-def assemble_armor(rec_dir, meshes_root, log=print) -> int:
-    """Write every worn NIF the export's wearables name; how many were written.
+def assemble_armor(rec_dir, meshes_root, out_root, log=print) -> int:
+    """Write every worn NIF the export's wearables name under `out_root`; how many were written.
 
-    Runs before the batch mesh conversion so the assembled files are converted
-    with everything else. Part meshes and the skeletons resolve through this
-    plugin's mesh tree, its masters', then the vanilla Morrowind install.
+    Part meshes and the skeletons resolve through this plugin's mesh tree
+    (`meshes_root`), its masters', then the vanilla Morrowind install. An older
+    build wrote them into `meshes_root`, the export; those copies are deleted.
+    See: docs/commentary/asset_convert_armor.md#assembled-outside-the-export
     """
     specs = list(_worn_specs(rec_dir))
     if not specs:
         return 0
+    for out_rel, _parts, _female, _pauldron in specs:
+        (Path(meshes_root) / out_rel.replace(chr(92), '/')).unlink(missing_ok=True)
     roots = [Path(meshes_root)] + [Path(d) / 'meshes'
                                    for d in base_plugins.export_dirs(rec_dir)]
     skeletons = rest_skeletons(roots)
@@ -813,7 +814,7 @@ def assemble_armor(rec_dir, meshes_root, log=print) -> int:
             failed += 1
             log(f'  [skip] {out_rel}: {exc}')
             continue
-        out_path = Path(meshes_root) / out_rel.replace(chr(92), '/')
+        out_path = Path(out_root) / out_rel.replace(chr(92), '/')
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with open(out_path, 'wb') as fh:
             data.write(fh)

@@ -1,8 +1,7 @@
 """Which exports cellview can open, and what they still need.
 
-A plugin used to appear only if its ~2 GB `audit_index3.pkl` already existed.
-This lists every export with a `CELL.txt` instead, builds the index on demand,
-and refuses a cell whose collision cache is missing rather than drawing a
+This lists every export with a `CELL.txt`, indexes its cells on demand when the
+Export step's cell index is missing, and refuses a cell whose collision cache is missing rather than drawing a
 pathgrid floating in an empty room.
 
 See: docs/commentary/tes5_import_navmesh.md#cellview-index-on-demand
@@ -16,17 +15,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from asset_convert.collision.collision_extract import collision_cache_is_current
 from asset_convert.sources import source_registry
+from core.python_cmd import python_cmd
 from core.plugin_masters import masters_from_export_header
 from core.subprocess_flags import POPEN_FLAGS
-from output_layout import assets_for, record_dir
-from tools.navmesh.audit import cell_index, index_path
+from output_layout import DATA_ROOT, DEFAULT_EXPORT, assets_for, record_dir
+from tes5_import.base import cell_spans
 from tools.navmesh.index import NavIndex
 
 #: The repository root every relative path here resolves against.
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-#: Where every export's record dump lives (the server runs from ROOT).
-EXPORT_ROOT = 'export'
+#: Where every export's record dump lives: the install's data folder, the same one convert.py uses.
+EXPORT_ROOT = str(DEFAULT_EXPORT)
 
 #: The tool that scans converted meshes into an export's collision cache.
 RESCAN = os.path.join(ROOT, 'tools', 'navmesh', 'rescan_mesh_caches.py')
@@ -83,7 +83,7 @@ def candidates():
         if not _has_records(export):
             continue
         out.append({'name': name,
-                    'indexed': os.path.isfile(index_path(export)),
+                    'indexed': os.path.isfile(os.path.join(export, cell_spans.NAME)),
                     'collision': _has_collision(export)})
     return out
 
@@ -113,7 +113,7 @@ def build_collision(plugin):
     success, else why the cache is still missing.
     """
     names = masters_from_export_header(export_dir(plugin)) + [plugin]
-    run = subprocess.run([sys.executable, '-u', RESCAN] + names, cwd=ROOT,
+    run = subprocess.run(python_cmd(RESCAN, *names), cwd=DATA_ROOT,
                          capture_output=True, text=True, errors='replace',
                          **POPEN_FLAGS)
     NavIndex.disarm()
@@ -126,10 +126,10 @@ def build_collision(plugin):
 
 
 def ensure_index(plugin):
-    """Build `plugin`'s index if absent (~78s once); returns its path.
+    """Build `plugin`'s cell index if absent or stale; returns its path.
 
     See: docs/commentary/tes5_import_navmesh.md#cellview-cell-index
     """
     export = export_dir(plugin)
-    cell_index(export).close()
-    return index_path(export)
+    cell_spans.load(export)
+    return os.path.join(export, cell_spans.NAME)

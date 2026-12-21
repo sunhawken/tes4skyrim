@@ -21,7 +21,7 @@ from ..packages.escort_when_near import (ESCORT_HOLD_EDID, ESCORT_WHEN_NEAR_EDID
 from .constants import AMBIENT_GMST_OVERRIDES, ENGINE_GLOBAL_FORMIDS
 from .equivalents import (CUSTOM_VTYP_EDIDS, SPELL_EQUIP_EITHER_HAND,
                           VTYP_EDID_BY_FID, set_voice_type)
-from .text_reader import get_str
+from .text_reader import get_formid, get_str
 from .writer import (
     PluginWriter,
     pack_obnd,
@@ -104,13 +104,18 @@ def owner_row(name: str, fid: int, plugin: str, masters: list) -> str:
     return f'{name}={owner}|{fid:08X}'
 
 
-def _emit_global(writer: PluginWriter, edid: str, type_char: str, value: float = 0.0) -> int:
-    """Write one GlobalVariable, register it by name, and return its FormID."""
-    fid = writer.derive_formid('GLOB', edid)
+def global_record(fid: int, edid: str, type_char: str, value: float = 0.0) -> bytes:
+    """One GLOB record: its EditorID, FNAM type char and starting value."""
     subs = pack_string_subrecord('EDID', edid)
     subs += pack_subrecord('FNAM', struct.pack('<B', ord(type_char)))
     subs += pack_subrecord('FLTV', struct.pack('<f', value))
-    writer.add_record('GLOB', pack_record('GLOB', fid, 0, subs))
+    return pack_record('GLOB', fid, 0, subs)
+
+
+def emit_global(writer: PluginWriter, edid: str, type_char: str, value: float = 0.0) -> int:
+    """Write one GlobalVariable, register it by name, and return its FormID."""
+    fid = writer.derive_formid('GLOB', edid)
+    writer.add_record('GLOB', global_record(fid, edid, type_char, value))
     WELL_KNOWN_PROPERTIES[edid] = fid
     return fid
 
@@ -128,7 +133,7 @@ def create_tes4_special_records(writer: PluginWriter):
 
     See: docs/commentary/tes5_import_dialogue.md#the-conversion-owned-globals
     """
-    made = {edid: _emit_global(writer, edid, ch, value)
+    made = {edid: emit_global(writer, edid, ch, value)
             for (edid, ch, value) in _OWNED_GLOBALS}
     hold = made[ESCORT_HOLD_EDID] = WELL_KNOWN_PROPERTIES[ESCORT_HOLD_EDID] = writer.derive_formid(
         'FACT', ESCORT_HOLD_EDID)
@@ -147,7 +152,7 @@ def create_missing_globals(writer: PluginWriter) -> int:
     """Each conversion-owned global no master supplied (one built before it existed); how many."""
     missing = [row for row in _OWNED_GLOBALS if row[0] not in WELL_KNOWN_PROPERTIES]
     for edid, ch, value in missing:
-        _emit_global(writer, edid, ch, value)
+        emit_global(writer, edid, ch, value)
     if missing:
         print(f'  Created {len(missing)} global(s) the masters lack: '
               + ', '.join(row[0] for row in missing))
@@ -203,14 +208,14 @@ def _short_global(fid: int, edid: str) -> bytes:
     return pack_record('GLOB', fid, 0, subs)
 
 
-def create_chargen_menu_records(writer: PluginWriter, plan: dict) -> dict:
+def create_chargen_menu_records(writer: PluginWriter, plan: dict, request: bool = False) -> dict:
     """MESG pages for the TES4 chargen menus (ShowBirthsignMenu/ShowClassMenu),
-    their choice globals, and this plugin's own request global.
+    their choice globals, and this plugin's own request global (also with
+    `request`: a FO3/FNV attribute screen).
 
-    Allocates FIXED ids from a reserved window, not derive_formid(): the pages
-    are a contiguous, order-significant block.  A page or global a master
-    already defines keeps the master's FormID, and is not written again for a
-    menu built only from the masters' records (`own` false).
+    The pages and choice globals take FIXED ids from a reserved window: they are
+    a contiguous, order-significant block. A master's page or global keeps its
+    FormID, and is not rewritten for a menu of only the masters' records.
 
     See: docs/commentary/tes5_import_dialogue.md#synthesized-menus-factions-and-formlists
     """
@@ -234,7 +239,7 @@ def create_chargen_menu_records(writer: PluginWriter, plan: dict) -> dict:
         name_to_fid[gname] = adopted or writer.chargen_fid_base + slot
         if not adopted or menu.get('own', True):
             writer.add_record('GLOB', _short_global(name_to_fid[gname], gname))
-    if plan:
+    if plan or request:
         fid = writer.derive_formid('GLOB', CHARGEN_REQUEST_GLOBAL)
         writer.add_record('GLOB', _short_global(fid, CHARGEN_REQUEST_GLOBAL))
         name_to_fid[CHARGEN_REQUEST_GLOBAL] = fid
@@ -250,6 +255,20 @@ def create_dialogue_open_global(writer: PluginWriter, master_index=None) -> dict
     fid, _ = adopt_or_write(writer, master_index, 'GLOB', DIALOGUE_OPEN_GLOBAL,
                             lambda fid: _short_global(fid, DIALOGUE_OPEN_GLOBAL))
     return {DIALOGUE_OPEN_GLOBAL: fid}
+
+
+#: The hidden faction LegacyRuntime adds a speaker to when a conversation with the player ends: TES4 GetTalkedToPC.
+TALKED_TO_PC_FACTION = 'TES4TalkedToPC'
+
+
+def create_talked_to_pc_faction(writer: PluginWriter, master_index=None) -> dict:
+    """The talked-to-player faction by name; a master's is adopted.
+
+    See: docs/commentary/tes_runtime_dialogue.md#talked-to-the-player
+    """
+    fid, _ = adopt_or_write(writer, master_index, 'FACT', TALKED_TO_PC_FACTION,
+                            lambda fid: one_rank_faction(fid, TALKED_TO_PC_FACTION, 'Talked'))
+    return {TALKED_TO_PC_FACTION: fid}
 
 
 #: The ForceCombat faction pair's EditorIDs: (attackers, victims).
@@ -389,6 +408,28 @@ def perk_effect(fid: int, edid: str, perk: int, ability: bool = False) -> bytes:
     return pack_record('MGEF', fid, 0, subs)
 
 
+#: MGEF flags of vanilla's constant self script holders (WereFXFeedBloodHolder): Hide in UI | FX Persist | No Duration.
+_SCRIPT_HOLDER_FLAGS = 0x9200
+
+#: MGEF archetype 1 Script, whose VMAD carries an ActiveMagicEffect.
+_MGEF_ARCHETYPE_SCRIPT = 1
+
+
+def script_effect(fid: int, edid: str, vmad: bytes) -> bytes:
+    """Hidden constant self Script MGEF carrying the packed `vmad` (an ActiveMagicEffect)."""
+    data = bytearray(152)
+    struct.pack_into('<I', data, 0, _SCRIPT_HOLDER_FLAGS)
+    struct.pack_into('<ii', data, 12, -1, -1)
+    struct.pack_into('<Ii', data, 64, _MGEF_ARCHETYPE_SCRIPT, -1)
+    struct.pack_into('<II', data, 80, _CONSTANT_EFFECT, _DELIVERY_SELF)
+    struct.pack_into('<i', data, 88, -1)
+    struct.pack_into('<f', data, 104, 1.0)
+    subs = pack_string_subrecord('EDID', edid)
+    subs += pack_subrecord('VMAD', vmad)
+    subs += pack_subrecord('DATA', bytes(data))
+    return pack_record('MGEF', fid, 0, subs)
+
+
 def perk_spell(fid: int, edid: str, effect: int, ability: bool = False) -> bytes:
     """Self SPEL holding `effect`: an `ability` for good, else a fire-and-forget spell for the fall window."""
     kind, casting = ((_SPELL_TYPE_ABILITY, _CONSTANT_EFFECT) if ability
@@ -458,7 +499,7 @@ def create_day_clock(writer: PluginWriter, by_type: dict, ctx=None) -> int:
             if master_index is not None else 0)
     if glob:
         return glob
-    glob = _emit_global(writer, DAY_CLOCK_GLOBAL, 's')
+    glob = emit_global(writer, DAY_CLOCK_GLOBAL, 's')
     quest = writer.derive_formid('SYNTH_QUST', DAY_CLOCK_QUEST)
     props = {'GameDaysPassed': ENGINE_GLOBAL_FORMIDS['gamedayspassed'],
              DAY_CLOCK_GLOBAL: glob}
@@ -506,6 +547,9 @@ def create_ambient_gmst_overrides(writer: PluginWriter, by_type: dict):
 #: FO3/FNV voice folder name (lowercased VTYP EditorID) -> VTYP FormID.
 FALLOUT_VTYP_BY_EDID: dict = {}
 
+#: FO3/FNV source VTYP FormID, load-order remapped as get_formid reads it -> written VTYP FormID.
+FALLOUT_VTYP_BY_SOURCE: dict = {}
+
 
 def _emit_authored_vtyps(records: list, emit) -> None:
     """Write a FO3/FNV plugin's own VTYP records under their own EditorIDs.
@@ -518,7 +562,9 @@ def _emit_authored_vtyps(records: list, emit) -> None:
         if not edid:
             continue
         gender = 'Female' if edid.lower().startswith('female') else 'Male'
-        FALLOUT_VTYP_BY_EDID[edid.lower()] = emit(edid, gender)
+        fid = emit(edid, gender)
+        FALLOUT_VTYP_BY_EDID[edid.lower()] = fid
+        FALLOUT_VTYP_BY_SOURCE[get_formid(rec, 'FormID')] = fid
     print(f"  Voice types: {len(FALLOUT_VTYP_BY_EDID)} authored VTYP records "
           f"kept under their own EditorIDs")
 

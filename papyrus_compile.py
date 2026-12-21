@@ -17,10 +17,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from asset_convert.sources import output_files
 from core.plugin_masters import master_chain
 from core.subprocess_flags import POPEN_FLAGS as _POPEN_FLAGS, windows_cmd
 from core.worker_budget import worker_count
-from output_layout import plugin_out_root, record_dir
+from output_layout import DATA_ROOT, plugin_out_root, record_dir
 from script_convert.ownership import owner_key, read_owned, sibling_owned
 from script_convert.static_scripts import STATIC_DIR, static_script_files
 from source_paths import find_game_path
@@ -36,6 +37,9 @@ _MAX_BATCH_RETRIES = 25
 
 #: Console cap on reported failures; the full list always goes to the log.
 _ERR_SAMPLE_CAP = 10
+
+#: Copies of the `.psc` an output folder keeps only in its archives, read by the compiler as imports.
+_IMPORTS = DATA_ROOT / "temp" / "papyrus_imports"
 
 #: CK vanilla-source layouts, modern first. See: docs/commentary/script_convert.md#vanilla-headers
 _HEADER_DIRS = (("Source", "Scripts"), ("Scripts", "Source"))
@@ -58,12 +62,10 @@ def find_skse_source_scripts(config: dict) -> str:
     needs BOTH on the compiler's include path.
     See: docs/commentary/script_convert.md#menumode-with-a-menu-id
     """
-    data = config.get("tes5DataPath") or find_game_path("skyrimse")
+    data = find_game_path("skyrimse", config)
     if not data:
         return ""
     data_dir = Path(data)
-    if data_dir.name.lower() != "data":
-        data_dir = data_dir / "Data"
     for parts in _HEADER_DIRS:
         cand = data_dir.joinpath(*parts)
         if cand.is_dir() and (cand / "UI.psc").is_file():
@@ -105,12 +107,10 @@ def find_skyrim_source_scripts(config: dict) -> str:
     sit in a SEPARATE directory; `find_skse_source_scripts` finds those.
     See: docs/commentary/script_convert.md#vanilla-headers
     """
-    data = config.get("tes5DataPath") or find_game_path("skyrimse")
+    data = find_game_path("skyrimse", config)
     if not data:
         return ""
     data_dir = Path(data)
-    if data_dir.name.lower() != "data":
-        data_dir = data_dir / "Data"
     for parts in _HEADER_DIRS:
         cand = data_dir.joinpath(*parts)
         if _is_header_dir(cand):
@@ -271,12 +271,38 @@ class _Compiler:
         return ok_count, errors
 
 
+def compile_standalone(config: dict, name: str, src_dir, out_dir, extra_headers=()) -> bool:
+    """Compile one hand-written script `<src_dir>/<name>.psc` into `out_dir`, outside any plugin's
+    script stage (the project's own mods), against the vanilla, SKSE and `extra_headers` headers.
+    True on success; the reason is printed otherwise.
+    """
+    compiler = SCRIPT_DIR / "external" / "papyrus-compiler" / "papyrus.exe"
+    headers = find_skyrim_source_scripts(config)
+    if not headers or not compiler.is_file():
+        print(f"  ERROR: Skyrim Papyrus source headers (<Skyrim SE>\\Data\\Source\\Scripts) "
+              f"or the compiler ({compiler}) not found")
+        return False
+    argv = [str(compiler), "compile", "-nocache", "-i", str(Path(src_dir) / f"{name}.psc"), "-o", str(out_dir)]
+    for d in (headers, find_skse_source_scripts(config), *extra_headers, src_dir):
+        argv += ["-h", str(d)] if d else []
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(windows_cmd(argv), capture_output=True, text=True, timeout=90,
+                       cwd=str(SCRIPT_DIR), **_POPEN_FLAGS)
+    pex = Path(out_dir) / f"{name}.pex"
+    if r.returncode != 0 or not pex.is_file():
+        print(f"  COMPILE FAILED ({name}):")
+        print("   ", ((r.stdout or "") + (r.stderr or "")).strip().replace("\n", "\n    "))
+        return False
+    print(f"  compiled {name}.pex ({pex.stat().st_size} bytes)")
+    return True
+
+
 def _own_psc_files(file_name: str, script_src: Path) -> list:
     """The .psc files `file_name` wrote: all of them, unless the folder is shared.
 
     See: docs/commentary/script_convert.md#wipe-output-dir
     """
-    owner = owner_key(record_dir(str(SCRIPT_DIR / "export"), file_name))
+    owner = owner_key(record_dir(str(DATA_ROOT / "export"), file_name))
     every = sorted(script_src.glob("*.psc"))
     if not sibling_owned(script_src, owner):
         return every
@@ -292,16 +318,26 @@ def _master_source_dirs(file_name: str, out_root: Path) -> list:
     and every generated body calls it.
     See: docs/commentary/script_convert.md#vanilla-headers
     """
-    export_root = str(SCRIPT_DIR / "export")
+    export_root = str(DATA_ROOT / "export")
     dirs = []
     for m in reversed(master_chain(record_dir(export_root, file_name))):
         d = plugin_out_root(out_root, m, export_root) / "scripts" / "source"
-        if d.is_dir():
-            dirs.append(d)
+        found = ([d] if d.is_dir() else []) + _archived_copies(d)
+        if found:
+            dirs += found
         else:
             print(f"[{file_name}] WARNING: master scripts not found ({d}); "
                   f"scripts referencing {m}'s script types will not compile")
     return dirs
+
+
+def _archived_copies(src: Path) -> list:
+    """[a temp folder holding the `.psc` only `src`'s archives store], or [] when there are none.
+
+    See: docs/commentary/asset_convert_bsa.md#archived-script-sources
+    """
+    mirror = _IMPORTS / src.parent.parent.name
+    return [mirror] if output_files.mirror_archived(src, mirror, ".psc") else []
 
 
 def _root_statics_current(file_name: str, out_root: Path) -> bool:
@@ -309,14 +345,14 @@ def _root_statics_current(file_name: str, out_root: Path) -> bool:
 
     See: docs/commentary/script_convert.md#stale-master-static-scripts
     """
-    export_root = str(SCRIPT_DIR / "export")
+    export_root = str(DATA_ROOT / "export")
     chain = master_chain(record_dir(export_root, file_name))
     if not chain:
         return True
     root_src = plugin_out_root(out_root, chain[0], export_root) / "scripts" / "source"
     stale = [n for n in static_script_files()
-             if not (root_src / n).is_file()
-             or (root_src / n).read_bytes() != (Path(STATIC_DIR) / n).read_bytes()]
+             if not output_files.exists(root_src / n)
+             or output_files.read_bytes(root_src / n) != (Path(STATIC_DIR) / n).read_bytes()]
     if not stale:
         return True
     print(f"[{file_name}] ERROR: {chain[0]}'s converted scripts are missing or "
@@ -363,8 +399,8 @@ def _prepare(file_name: str, config: dict, output_dir):
     legitimately convert zero scripts, which every other phase reports as
     success -- and False for a missing compiler or missing vanilla headers.
     """
-    out_root = Path(output_dir) if output_dir else SCRIPT_DIR / "output"
-    pout = plugin_out_root(out_root, file_name, str(SCRIPT_DIR / "export"))
+    out_root = Path(output_dir) if output_dir else DATA_ROOT / "output"
+    pout = plugin_out_root(out_root, file_name, str(DATA_ROOT / "export"))
     script_src, script_out = pout / "scripts" / "source", pout / "scripts"
 
     if not script_src.is_dir() or not any(script_src.glob("*.psc")):
@@ -387,7 +423,7 @@ def _prepare(file_name: str, config: dict, output_dir):
 
     script_out.mkdir(parents=True, exist_ok=True)
     return _Compiler(file_name, compiler, headers, script_src, script_out,
-                     _master_source_dirs(file_name, out_root),
+                     _archived_copies(script_src) + _master_source_dirs(file_name, out_root),
                      find_skse_source_scripts(config)), None
 
 

@@ -26,11 +26,11 @@ import os
 import sys
 from dataclasses import dataclass
 
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
+from asset_convert.character.skyrim_overrides import MORROWIND_SKIN_BONE_MAP
 from asset_convert.havok.hkx_xml import (HkxPackfile, compile_hkx, decompile_hkx,
                                    fmt_vec)
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
+from asset_convert.sources import source_files
 
 UNLOCKED_BONES = {'Bip01', 'Bip01 NonAccum', 'Root Bone NonAccum'}
 
@@ -41,26 +41,16 @@ ROOT_BONE_NAME = 'NPC Root [Root]'
 BONE_RENAMES = {'Bip01': ROOT_BONE_NAME, 'Bip02': ROOT_BONE_NAME,
                 'Root Bone': ROOT_BONE_NAME}
 
-# Equipment attachment nodes.  The engine finds an actor's equip points by
-# HARD-CODED NODE NAME (strings in SkyrimSE.exe: 'WEAPON', 'SHIELD', 'QUIVER',
-# 'WeaponBack', 'WeaponSword', ...) and Oblivion spells them differently, so a
-# converted creature rig had no node the engine recognised: armed creatures
-# (goblins, dremora, skeletons) carried weapons they could never draw.
-#
-# Oblivion's rig already has the right STRUCTURE — 'Weapon' parented to the
-# right hand, 'Torch' to the left, 'Quiver' to the spine (goblin skeleton.nif)
-# — so renaming in place preserves parenting and bind transforms; only the
-# label the engine looks up changes.
-#
-# Skyrim carries the torch on the off-hand SHIELD node (the same remap
-# nif_converter._PRN_REMAP already applies to Oblivion torch/shield meshes, so
-# the mesh's Prn and the skeleton node agree).  Humanoid NPCs are unaffected:
-# they are retargeted onto Skyrim's own skeleton, which already has these nodes.
+#: Oblivion sheath node -> Skyrim's; rig nodes and weapon-mesh Prns share it so the two cannot drift.
+SHEATH_RENAMES = {'BackWeapon': 'WeaponBack', 'SideWeapon': 'WeaponSword'}
+#: Authored attach node -> Skyrim's hard-coded name. See: docs/commentary/asset_convert_creature.md#equip-node-synthesis
 ATTACH_RENAMES = {
     'Weapon': 'WEAPON',
     'Torch': 'SHIELD',
     'Quiver': 'QUIVER',
     'Shield': 'SHIELD',
+    **SHEATH_RENAMES,
+    **{bone: MORROWIND_SKIN_BONE_MAP[bone] for bone in ('Weapon Bone', 'Shield Bone')},
 }
 BONE_RENAMES.update(ATTACH_RENAMES)
 
@@ -180,7 +170,7 @@ def collect_bones(root_node) -> list:
 
 def load_skeleton_bones(skeleton_nif_path: str) -> list:
     data = NifFormat.Data()
-    with open(skeleton_nif_path, 'rb') as f:
+    with source_files.open_binary(skeleton_nif_path) as f:
         data.read(f)
     return collect_bones(find_skeleton_root(data))
 
@@ -290,6 +280,41 @@ def generate_skeleton_hkx(skeleton_nif_path: str, out_hkx_path: str,
     if not keep_xml:
         os.remove(xml_path)
     return bones
+
+
+def add_skeleton_node(skeleton_nif: str, name: str, entry: dict, renames: dict = None) -> bool:
+    """Insert NiNode `name` into a converted skeleton.nif, after renaming nodes per `renames`; False without its parent.
+
+    `entry` is a manifest node: {'parent', 'translation', 'quat_xyzw'}.
+    """
+    from asset_convert.nif.nif_flags import NIF_FLAGS
+    data = NifFormat.Data()
+    with source_files.open_binary(skeleton_nif) as f:
+        data.read(f)
+    nodes = {bytes(b.name).rstrip(b'\x00').decode('latin-1'): b
+             for root in data.roots if root is not None
+             for b in root.tree() if isinstance(b, NifFormat.NiNode)}
+    for old, new in (renames or {}).items():
+        if old in nodes:
+            nodes[old].name = new.encode('latin-1')
+            nodes[new] = nodes.pop(old)
+    parent = nodes.get(entry['parent'])
+    if parent is None:
+        return False
+    node = nodes.get(name)
+    if node is None:
+        node = NifFormat.NiNode()
+        node.name = name.encode('latin-1')
+        node.flags = NIF_FLAGS
+        parent.add_child(node)
+    for i, row in enumerate(quat_xyzw_to_mat33(entry['quat_xyzw']), 1):
+        for j, v in enumerate(row, 1):
+            setattr(node.rotation, f'm_{i}{j}', float(v))
+    node.translation.x, node.translation.y, node.translation.z = entry['translation']
+    node.scale = 1.0
+    with open(skeleton_nif, 'wb') as f:
+        data.write(f)
+    return True
 
 
 if __name__ == '__main__':

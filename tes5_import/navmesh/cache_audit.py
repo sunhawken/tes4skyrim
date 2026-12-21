@@ -1,8 +1,8 @@
 """Pick which navmesh cells get re-built and compared against the cache.
 
 The cache tag hashes the navmesh sources, so it cannot see a shapely/GEOS or
-`.pyd` change -- and once a cache may be ADOPTED (re-keyed after proving the
-geometry is unchanged) a matching tag no longer proves the entries were produced
+`.pyd` change -- and once a cache may be ADOPTED (older code's builds taken at
+lookup after proving the geometry is unchanged) a matching tag no longer proves the entries were produced
 by the current code.  Re-building a sample of cache hits on every import is what
 restores the "a wrong cache is slow, never incorrect" guarantee.
 
@@ -10,7 +10,12 @@ See: docs/commentary/tes5_import_navmesh.md#verifying-a-cache-against-fresh-geom
 """
 
 import os
+import pickle
 from collections import defaultdict
+
+import numpy as np
+
+from .geom_cache import adopt_cache, builds, entry_geometry, geom_cache_path
 
 #: Cells re-built and compared against the cache on every import, by default.
 VERIFY_DEFAULT = 40
@@ -144,48 +149,68 @@ def report_verification(cache: dict, geom_cache) -> bool:
     return True
 
 
-def _stored_hash(geom_cache, key) -> str:
-    """The hash one cell's cache entry was stored under, or '' when it has none."""
-    import pickle
-    from .from_pgrd import geom_cache_path
+def _stored(geom_cache, key) -> tuple:
+    """({hash: build} one cell's cache file holds, the cache tag it was written under); ({}, '') without one."""
     try:
         with open(geom_cache_path(geom_cache, *key), 'rb') as fh:
-            return pickle.load(fh).get('hash') or ''
+            blob = pickle.load(fh)
+        return builds(blob), blob.get('tag') or ''
     except Exception:
+        return {}, ''
+
+
+def _stale_by_code(job: dict, geom_cache) -> str:
+    """The hash of the cell's stored build older code made from today's inputs, else ''.
+
+    It is this job's key under the file's own tag: the same inputs (meshes,
+    references, pins) built by older code. Any build the file holds counts. A
+    cell whose inputs changed is not adoptable; it regenerates on its own.
+    See: docs/commentary/tes5_import_navmesh.md#adoption-samples-only-stale-entries
+    """
+    held, old = _stored(geom_cache, job['key'])
+    if not held or not old or old == geom_cache[1]:
         return ''
+    was = _job_key(job, (geom_cache[0], old))
+    return was if was in held else ''
 
 
 def _stale_jobs(jobs: list, geom_cache) -> list:
-    """Jobs whose cache entry was stored by OTHER code, the only ones adoption can prove.
-
-    An entry already keyed to the current code matches it by construction, so a
-    sample drawn from those proves nothing about the rest.
-    See: docs/commentary/tes5_import_navmesh.md#adoption-samples-only-stale-entries
-    """
-    out = []
-    for job in jobs:
-        was = _stored_hash(geom_cache, job['key'])
-        if was and was != _job_key(job, geom_cache):
-            out.append(job)
-    return out
+    """Jobs whose entry older code built from today's inputs: the only ones adoption can prove."""
+    return [job for job in jobs if _stale_by_code(job, geom_cache)]
 
 
 def _sampled_with_entries(jobs: list, geom_cache, sample: int) -> tuple:
-    """The sampled STALE jobs that have a cache entry, and those entries.
+    """The sampled STALE jobs that have a cache entry, and those entries' builds.
 
     Reading the stored payload first keeps un-cached cells out of the rebuild
     entirely: there is nothing to compare them against.
     """
-    from .from_pgrd import cached_geometry
     picked = [dict(j) for j in _stale_jobs(jobs, geom_cache)]
     mark_jobs(picked, sample)
     todo, stored = [], []
     for job in [j for j in picked if j.get('verify')]:
-        got = cached_geometry(geom_cache, *job['key'])
-        if got is not None:
+        build = _stored(geom_cache, job['key'])[0].get(_stale_by_code(job, geom_cache))
+        if build is not None:
             todo.append(dict(job, prove=True))
-            stored.append(got)
+            stored.append(build)
     return todo, stored
+
+
+def _open_equal(stored, fresh) -> bool:
+    """Whether a stored (open lattice, ran) equals the fresh base build's; a build stored without one passes."""
+    if stored is None:
+        return True
+    if fresh is None:
+        return False
+    return bool(stored[1] == fresh[1]) and np.array_equal(np.asarray(stored[0]), np.asarray(fresh[0]))
+
+
+def _reproduces(build, meta) -> bool:
+    """Whether a fresh rebuild's `meta` reproduces the stored `build`: geometry and open lattice."""
+    from .from_pgrd import geom_equal
+    opens = list((meta.get('flood_opens') or {}).values())
+    return (geom_equal(entry_geometry(build), meta['geometry'])
+            and _open_equal(build.get('open'), opens[0] if opens else None))
 
 
 def _rebuild_here(jobs: list):
@@ -196,7 +221,7 @@ def _rebuild_here(jobs: list):
 
 
 def prove_cache(jobs: list, geom_cache, sample: int, rebuild=None):
-    """Rebuild a sample and compare against the STORED payload.  (checked, bad).
+    """Rebuild a sample and compare against the STORED payload, open lattice included.  (checked, bad).
 
     `rebuild(jobs)` yields `(key, (bytes, meta))` in submission order; the
     default rebuilds serially in this process.  Returns after the FIRST
@@ -207,17 +232,15 @@ def prove_cache(jobs: list, geom_cache, sample: int, rebuild=None):
 
     See: docs/commentary/tes5_import_navmesh.md#proving-runs-on-the-pool
     """
-    from .from_pgrd import geom_equal
     todo, stored = _sampled_with_entries(jobs, geom_cache, sample)
     if not todo:
         return 0, []
     checked, bad = 0, []
     for was, (key, (_b, meta)) in zip(stored, (rebuild or _rebuild_here)(todo)):
-        fresh = (meta or {}).get('geometry')
-        if fresh is None:
+        if (meta or {}).get('geometry') is None:
             continue
         checked += 1
-        ok = geom_equal(was, fresh)
+        ok = _reproduces(was, meta)
         print('      %08X %s' % (key[0], 'identical' if ok else 'MISMATCH'),
               flush=True)
         if not ok:
@@ -234,75 +257,6 @@ def _job_key(job: dict, geom_cache) -> str:
                          job['refr_recs'], navm_worker._BASE_MODEL_BY_FID,
                          navm_worker._DOOR_FIDS, geom_cache,
                          job.get('extra_door_refrs'), job.get('spawns'))
-
-
-def _pins_since(job: dict, geom_cache, old_tag: str) -> str:
-    """The hash a pinned cell's entry must carry for its pins to be unchanged; '' if unpinned.
-
-    A re-key proves only that the CODE did not move the geometry, so a pinned
-    cell keeps its entry only when the old tag with today's pins reproduces
-    the stored hash.  See: docs/commentary/tes5_import_navmesh.md#adopt-and-pins
-    """
-    from .from_pgrd import cell_pins
-    if not cell_pins(job['pgrd_rec'], job['cell_rec'])[1]:
-        return ''
-    return _job_key(job, (geom_cache[0], old_tag)) if old_tag else '-'
-
-
-def rekey_entry(path: str, want: str, was: str = '', tag: str = '') -> bool:
-    """Rewrite one entry's stored hash (and cache `tag`) in place.  True when it changed.
-
-    A non-empty `was` must equal the stored hash, else the entry is left stale.  The file's other
-    builds are dropped (their hashes carry the old tag), and so is its open lattice: adoption proves
-    the geometry, not the first mesh the mask came from.
-    """
-    import pickle
-    try:
-        with open(path, 'rb') as fh:
-            blob = pickle.load(fh)
-        if blob.get('hash') == want or (was and blob.get('hash') != was):
-            return False
-        blob['hash'] = want
-        blob['tag'] = tag
-        blob.pop('more', None)
-        blob.pop('open', None)
-        tmp = '%s.tmp%d' % (path, os.getpid())
-        with open(tmp, 'wb') as fh:
-            pickle.dump(blob, fh, pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp, path)
-        return True
-    except Exception:
-        return False
-
-
-def rekey_cache(jobs: list, geom_cache, old_tag: str = '') -> tuple:
-    """Re-key every entry that has a job to the CURRENT tag.  (done, skipped).
-
-    Hashes come from `cell_geom_key`, so no geometry is built.  A pinned cell
-    is re-keyed only when its pins are what `old_tag`'s build applied.
-    """
-    cache_dir = geom_cache[0]
-    by_key = {j['key']: j for j in jobs}
-    done = skipped = 0
-    for name in sorted(os.listdir(cache_dir)):
-        if not name.endswith('.pkl'):
-            continue
-        try:
-            key = tuple(int(x, 16) for x in name[:-4].split('_'))
-        except ValueError:
-            skipped += 1
-            continue
-        job = by_key.get(key)
-        if job is None:
-            skipped += 1
-            continue
-        fresh = _job_key(job, geom_cache)
-        if not fresh:
-            skipped += 1
-        elif rekey_entry(os.path.join(cache_dir, name), fresh,
-                         _pins_since(job, geom_cache, old_tag), geom_cache[1]):
-            done += 1
-    return done, skipped
 
 
 def adopt_if_unchanged(jobs: list, geom_cache, sample: int = None,
@@ -344,14 +298,14 @@ def adopt_if_unchanged(jobs: list, geom_cache, sample: int = None,
         print('    cell %08X differs after %d compared -- a real geometry '
               'change; regenerating.' % (bad[0][0], checked), flush=True)
         return False
-    done, _skipped = rekey_cache(jobs, geom_cache, old_tag)
+    adopt_cache(cache_dir, tag)
     try:
         with open(os.path.join(cache_dir, 'CACHE_TAG'), 'w') as fh:
             fh.write(tag)
     except OSError:
         pass
-    print('    %d/%d identical; adopted %d entries instead of regenerating.'
-          % (checked, checked, done), flush=True)
+    print('    %d/%d identical; every cell takes its older build of the same inputs instead of '
+          'regenerating.' % (checked, checked), flush=True)
     for job in jobs:
         job.pop('verify', None)
     return True
@@ -378,7 +332,7 @@ def init_context(base_model_by_fid, door_fids, collision_cache,
                  door_centers_cache, activator_fids=None) -> None:
     """Populate this process's navm_worker globals before any run_job call.
 
-    MUST run before `prepare`: `rekey_cache` reads these globals in the PARENT,
+    MUST run before `prepare`: `prove_cache` reads these globals in the PARENT,
     a serial prover rebuilds cells here too, and the native pool's threads
     build every cell against them.
     disable_gc=False keeps the parent's collector; the pool's copies pass True.

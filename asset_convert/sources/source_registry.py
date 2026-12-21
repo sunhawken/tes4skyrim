@@ -45,10 +45,14 @@ Entry shape (see `docs/commentary/asset_convert_mod_ingest.md`):
 import copy
 import json
 import os
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 REGISTRY_NAME = 'sources.json'
 REGISTRY_VERSION = 2
+#: Registry key: Data folders the user removed, which discovery must not list again.
+REMOVED_KEY = 'removed_directories'
 
 # Subfolder of export/<plugin>/ holding the plugin binary and the retained
 # archive. Deliberately not the export root: `_source` can never collide with
@@ -58,6 +62,9 @@ SOURCE_SUBDIR = '_source'
 
 #: Carries the selected Data folder into every phase process and pool worker.
 SELECTED_DIR_ENV = 'TESCONV_SOURCE_DIR'
+
+#: `reading_from`'s folder, for this thread only; it wins over SELECTED_DIR_ENV.
+_READING = threading.local()
 
 #: Ends a hybrid plugin's companion, after its owner's stem; it lives in its owner's folders.
 COMPANION_SUFFIX = ' - Morroblivion Hybrid.esp'
@@ -184,7 +191,7 @@ def save(export_dir, data) -> None:
 
 def directories(export_dir) -> list:
     """Registered Data directories as [{'path', 'label'}], in added order."""
-    data = load(export_dir)
+    data = _load_raw(export_dir)
     out = []
     seen = set()
     for row in data.get('directories') or []:
@@ -208,11 +215,11 @@ def label_for_directory(path) -> str:
     """A short human name for a Data folder.
 
     'D:/Other Games/Nehrim At Fate's Edge/Data' -> 'Nehrim At Fate's Edge'.
-    The parent of `Data` is the install name, which is what distinguishes two
-    directories in a list; the literal word "Data" never does.
+    The parent of `Data` (Morrowind's `Data Files`) is the install name, which
+    is what distinguishes two directories in a list; the folder's own name never does.
     """
     p = Path(str(path).rstrip('/\\'))
-    if p.name.lower() == 'data' and p.parent.name:
+    if p.name.lower() in ('data', 'data files') and p.parent.name:
         return p.parent.name
     return p.name or str(path)
 
@@ -224,29 +231,34 @@ def add_directory(export_dir, path, label=None) -> bool:
         return False
     data = load(export_dir)
     rows = data.setdefault('directories', [])
-    key = os.path.normcase(os.path.normpath(path))
-    for row in rows:
-        existing = row.get('path') if isinstance(row, dict) else row
-        if os.path.normcase(os.path.normpath(str(existing))) == key:
-            return False
+    key = _norm(path)
+    removed = data.get(REMOVED_KEY) or []
+    data[REMOVED_KEY] = [p for p in removed if p != key]
+    if any(_norm(row.get('path') if isinstance(row, dict) else row) == key for row in rows):
+        if len(data[REMOVED_KEY]) != len(removed):
+            save(export_dir, data)
+        return False
     rows.append({'path': path, 'label': label or label_for_directory(path)})
     save(export_dir, data)
     return True
 
 
 def remove_directory(export_dir, path) -> bool:
-    """Unregister a Data directory. The folder itself is never touched."""
+    """Unregister a Data directory and keep discovery from listing it again; the folder is never touched."""
     data = load(export_dir)
     rows = data.get('directories') or []
-    key = os.path.normcase(os.path.normpath(str(path)))
-    kept = [r for r in rows
-            if os.path.normcase(os.path.normpath(
-                str(r.get('path') if isinstance(r, dict) else r))) != key]
-    if len(kept) == len(rows):
-        return False
-    data['directories'] = kept
+    key = _norm(path)
+    data['directories'] = [r for r in rows if _norm(r.get('path') if isinstance(r, dict) else r) != key]
+    removed = data.setdefault(REMOVED_KEY, [])
+    if key not in removed:
+        removed.append(key)
     save(export_dir, data)
     return True
+
+
+def removed_directories(export_dir) -> set:
+    """Normalized paths of the Data folders the user removed."""
+    return set(load(export_dir).get(REMOVED_KEY) or [])
 
 
 def _norm(path) -> str:
@@ -263,6 +275,20 @@ def select_directory(path) -> None:
         os.environ[SELECTED_DIR_ENV] = str(path)
     else:
         os.environ.pop(SELECTED_DIR_ENV, None)
+
+
+@contextmanager
+def reading_from(path):
+    """Resolve same-named plugins against `path` on this thread only; the process and its children keep theirs.
+
+    See: docs/commentary/asset_convert_mod_ingest.md#same-named-plugins
+    """
+    before = getattr(_READING, 'path', None)
+    _READING.path = path
+    try:
+        yield
+    finally:
+        _READING.path = before
 
 
 def home_directory(export_dir, plugin: str):
@@ -293,7 +319,7 @@ def directory_for(export_dir, plugin: str):
     """
     if not plugin:
         return None
-    candidates = [os.environ.get(SELECTED_DIR_ENV),
+    candidates = [getattr(_READING, 'path', None) or os.environ.get(SELECTED_DIR_ENV),
                   home_directory(export_dir, plugin)]
     candidates += [row['path'] for row in directories(export_dir)]
     return next((d for d in candidates
@@ -318,15 +344,11 @@ def variant_folder(export_dir, plugin: str):
 
 def copies(export_dir, plugin: str) -> list:
     """Every registered Data folder holding `plugin`, as [(path, folder name)], home first."""
-    saved = os.environ.get(SELECTED_DIR_ENV)
     out = []
-    try:
-        for row in directories(export_dir):
-            if os.path.isfile(os.path.join(row['path'], plugin)):
-                select_directory(row['path'])
+    for row in directories(export_dir):
+        if os.path.isfile(os.path.join(row['path'], plugin)):
+            with reading_from(row['path']):
                 out.append((row['path'], asset_root_name(export_dir, plugin)))
-    finally:
-        select_directory(saved)
     return sorted(out, key=lambda row: row[1] != plugin)
 
 
@@ -359,8 +381,9 @@ def migrate_known_directories(export_dir, extra_dirs=(),
         except Exception:
             pass
 
+    hidden = removed_directories(export_dir)
     added = 0
-    for path in candidates:
+    for path in [p for p in candidates if _norm(p.strip()) not in hidden]:
         path = path.strip()
         # Only register folders that still exist AND hold plugins: a stale
         # entry from a moved install would otherwise sit in the list forever.
@@ -382,11 +405,12 @@ def all_sources(export_dir, extra_dirs=()) -> list:
     Directories first (in registration order), then imported mods newest
     first. `extra_dirs` are paths to include even if unregistered -- the
     configured tes4DataPath, so a fresh install with an empty registry still
-    shows its game folder.
+    shows its game folder -- unless the user removed them; they come after
+    the registered ones, so the order never depends on the game picked last.
     """
     out = []
-    seen = set()
-    for path in list(extra_dirs) + [r['path'] for r in directories(export_dir)]:
+    seen = removed_directories(export_dir)
+    for path in [r['path'] for r in directories(export_dir)] + list(extra_dirs):
         path = str(path or '').strip()
         if not path:
             continue
@@ -672,24 +696,12 @@ def removed_from_folder(export_dir, plugin: str) -> bool:
 
 
 def retained_archive(export_dir, plugin: str):
-    """The archive copy kept for re-import, or None if not retained/missing.
+    """The archive copy an older build kept in the mod's `_source/` (`archive_retained`), or None when gone.
 
-    One archive can register several plugins, but only ONE copy of it is kept
-    (under the primary plugin's _source/). Every plugin in the group records
-    the same path, so a secondary plugin resolves it just as well as the
-    primary -- otherwise re-running a secondary would report the archive gone
-    while it sits on disk beside its sibling.
+    See: docs/commentary/asset_convert_mod_ingest.md#read-in-place
     """
-    entry = get(export_dir, plugin)
-    if not entry:
+    val = (get(export_dir, plugin) or {}).get('archive_retained')
+    if not val:
         return None
-    for field in ('archive_retained', 'archive_original'):
-        val = entry.get(field)
-        if not val:
-            continue
-        cand = Path(val)
-        if not cand.is_absolute():
-            cand = Path(export_dir).parent / val
-        if cand.is_file():
-            return cand
-    return None
+    cand = Path(val) if Path(val).is_absolute() else Path(export_dir).parent / val
+    return cand if cand.is_file() else None

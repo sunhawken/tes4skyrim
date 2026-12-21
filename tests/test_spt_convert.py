@@ -15,18 +15,12 @@ import pytest
 
 import source_paths
 from asset_convert.speedtree.spt_parser import parse_spt, SptParseError, BezierSpline
+from asset_convert.sources import source_files
 from asset_convert.speedtree import spt_engine_geom, spt_generator
+from asset_convert.nif.nifcore import NifFormat
 
 _EXPORT = Path('export/Oblivion.esm/trees')
-_HAVE_EXPORT = _EXPORT.is_dir() and any(_EXPORT.glob('*.spt'))
-
-try:
-    from asset_convert.nif.pyffi_monkey_patch import apply_patches
-    apply_patches()
-    from pyffi.formats.nif import NifFormat
-    _HAVE_PYFFI = True
-except (ImportError, AttributeError):
-    _HAVE_PYFFI = False
+_HAVE_EXPORT = bool(source_files.relative_paths(_EXPORT, '.spt'))
 
 
 # ---------------------------------------------------------------------------
@@ -64,7 +58,7 @@ class TestBezierSpline:
 @pytest.mark.skipif(not _HAVE_EXPORT, reason='Oblivion tree export unavailable')
 class TestParser:
     def test_all_spts_parse_completely(self):
-        files = sorted(_EXPORT.glob('*.spt'))
+        files = [_EXPORT / rel for rel in source_files.relative_paths(_EXPORT, '.spt')]
         assert len(files) > 50
         for p in files:
             t = parse_spt(p)                       # raises on trailing bytes
@@ -76,7 +70,7 @@ class TestParser:
 
     def test_known_tree_values(self):
         oak = _EXPORT / 'treeenglishoakforestsu.spt'
-        if not oak.exists():
+        if not source_files.exists(oak):
             pytest.skip('oak sample missing')
         t = parse_spt(oak)
         assert t.size == 200.0
@@ -87,7 +81,7 @@ class TestParser:
         assert t.leaf_quads                         # section 10002 UV crops
 
         willow = _EXPORT / 'treeweepingwillowsu.spt'
-        if willow.exists():
+        if source_files.exists(willow):
             w = parse_spt(willow)
             # willow leaves store gravity 90 (hang straight down)
             assert w.levels[-1].gravity.lo == 90.0
@@ -136,7 +130,7 @@ class TestGenerator:
         checked = 0
         for stem, entries in manifest.items():
             p = _EXPORT / f'{stem}.spt'
-            if not p.exists():
+            if not source_files.exists(p):
                 continue
             bh = entries[0][2]
             if bh <= 0:
@@ -173,7 +167,7 @@ class TestGenerator:
 # NIF builder
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(not (_HAVE_EXPORT and _HAVE_PYFFI),
+@pytest.mark.skipif(not _HAVE_EXPORT,
                     reason='export or pyffi unavailable')
 class TestNifBuilder:
     def _nif(self, stem, tmp_path):
@@ -320,7 +314,7 @@ class TestEngineBranchPath:
         eid, icon, seed = recs[0]
         return Path(_EXPORT / 'treeginkgo.spt'), tex, eid, icon, seed
 
-    @pytest.mark.skipif(not (_HAVE_EXPORT and _HAVE_PYFFI),
+    @pytest.mark.skipif(not _HAVE_EXPORT,
                         reason='needs the Oblivion export and pyffi')
     def test_fallback_is_byte_identical_to_default(self, tmp_path):
         """An unavailable engine must fall back to the generator EXACTLY.
@@ -347,7 +341,7 @@ class TestEngineBranchPath:
             eg.HARNESS = real
         assert fb.read_bytes() == default.read_bytes()
 
-    @pytest.mark.skipif(not (_HAVE_EXPORT and _HAVE_PYFFI),
+    @pytest.mark.skipif(not _HAVE_EXPORT,
                         reason='needs the Oblivion export and pyffi')
     def test_missing_exe_falls_back(self, tmp_path):
         """No configured Oblivion.exe must fall back, not raise."""
@@ -419,7 +413,7 @@ class TestEngineBranchPath:
         if not engine_available():
             pytest.skip('engine path unavailable')
         src = _EXPORT / 'treecottonwoodsu.spt'
-        if not src.is_file():
+        if not source_files.exists(src):
             pytest.skip('treecottonwoodsu.spt not in the export')
         import tempfile
         with tempfile.TemporaryDirectory() as td:
@@ -459,7 +453,7 @@ class TestEngineBranchPath:
         # (the original subject) is no longer one of them -- a test aimed at a
         # tree with zero repair triangles asserts nothing.
         src = _EXPORT / 'treecottonwoodsu.spt'
-        if not src.is_file():
+        if not source_files.exists(src):
             pytest.skip('treecottonwoodsu.spt not in the export')
         import tempfile
         with tempfile.TemporaryDirectory() as td:
@@ -494,7 +488,7 @@ class TestEngineBranchPath:
         if not engine_available():
             pytest.skip('engine path unavailable')
         src = _EXPORT / 'dtree01.spt'
-        if not src.is_file():
+        if not source_files.exists(src):
             pytest.skip('dtree01.spt not in the export')
         tree = parse_spt(src)
         assert float(tree.levels[-2].child_freq or 0.0) <= 0.0, \
@@ -517,6 +511,26 @@ class TestEngineBranchPath:
             'the bark must still be there'
 
 
+def test_an_unseeded_record_converts_with_the_spt_seed(tmp_path):
+    """A TREE record without a seed (Oblivion rolls one per session) gets None, the .spt's own seed."""
+    from asset_convert.speedtree.spt_converter import load_tree_manifest
+    rec = '---RECORD_BEGIN---\nEditorID=%s\nModel.MODL=\\\\Tree.spt\n%s---RECORD_END---\n'
+    (tmp_path / 'TREE.txt').write_text(rec % ('Bare', '') + rec % ('Zero', 'Seed[0]=0\n')
+                                       + rec % ('Set', 'Seed[0]=77\n'), encoding='utf-8')
+    assert load_tree_manifest(tmp_path)['tree'] == [('Bare', '', None), ('Zero', '', None), ('Set', '', 77)]
+
+
+def test_a_dump_name_changes_with_the_spt_bytes(tmp_path):
+    """Two .spt files with one stem and seed but different bytes never share an engine dump."""
+    from asset_convert.speedtree.spt_engine_geom import dump_name
+    a, b = tmp_path / 'a' / 'Tree.spt', tmp_path / 'b' / 'Tree.spt'
+    for path, data in ((a, b'one'), (b, b'two')):
+        path.parent.mkdir()
+        path.write_bytes(data)
+    assert dump_name(a, 5) != dump_name(b, 5)
+    assert dump_name(a, 5).startswith('Tree_5_')
+
+
 def _install(root, name, exe=True):
     """A game folder under `root` with a Data dir and, unless told not, an Oblivion.exe."""
     (root / name / 'Data').mkdir(parents=True)
@@ -533,6 +547,7 @@ class TestFindOblivionExe:
         monkeypatch.setattr(source_paths, '_registry_path',
                             lambda game: registry if game == 'oblivion' else '')
         monkeypatch.setattr(source_paths, 'SCRIPT_DIR', tmp_path)
+        monkeypatch.setattr(source_paths, 'DATA_ROOT', tmp_path)
         (tmp_path / 'conversion_config.json').write_text(
             json.dumps({'tes4DataPath': configured}), encoding='utf-8')
         return spt_engine_geom.find_oblivion_exe(**given)

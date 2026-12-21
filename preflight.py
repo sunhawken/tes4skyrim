@@ -24,6 +24,8 @@ import sys
 import sysconfig
 from pathlib import Path
 
+from output_layout import DATA_ROOT
+
 SCRIPT_DIR = Path(__file__).parent.resolve()
 
 # convert.py exits with this when a phase is missing a dependency.  Distinct
@@ -129,7 +131,7 @@ def _has_imported_mods() -> bool:
     """
     try:
         from asset_convert.sources import source_registry
-        return bool(source_registry.plugins(SCRIPT_DIR / 'export'))
+        return bool(source_registry.plugins(DATA_ROOT / 'export'))
     except Exception:
         return False
 
@@ -154,7 +156,7 @@ def _native_missing(mod: str, purpose: str) -> 'Missing | None':
                       if f.name.startswith(mod) and f.suffix in ('.pyd', '.so'))
     suffix = sysconfig.get_config_var('EXT_SUFFIX') or '.pyd'
     return Missing(
-        f'{mod}{suffix} (compiled navmesh extension)',
+        f'{mod}{suffix} (compiled extension)',
         purpose,
         'python native/build.py\n'
         '(needs "Build Tools for Visual Studio" with the C++ workload; a full\n'
@@ -174,7 +176,7 @@ def _bundled_exe(rel: str, name: str, purpose: str,
     it somewhere.
 
     Off Windows these bundled .exe files run under Wine (subprocess_flags.
-    windows_cmd wraps every invocation) -- verified by hand against BSArch,
+    windows_cmd wraps every invocation) -- verified by hand against
     hkxcmd, papyrus.exe, LODGenx64.exe and the mopp bridge under Wine 11.0, all
     running correctly with ordinary Linux paths as arguments. So the exe itself
     being present is not sufficient there; wine has to be on PATH too.
@@ -196,27 +198,6 @@ def _bundled_exe(rel: str, name: str, purpose: str,
             '`brew install --cask wine-stable`)',
             f'{name} is present at {path}, but off Windows it needs wine to run')
     return None
-
-
-def _ffmpeg() -> 'Missing | None':
-    """ffmpeg ships with the repo (external/ffmpeg/), so absence is a broken
-    checkout rather than a missing user install -- same as the other bundled
-    exes.  PATH is still searched as a fallback, so a user who deleted the
-    bundled copy but has their own ffmpeg keeps working.  The build must
-    decode Vorbis, the codec of every FO3/FNV voice line."""
-    from asset_convert.audio.audio_converter import find_ffmpeg
-    if find_ffmpeg(need_decoder='vorbis'):
-        return None
-    return Missing(
-        'ffmpeg',
-        'Decoding MP3/WAV/Ogg Vorbis audio before re-encoding',
-        'This binary ships with the repo. Restore it:\n'
-        'git checkout -- external/ffmpeg/ffmpeg.exe\n'
-        '(if that does not restore it, your antivirus may have quarantined '
-        'it)\n'
-        'Or rebuild it: python tools/generators/build_ffmpeg.py\n'
-        'Or install any ffmpeg on your PATH: winget install Gyan.FFmpeg',
-    )
 
 
 def _xwmaencode() -> 'Missing | None':
@@ -256,7 +237,7 @@ def _load_config() -> dict:
     reporting Skyrim SE as missing when the user has simply pointed the config
     at it.
     """
-    from convert import load_config
+    from source_paths import load_config
     try:
         return load_config()
     except Exception:
@@ -305,9 +286,7 @@ def _skse_headers() -> 'Missing | None':
 #  Phase requirements
 
 _REQUIREMENTS = {
-    'export': [],
-
-    'extract': [
+    'export': [
         lambda: _pip('lz4', 'lz4', 'Reading LZ4-compressed Skyrim SE BSAs when '
                                    'fetching vanilla assets'),
         # Only needed to re-import a mod archive; a Data-directory plugin
@@ -319,14 +298,7 @@ _REQUIREMENTS = {
     ],
 
     'meshes': [
-        lambda: _pip('pyffi', 'PyFFI', 'Reading and writing NIF meshes'),
-        # PyFFI imports `distutils`, which Python REMOVED from the stdlib in
-        # 3.12; setuptools is what puts it back. Probed by the module it
-        # supplies rather than by 'setuptools', because that is what actually
-        # has to import -- and probed here, with PyFFI, since a missing
-        # distutils fails at PyFFI's import, not at any use of setuptools.
-        lambda: _pip('distutils', 'setuptools',
-                     'Supplies distutils for PyFFI on Python 3.12+'),
+        lambda: _native_missing('_nifcore_native', 'Reading and writing NIF meshes'),
         lambda: _pip('numpy', 'numpy', 'Mesh, skin and collision math'),
         lambda: _pip('scipy', 'scipy', 'Collision convex hulls and skin retargeting'),
         lambda: _pip('lz4', 'lz4', 'Reading vanilla Skyrim SE BSAs for reference assets'),
@@ -337,13 +309,13 @@ _REQUIREMENTS = {
     ],
 
     'speedtrees': [
-        lambda: _pip('pyffi', 'PyFFI', 'Writing the generated flora NIFs'),
+        lambda: _native_missing('_nifcore_native', 'Writing the generated flora NIFs'),
         lambda: _pip('numpy', 'numpy', 'Branch and leaf geometry generation'),
         lambda: _pip('scipy', 'scipy', 'Tree collision hull generation'),
     ],
 
     'creatures': [
-        lambda: _pip('pyffi', 'PyFFI', 'Reading creature meshes and skeletons'),
+        lambda: _native_missing('_nifcore_native', 'Reading creature meshes and skeletons'),
         lambda: _pip('numpy', 'numpy', 'Skeleton, ragdoll and animation math'),
         lambda: _pip('scipy', 'scipy', 'Ragdoll body fitting'),
         lambda: _bundled_exe(
@@ -355,17 +327,14 @@ _REQUIREMENTS = {
         lambda: _pip('numpy', 'numpy', 'Navmesh geometry'),
         lambda: _pip('scipy', 'scipy', 'Navmesh triangulation'),
         lambda: _pip('shapely', 'shapely', 'Navmesh corridor boolean union'),
-        lambda: _pip('mapbox_earcut', 'mapbox_earcut',
-                     'Navmesh triangulation fallback when Delaunay fails'),
-        lambda: _pip('pyffi', 'PyFFI', 'Reading converted meshes for collision '
-                                       'and OBND bounds'),
+        lambda: _native_missing('_nifcore_native', 'Reading converted meshes for collision '
+                                                    'and OBND bounds'),
         lambda: _native_missing('_navgrow_native',
                                 'Navmesh corridor growth (required -- there is no '
                                 'Python fallback, by design)'),
     ],
 
     'sounds': [
-        _ffmpeg,
         _xwmaencode,
         _lipgenerator,
     ],
@@ -384,7 +353,7 @@ _REQUIREMENTS = {
         lambda: _pip('PIL', 'Pillow', 'Compositing terrain-LOD textures and the '
                                       'object-LOD normal atlas -- terrain LOD '
                                       'produces no tiles at all without it'),
-        lambda: _pip('pyffi', 'PyFFI', 'Building the _far.nif LOD meshes'),
+        lambda: _native_missing('_nifcore_native', 'Building the _far.nif LOD meshes'),
         lambda: _pip('numpy', 'numpy', 'Terrain mesh generation'),
         lambda: _bundled_exe(
             'external/lodgen/LODGenx64.exe', 'LODGenx64.exe',
@@ -392,16 +361,11 @@ _REQUIREMENTS = {
     ],
 
     'skyrim_patch': [
-        lambda: _pip('pyffi', 'PyFFI', 'Editing the body meshes'),
+        lambda: _native_missing('_nifcore_native', 'Editing the body meshes'),
         lambda: _pip('numpy', 'numpy', 'Mesh math'),
     ],
 
-    'pack_bsa': [
-        lambda: _bundled_exe(
-            'external/bsarch/BSArch.exe', 'BSArch.exe',
-            'Packing the converted assets into Skyrim BSA archives',
-            'Or set "bsarchPath" in conversion_config.json to a copy elsewhere.'),
-    ],
+    'pack_bsa': [],
 
     'pack_zip': [],
 
@@ -414,7 +378,6 @@ _REQUIREMENTS = {
 # Human-readable phase names, matching the GUI's step labels.
 PHASE_LABELS = {
     'export':       'Export',
-    'extract':      'Extract',
     'meshes':       'Meshes',
     'speedtrees':   'SpeedTrees',
     'creatures':    'Creatures',

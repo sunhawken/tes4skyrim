@@ -13,8 +13,8 @@ one can have a lip track.
 The only difference from the Oblivion layout is the FILENAME. Morrowind names
 its audio outright (`Vo\d\m\Hlo_DM008.mp3`) while `organize_voice_files` matches
 `<prefix>_<infoFID>_<n>.<ext>` under `sound/Voice/<plugin>/<Race>/<Gender>/`. So
-`morrowind_voice.stage_bark_voices` copies each referenced file into that layout
-under its INFO FormID, and the ordinary pipeline supplies lip, xWMA and fuz
+`morrowind_voice.bark_aliases` points each referenced file into that layout
+under its INFO FormID (a `_ALIASES.txt` row; nothing is copied), and the ordinary pipeline supplies lip, xWMA and fuz
 unchanged.
 
 A bark names its file by STEM, not extension: a record or script may say `.wav`
@@ -24,8 +24,8 @@ ignored, none are missing.
 
 A scripted `Say` line names no race, so it is staged in a neutral bucket
 (`Imperial/M`) and the importer's voicemap sends it to the voice-type folder of
-each authored speaker. A line spoken by something with no mouth is copied under
-`sound/` by `stage_say_sounds`, keeping the SOURCE's extension under the name
+each authored speaker. A line spoken by something with no mouth is pointed at under
+`sound/` by `say_aliases`, keeping the SOURCE's extension under the name
 the script wrote, so the sound stage transcodes an `.mp3` a script called
 `.wav`. See [scripted Say](morrowind_runtime.md#scripted-say).
 
@@ -325,7 +325,14 @@ real explore type reaches the player through a **region**:
 | distinct MUSC they reference | 5 (`MUSExploreMountain` ×12, `MUSExploreTundra` ×7, `MUSExploreForestPine` ×7, …) |
 | vanilla exterior CELLs with `XCMO` | 150 of 16,978 |
 
-So neither ZNAM nor per-cell XCMO carries the open world — `RDMO` does.
+So neither ZNAM nor per-cell XCMO carries the open world in vanilla — `RDMO` does.
+
+That is how vanilla *authors* it, not a limit of the engine. A converted ZNAM on its own does
+play: Morrowind.esm (authored mode, plus its Hybrid ESP) has 9 regions and none carries `RDMO`,
+yet on the headless instance (2026-12-02, `coc AshlandsRegionX2Y1`) `MUSMorrowindesmExplore`
+read status 1 (playing) at `BSIMusicType+0x48`, its current `BGSMusicSingleTrack` held a live sound
+handle, and the type moved from track 5 to track 9 and then 3 over about three minutes. It was the only
+active type apart from a finished `MUSTavernSILENCE`.
 
 TES4 authors exactly the same thing: **`REGN` → `RDAT` type 7 (Sound) →
 `RDMD`**, the identical 3-value `wbMusicEnum`. Measured on the raw plugins:
@@ -423,10 +430,10 @@ in `CATEGORY_SPECS`. Every other category is a direct folder mapping.
 Counts match the source census exactly (Oblivion 1104 Dungeon + 767 Public =
 1871; Nehrim 386 + 227 = 613, and 18 + 5 = 23 worldspaces).
 
-## Running the extract stage for a standalone conversion
+## Reading a standalone conversion's Data folder
 <a id="running-extract-stage-standalone-conversion"></a>
 
-`phase_extract` reads the single global `tes4DataPath`, and `find_game_path`
+The Export step reads the single global `tes4DataPath`, and `find_game_path`
 checks that config value BEFORE falling back to registry detection. So a
 standalone total conversion (Nehrim ships its own game folder on another drive)
 works by pointing `tes4DataPath` at that install — which is what the GUI's data
@@ -436,6 +443,39 @@ With `tes4DataPath` empty, a bare CLI run registry-detects Oblivion and finds
 none of Nehrim's BSAs or its loose `Music\`. That is a configuration state, not
 a bug: set the path (or use the GUI) and both the BSA pass and the loose-music
 ingest resolve correctly.
+
+## <a id="source-lip-conversion"></a>Voice conversion: the source's own `.lip` is converted, not regenerated (2026-12-14)
+
+**Code:** `asset_convert/audio/lip_convert.py` (`skyrim_lip`), `_plan_voice_folder` and `finish_voice` in
+`audio_converter.py`.
+
+Oblivion ships a `.lip` beside every voice `.mp3` (38,882 in `Voices1`/`Voices2.bsa`). It is the same track
+Skyrim reads, not an older format. The FNV decomp (`fallout_shared/lipsynchanim.cpp` `ReadAnimationFromStream`,
+`staging/blk_004c0000_od.cpp` `ReadBufFromMemory`, Oblivion's lineage) reads a 12-byte header `{u32 version 1,
+u32 uncompressed size, u32 flags}`, a zero-run payload when flags bit 0 is set (a 0 byte, then a u16 count of
+zeros), then `u32 frames, i32 start frame` and 16 phoneme plus 17 modifier floats per frame at 30 fps. A file
+whose version is not 1 is headerless: one skipped byte (`0xFF` in all 36 such Oblivion files), then zero-run
+data the reader sizes by scanning.
+
+Skyrim's LipGenerator writes the same payload with one change: flags `0xD` and a u32 `16` (the phoneme
+count) after the start frame. Every one of 3,000 shipped `.fuz` tracks has exactly that; every version-1
+Oblivion track has flags `0x1` and no count. In both games the header's size is the payload plus 16 bytes.
+`skyrim_lip` inserts the count, sets `0xD`, keeps that size rule and zero-run encodes the result; re-encoding a
+LipGenerator payload this way reproduces its bytes exactly.
+
+The channels mean the same thing in both games. For one line (`temp/land_pack/lip_corr.py`), 14 of the 15
+phoneme channels Oblivion drives correlate 0.55-0.90 with the same index of LipGenerator's track, and the whole
+mouth curve correlates best at zero frame offset; blinks, brows and head modifiers are active on the same
+indices. All 38,882 Oblivion tracks convert (0 failures, ~0.45 ms each against LipGenerator's ~79 ms).
+
+So a recording with a `.lip` of the same stem gets that track converted, with no transcript, 16 kHz decode
+or LipGenerator call; one without (Morrowind, a mod that shipped none) still goes through LipGenerator. A
+source track that does not parse writes the line as `.xwm`, as a missing lip would.
+
+A line already in the output is normally kept as is, so an existing build would keep LipGenerator's tracks.
+`VOICE_OUTPUT_VERSION` (2 for this change) is written to `<plugin>.voiceversion` in the output ledger after a
+voice run; a run whose ledger holds another version, or none, makes every line again. Bump it whenever existing
+lines must be rebuilt.
 
 ## Voice conversion: the LipGenerator Fonix mutex
 <a id="lipgenerator-fonix-mutex"></a>
@@ -458,6 +498,16 @@ the contended mutex.
 subdirectory with `FonixData.cdf` hard-linked beside it, since the exe loads the
 `.cdf` relative to its own location.
 
+<a id="lipgenerator-timeout"></a>**Timeout: 15 s (`LIP_TIMEOUT`).** Some
+recordings hang LipGenerator outright, whatever the transcript: Tamriel_Data's
+`Imperial/F/mw_00cc716f_1.mp3` (a 1.57 s hit grunt) never returned with its own
+text, "Argh!" or a full sentence, while the same sentence on another line took
+0.2 s. The old 120 s limit made that one line cost every warm Sounds run two
+minutes. The longest voice lines measured (Oblivion's 20-22 s speeches) take
+about 1 s, so 15 s leaves ~15x headroom for 58 copies sharing the CPU. A worker
+takes an exe from the pool before launching it, so with the single stock exe
+(unrecognised layout) jobs queue in Python and the limit still times one run.
+
 Lip sync contracts: the SSE Creation Kit's own `LipGenerator.exe`
 (`find_lipgenerator()`, `<SSE install>/Tools/LipGen/LipGenerator/`, needs the
 sibling `FonixData.cdf`) runs as `LipGenerator <wav> "<text>"` and writes
@@ -470,9 +520,172 @@ xwm (`pack_fuz()`). Transcripts come from `dialog_converter`
 `organize_voice_files` pairs them by (fid24, response index); a line without a
 transcript stays a bare `.xwm` (audio, no mouth movement). INFO ENAM bit 0x0800
 ("No LIP File") is never set. Lip bytes are nondeterministic run to run, even
-stock: never byte-compare. FaceFXWrapper was rejected (same Fonix core, same cap,
-and its mutex string is compressed and unpatchable). Oblivion's own `.lip` files
-are an older FaceFX format and are skipped at BSA extraction.
+stock: never byte-compare (see the measurements below). FaceFXWrapper was rejected (same Fonix core, same cap,
+and its mutex string is compressed and unpatchable). A line whose source ships its own `.lip` never reaches
+LipGenerator: [source-lip-conversion](#source-lip-conversion).
+
+### <a id="lipgenerator-job-loop"></a>One LipGenerator process per worker, many jobs (2026-12-14)
+
+**Code:** `asset_convert/audio/lipgen.py` (`LOOP_PATCH`, `LipWorker`).
+
+Copies of the one known build (SHA-1 `bd47496c…`, the SSE CK's 785,920-byte exe)
+are patched so one process runs every job its worker gets. Any other build keeps the
+old one-launch-per-line behavior (mutex rename only).
+
+Where a stock line's time goes (3.27 s clip, serial; 0.6 s and 6 s clips cost 175 and
+197 ms, so ~7 ms per audio second on top of a fixed cost):
+
+| Part | ms | Found by |
+|---|---|---|
+| Process start + CRT | ~28 | exe with no arguments |
+| `Sleep(100)` thread join at `0x43808d` | ~70 wall, 0 CPU | main-thread EIP samples: 67% in `NtDelayExecution`, every one under `0x438094` |
+| libresample high-quality open + resample to 16 kHz (`0x4011f0`) | ~40 | 87% of running samples; a 16 kHz input skips it (`CopyFileA` at `0x4012e3`) |
+| Fonix analysis + curve build | the rest | |
+
+The join (`0x438060`) raises a stop flag, then polls `Sleep(100)` until the worker
+thread's exit flag is set, so every line paid one full 100 ms sleep. The other polls
+(`Sleep(50)` at `0x436135`, `Sleep(100)` at `0x436268`, `Sleep(10)` at `0x438023`)
+cost nothing measurable when shortened. Shortening them all to 1 ms instead (`Sleep(0)`
+in the wrapper) gave ~170 ms vs ~220 ms.
+
+`LOOP_PATCH` (eight runs):
+
+- `0x186`: clear `DYNAMIC_BASE`, so the cave's absolute addresses hold.
+- `0x228` / `0x278`: `.text` / `.data` VirtualSize to 0x8a200 / 0x1a000. The read
+  cave lives in `.text` slack; MARK/GOT/LEN/BUF (4,016 bytes) live in the `.data` tail.
+- `0x3748e`: the join polls `Sleep(1)`.
+- `0x242e`: NOP the banner call (`0x402f20`, printed only without the `Automated`
+  option), whose 160 bytes become the main cave.
+- `0x2520`: main's shutdown check (`0x403120`) jumps to the main cave.
+- The main cave writes `\n@<edi>\n` to stdout (`@0` = `.lip` saved). It then reads a
+  little-endian u32 length and `wav\0text\0` from stdin, sets the `AudioFileName` and
+  `SpokenText` options (`0x405000`, ecx = name, edx = value), resets the CRT `rand`
+  state, and re-enters the analysis at `0x40307b`. EOF or an oversized frame falls
+  through to the original shutdown.
+- **The rand reset matters:** `0x45fe70` dithers the samples with `rand()`, whose
+  per-thread state is never seeded. A fresh process starts at 1; a looping one would
+  carry the state from job to job.
+
+The first job of a process comes from argv (an argv with a missing wav exits before
+the loop). `LipWorker` sends a frame larger than `FRAME_MAX` as the argv of a fresh
+process. A stall past `LIP_TIMEOUT` kills the process; the next job restarts it.
+Strings go out in the ANSI code page, as the CRT decodes argv.
+
+Cave source (GNU as, `as --32` then `ld -m elf_i386 -Ttext=<va> --oformat binary`):
+
+```asm
+# main cave at 0x402f20
+    mov dword ptr [0x4c5030], 0x0a30400a   # "\n@0\n"
+    mov eax, edi
+    add byte ptr [0x4c5032], al            # status digit
+    push 0; push 0x4c5034; push 4; push 0x4c5030; push -11
+    call dword ptr [0x48c11c]              # GetStdHandle(STD_OUTPUT)
+    push eax
+    call dword ptr [0x48c120]              # WriteFile
+    push 4; push 0x4c5038; call read_exact
+    test eax, eax; jz done
+    mov eax, dword ptr [0x4c5038]; cmp eax, 0xfb0; ja done
+    push eax; push 0x4c5040; call read_exact
+    test eax, eax; jz done
+    mov edx, 0x4c5040; mov ecx, 0x4a43b8; call 0x405000   # AudioFileName
+    mov edi, 0x4c5040; xor eax, eax; or ecx, -1; repne scasb
+    mov edx, edi; mov ecx, 0x4a43d4; call 0x405000        # SpokenText
+    call reset_rand
+    mov edi, 1
+    jmp 0x40307b
+done:
+    cmp byte ptr [0x4bff10], 1
+    jmp 0x403127
+# read cave at 0x48b160
+read_exact:                                # stdcall (buf, n) -> eax 1 ok, 0 EOF
+    push ebx; push esi
+    mov ebx, [esp+12]; mov esi, [esp+16]
+1:  test esi, esi; jz 2f
+    push 0; push 0x4c5034; push esi; push ebx; push -10
+    call dword ptr [0x48c11c]; push eax
+    call dword ptr [0x48c0c0]              # ReadFile
+    test eax, eax; jz 3f
+    mov eax, [0x4c5034]; test eax, eax; jz 3f
+    add ebx, eax; sub esi, eax; jmp 1b
+2:  mov eax, 1; jmp 4f
+3:  xor eax, eax
+4:  pop esi; pop ebx; ret 8
+reset_rand:                                # _getptd()->_holdrand = 1
+    call 0x4693e9
+    mov dword ptr [eax+0x14], 1
+    ret
+```
+
+**Measured** (1,500 Oblivion `Voices1.bsa` lines through `_run_conversion_jobs`, 58
+workers, CPU 96-99% busy throughout):
+
+- Stage wall time: stock 22.3 / 19.2 / 25.5 / 20.2 / 21.0 s (mean 21.6), looping
+  18.8 / 18.5 / 17.9 / 17.8 / 17.3 s (mean 18.1), **16% faster**.
+- Thread time in lip calls: 625-775 s → 377-397 s.
+- The stage is CPU-bound, so time freed in lips partly moves to the concurrent ffmpeg
+  and xWMAEncode launches. In the loop, a job costs ~115 ms wall and ~100 ms CPU.
+
+**Output.** Stock lips are not reproducible: 10-20 distinct files in 40 runs of one
+line, and a stock batch taken minutes later matched 0 of 16 files from an earlier
+batch. So byte membership cannot judge a change. Per-line curve size (lip header
+field 2) over all 1,500 lines:
+
+| Comparison | Ratio median | p5 / p95 | Lines >10% off | Equal size |
+|---|---|---|---|---|
+| stock vs stock | 1.000 | 0.913 / 1.107 | 143 | 38 |
+| stock vs loop | 1.000 | 0.912 / 1.100 | 131 | 35 |
+
+<a id="lip-input-16khz"></a>**16 kHz lip input (2026-12-14).** `_decode_wavs` has the one ffmpeg run that
+makes the 44.1 kHz WAV for xWMAEncode also write a mono 16 kHz WAV (`LIP_RATE`) for
+LipGenerator only. LipGenerator analyzes at 16 kHz regardless: given that rate, the
+check at `0x4012d4` copies the file straight through (`CopyFileA` at `0x4012e3`)
+instead of resampling with libresample, saving ~40 ms per line (the voice stage
+~15% faster on top of the job loop's ~16%). The audio in the `.fuz` is unchanged.
+The curves differ from stock (0 of 60 outputs matched any stock output, against 12
+of 60 for the join patch alone), so the check is in game: the Emperor's greeting in
+the Oblivion opening, recorded head-on with both lip sets, opens and closes the mouth
+on the same frames ("You are the one from my dreams", closed for "from", "my",
+"dreams" and at the end), and the scene's case passed with both sets.
+
+### <a id="xwmaencode-job-loop"></a>One xWMAEncode process per thread, many files (2026-12-14)
+
+**Code:** `asset_convert/audio/xwma_loop.py` (`LOOP_PATCH`, `XwmaEncoder`), `core/job_loop.py`.
+
+Under the voice stage's full load (58 threads, 1,500 Oblivion lines) a launch costs far more wall
+time than work: ffmpeg 294 ms of wall per line for 41 ms of CPU, xWMAEncode 156 ms for 39 ms,
+LipGenerator (already looping) 172 ms for 95 ms; the stage kept ~16 of 32 cores busy. Copies of the
+known build (SHA-1 `56baf3c1â€¦`, the DirectX SDK's 684,376-byte 32-bit exe) are patched so each
+voice thread keeps one live process:
+
+- The CRT's `call main` at `0x10224be` calls a cave at `0x10b0000`, the start of `.reloc`, made
+  executable; `DYNAMIC_BASE` is cleared, `IMAGE_FILE_RELOCS_STRIPPED` set and the relocation
+  directory emptied, so nothing reads the old relocation bytes. `.text` has only 38 spare bytes.
+- The cave takes stdin and stdout from the PEB (the exe imports no `GetStdHandle`), reads frames
+  (u32 length, then the job's arguments, each NUL-terminated, at most `0xec0` bytes into the
+  zero-filled tail of `.data`, whose VirtualSize is raised to `0x2d000`), calls `main(argc, argv,
+  envp)` and writes `
+@0
+` (`S_OK`) or `
+@1
+`. EOF or an oversized frame returns 0.
+- `main` keeps its state on the stack (a local reader object opened, encoded through and
+  destroyed per call) and returns an HRESULT, so it runs again cleanly.
+
+Measured on 60 Oblivion lines: every looped `.xwm` is byte-identical to stock's, 13.4 ms per line
+serial against 36.6 ms; a missing input answers `@1` and the next job runs in the same process
+and still matches.
+
+### <a id="voice-batch-decode"></a>One ffmpeg run decodes a batch of lines (2026-12-14)
+
+**Code:** `_decode_batch`, `_convert_batch`, `DECODE_BATCH` in `asset_convert/audio/audio_converter.py`.
+
+ffmpeg has no job loop, but one run takes many inputs and writes one output pair per input (`-map
+<i>:a:0`, the 44.1 kHz WAV and the 16 kHz lip WAV), so the voice stage hands each thread
+`DECODE_BATCH` (16) lines at a time and pays one launch per batch. An archived source is written
+beside its WAV for the run (only one input can come on stdin). One unreadable source fails the whole
+run (Oblivion ships six empty or half-frame voice MP3s), so a batch that is not decoded whole is
+decoded again line by line, and only the bad line fails. Each line is then lip-synced, encoded on
+the thread's looping xWMAEncode ([job loop](#xwmaencode-job-loop)) and written by `finish_voice`.
 
 ## Voice file naming: the Oblivion prefix cannot be trusted
 <a id="voice-file-naming-prefix"></a>
@@ -497,6 +710,32 @@ actually resolves to when that differs from the Oblivion source race folder —
 Arvena Thelas is a Dark Elf whose recordings sit under `high elf/f/`. An empty
 list means keep the source race folder, which is correct for generic lines
 recorded once per race.
+
+## <a id="voice-takes"></a>Several takes of one line: the engine's own take wins (2026-12-14)
+
+**Code:** `asset_convert/audio/voice_takes.py` (`authored_prefixes`, `take_rank`); `_queue_voice_file`,
+`_pick_takes` in `audio_converter.py`
+
+User report: the Oblivion intro plays beta voice recordings. Oblivion's source data holds more than one
+recording for 1,421 converted voice files, and every take was converted to the same destination, so whichever
+finished last shipped. 1,275 of the 1,421 shipped a take the game never plays. Two kinds:
+
+- **Older topic names.** `mq12_greatwelkyndstonetopic_000270ff_1` and `mq12_mq12martinb_000270ff_1` are the same
+  INFO; only one is named after the INFO's current topic.
+- **Other race folders.** A line whose speaker resolves to one voice type (the voicemap's VTYP list) was also
+  routed in from every other race folder that recorded it. The Emperor's `charactergen_chargenvoice_*` lines
+  shipped the `redguard\m` recording instead of his own `imperial\m` one.
+
+The engine builds a recording's name from the INFO's own quest and topic and looks under the speaker's race
+folder (`TESResponse::GetAudioFilename` in the FNV decomp, Oblivion's lineage). Oblivion uses the full
+`<quest EditorID>_<topic EditorID>`; the decomp's 25-character cut (quest to 10, topic to 15) is a later
+engine's, and Oblivion's files do not follow it. Checked over every Oblivion take: 47,768 single takes carry
+exactly that name, and in each of the 124 folders holding several takes of one line exactly one does. 16
+single takes carry only an older name and 302 have no INFO; they are kept as the line's only recording.
+
+So each destination keeps one take, ranked: from the voice type's own race folder, then named as the engine
+names the line, then by source path, so the choice no longer depends on run order. `VOICE_OUTPUT_VERSION` 3
+makes existing lines again.
 
 ## A plugin's lines come from its own voice folder
 <a id="own-voice-folder"></a>
@@ -614,9 +853,18 @@ Otherwise the search order is the bundled `external/ffmpeg/` build first (see
 it is a known build with a known codec set, whereas whatever ffmpeg a user
 already has could be any version with any codecs compiled out.
 
-`need_decoder` skips a candidate that cannot decode that codec. The bundled
-build is deliberately minimal (`--disable-everything`), so one predating a
-source format decodes nothing rather than falling back -- FO3/FNV voice is Ogg
-Vorbis where Oblivion's is MP3, and without this every one of FalloutNV.esm's
-52,896 `.ogg` lines failed with "Invalid data found when processing input".
-The codec check lets such a run fall through to a PATH ffmpeg that can read it.
+On Windows the bundled build is returned without being run. It ships with
+every install and checkout, and test-running it (`-version`, then
+`-decoders`, each with a 10 s limit) is what made the window's Setup screen
+report ffmpeg "missing" twice on 2026-11-23 while the file sat there intact; the
+cause of those failed runs was never reproduced. Preflight no longer checks
+ffmpeg at all for the same reason: it is part of the install, not something the
+user provides.
+
+`need_decoder` applies only to a PATH ffmpeg. The bundled build is
+deliberately minimal (`--disable-everything`) but enables every decoder the
+pipeline reads (`tools/generators/build_ffmpeg.py`: mp3, vorbis, the PCM and
+ADPCM WAV codecs) -- FO3/FNV voice is Ogg Vorbis where Oblivion's is MP3, and a
+build once predated Vorbis, which failed every one of FalloutNV.esm's 52,896
+`.ogg` lines with "Invalid data found when processing input". Rebuild the
+bundled copy when a new source codec is added.

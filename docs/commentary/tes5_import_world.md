@@ -12,6 +12,7 @@ owns it, and what it is linked to. Region decoration (REGN, LSCR, WATR) lives in
 - [ACHR VMAD — scripts relocated onto the placed reference](#achr-vmad-relocated-actor-scripts)
 - [Exclusive LCEC cell ownership](#exclusive-lcec-cell-ownership)
 - [Teleport doors bucketed by worldspace](#teleport-doors-by-worldspace)
+- [Lock levels: which value means Requires Key](#lock-levels)
 - [TES3 exit-only door locks](#tes3-exit-only-door-locks)
 - [TES3 refs ship Don't Havok Settle](#tes3-dont-havok-settle)
 - [TES3 script-named refs ship persistent](#tes3-script-named-refs-persist)
@@ -23,6 +24,7 @@ owns it, and what it is linked to. Region decoration (REGN, LSCR, WATR) lives in
 - [LAND DATA flags pass through VERBATIM](#land-data-flags-verbatim)
 - [LAND quadrants with alpha layers and no base layer](#land-quadrants-without-a-base-layer)
 - [WRLD land and water defaults](#wrld-land-and-water-defaults)
+- [Float poison: NaN and FLT_MAX read as no value](#float-poison)
 
 ## <a id="refr-angle-normalize-hang"></a>Placed-reference angles are sanitized (`_safe_angle`)
 
@@ -116,6 +118,21 @@ cell (Tamriel's `00023777`), so a single exterior entry hands its location to
 EVERY persistent ref in that worldspace. That was the CK's "Ref is not in its
 persistence location 'TES4SkingradWestGateLocation'" spam across the whole map.
 
+## <a id="lock-levels"></a>Lock levels: which value means Requires Key
+
+**Code:** `tes5_import/base/constants.py` `map_lock_level`
+
+Every game separates pickable lock tiers from "needs a key", but not by the same
+value. Oblivion uses 100 (UESP: a level-100 lock "can only be opened with the
+proper key"; Oblivion.esm has 353 locks at exactly 100 and none above). FO3 and
+FNV already use Skyrim's scale: 255 is Requires Key and 100 is the pickable Very
+Hard tier. The exports show it: Fallout3.esm has 100 locks at 255 and 90 at 100;
+FalloutNV.esm has 103 at 255 and 32 at 100. Read with Oblivion's rule, those
+Fallout level-100 doors became Requires Key and could not be picked. So the key
+level is 100 for a TES4 source and 255 for FO3/FNV; below it, the level maps to
+Skyrim's tiers (Novice 1, Apprentice 25, Adept 50, Expert 75, Master 100). A
+leveled lock (XLOC flag 0x4) never needs a key.
+
 ## <a id="tes3-exit-only-door-locks"></a>TES3 exit-only door locks
 
 **Code:** `tes5_import/record_types/world_morrowind.py`
@@ -196,6 +213,11 @@ sets the flag on all of them (`is_tes3_source`). Setting it on every ref also
 removes the caveat above: no neighbor settles to drag a flagged item along. On
 a non-havok base it does nothing. The item stays an ordinary dynamic body; per
 the CK wiki the flag only skips the settle at cell load.
+
+It does not hold an item with nothing under it: Havok still moves the body
+after load, so a hanging carriable light fell off its hook. Those placements
+also carry a hold script; see
+[held lights](asset_convert_armor.md#morrowind-held-lights).
 
 Not verified: the game-side code that reads the bit. A scan of the 1.6.1170
 exe for `test`/`bt`/`shr` of bit 29 at `TESForm+0x10` found no site, so the
@@ -478,6 +500,17 @@ null WATR pointer and CTD as soon as a `.btr` contains a WATER
 `BSMultiBoundNode`.
 
 
+## <a id="cell-water-default"></a>A cell's "use the default" water height is omitted
+
+A CELL's `XCLW` names "use the worldspace's default water" with a sentinel: TES4 writes -2147483648.0, FO3/FNV
+write FLT_MAX (3.4028235e38). `build_cell_xclw` omits XCLW for either, so the engine falls back to the WRLD
+`DNAM` default. It read the height through `get_float`, which maps FLT_MAX to its default (0.0, against
+poisoned plugin floats), so every FO3/FNV cell with the FLT_MAX sentinel got its water at z = 0. Tranquility
+Lane (ground about -1980, default water -5000; all 101 cells HasWater + FLT_MAX) was flooded 2,000 units deep:
+the player and every resident read `IsSwimming` 1 and swam, and Betty and Timmy took no conversation
+(fo3 r44-r45, p1-p11; found from a screenshot of the player in a swimming pose). The read now passes a default
+outside the accepted range, so FLT_MAX is omitted like the TES4 sentinel.
+
 ## <a id="every-interior-gets-an-xcll"></a>Every interior CELL gets an XCLL
 
 **Code:** `build_cell_xcll` in `tes5_import/record_types/world.py`
@@ -506,3 +539,18 @@ inherit flags `0x9F`. An earlier constant was a different block that only 2
 vanilla cells use, with pale blue `B0DCF7` fog from 340 to 14,000 units; it
 did not match this description. An authored source still overrides every field it
 states; the block only fills in what TES3/TES4 never authored.
+
+## <a id="float-poison"></a>Float poison: NaN and FLT_MAX read as no value
+
+**Code:** `tes5_import/base/text_reader.py` (`parse_float`, which `get_float` calls).
+
+NaN and +/-FLT_MAX are not legal record data in either game, but real plugins ship both. TWMP
+Valenwood/Elsweyr has 505 REFRs whose DATA RotZ is literally `0x7FC00000` (NaN) or `0xFF7FFFFF`
+(-FLT_MAX), written by whatever tool made the plugin. The export is a pure dump, so those bytes
+arrive verbatim and `float("nan")` parses without complaint. The poison then flowed into the written
+ESP and into the LODGen input, where the C# parser rejects the line ("Input string was not in a
+correct format" for NaN; "Value was either too large or too small for a Single" for the FLT_MAX
+literal, which `%.4f` expands to 40 digits), and the worldspace baked zero `.bto` tiles.
+
+FLT_MAX is finite, so `isfinite()` alone does not catch it. Clamping at this one choke point fixes
+every float consumer at once.

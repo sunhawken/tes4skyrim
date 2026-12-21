@@ -32,13 +32,13 @@ _QUEST_SITE = 'FORCE_GREET_QUST'
 _PACK_SITE = 'FORCE_GREET_PACK'
 
 #: The Hello subtype that converted GREETING lines live under: StartConversation's default topic.
-_HELLO = (1, struct.unpack('<I', b'HELO')[0])
+HELLO = (1, struct.unpack('<I', b'HELO')[0])
 
 #: StartGameEnabled | StartsEnabled, as the TES4PlayerScripts quest writes.
 _SGE_FLAGS = 0x0011
 
-#: Above a standing schedule's quest packages, so the greeting wins the alias stack.
-_PRIORITY = 90
+#: Top priority: a forced greet or flee outranks the host. See: docs/commentary/tes5_import_package.md#package-hosts
+POOL_PRIORITY = 100
 
 #: Optional | Allow Reuse in Quest: starts EMPTY, filled by ForceRefTo at runtime.
 _ALIAS_FNAM = 0x0000000A
@@ -59,7 +59,7 @@ def _topic_input(key: str, dials: dict) -> tuple:
     """The Topic input a pool opens: its DIAL, a bark's subtype, else Hello."""
     rec = dials.get(key)
     if rec is None or should_skip_dial(rec):
-        return _HELLO
+        return HELLO
     _cat, _sub, snam, is_bark = classify_topic(get_str(rec, 'EditorID', ''),
                                                get_int(rec, 'DATA.Type'))
     if is_bark:
@@ -68,20 +68,32 @@ def _topic_input(key: str, dials: dict) -> tuple:
 
 
 def pool_package(edid: str, fid: int, alias_id: int, quest_fid: int,
-                 inputs: Inputs, pkdt: bytes, hold: bool = False) -> bytes:
-    """One pool slot's PACK: EDID VMAD PKDT PSDT [dialogue gate] QNAM PKCU <inputs> markers.
+                 inputs: Inputs, pkdt: bytes, hold: bool = False, gate: bytes = b'') -> bytes:
+    """One pool slot's PACK: EDID VMAD PKDT PSDT [dialogue gate] [gate] QNAM PKCU <inputs> markers.
 
-    `hold`: the conversation it forces keeps the player until a choice is answered.
+    `hold`: the conversation it forces keeps the player until a choice is answered. `gate`: packed CTDAs.
     """
     subs = pack_string_subrecord('EDID', edid)
     subs += pack_subrecord('VMAD', build_vmad_package_fragment(
         DONE_SCRIPT, {'Slot': ('int', alias_id)}, on_begin=HOLD_FRAGMENT if hold else ''))
     subs += pack_subrecord('PKDT', pkdt)
     subs += pack_subrecord('PSDT', ANY_TIME_PSDT)
-    subs += dialogue_gate(inputs.t)
+    subs += dialogue_gate(inputs.t) + gate
     subs += pack_formid_subrecord('QNAM', quest_fid)
     subs += pack_subrecord('PKCU', struct.pack(
         '<III', len(inputs.t.inputs), inputs.t.formid, inputs.t.version))
+    subs += inputs.emit()
+    subs += package_markers()
+    return pack_record('PACK', fid, 0, subs)
+
+
+def template_package(edid: str, fid: int, quest_fid: int, inputs: Inputs, pkdt: bytes, vmad: bytes = b'') -> bytes:
+    """A generated PACK: EDID VMAD PKDT PSDT QNAM PKCU <inputs> markers."""
+    subs = pack_string_subrecord('EDID', edid) + vmad
+    subs += pack_subrecord('PKDT', pkdt)
+    subs += pack_subrecord('PSDT', ANY_TIME_PSDT)
+    subs += pack_formid_subrecord('QNAM', quest_fid)
+    subs += pack_subrecord('PKCU', struct.pack('<III', len(inputs.t.inputs), inputs.t.formid, inputs.t.version))
     subs += inputs.emit()
     subs += package_markers()
     return pack_record('PACK', fid, 0, subs)
@@ -106,7 +118,7 @@ def alias_quest(fid: int, edid: str, full: str, alias_bodies: list, vmad: bytes 
         subs += pack_subrecord('VMAD', vmad)
     subs += pack_string_subrecord('FULL', full)
     subs += pack_subrecord('DNAM', struct.pack('<HBBII', _SGE_FLAGS,
-                                               _PRIORITY, 0, 0, 0))
+                                               POOL_PRIORITY, 0, 0, 0))
     subs += pack_subrecord('NEXT', b'')
     subs += pack_uint32_subrecord('ANAM', len(alias_bodies))
     for alias_id, body in enumerate(alias_bodies):

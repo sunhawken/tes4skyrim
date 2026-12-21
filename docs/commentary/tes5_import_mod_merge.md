@@ -7,7 +7,7 @@
 - [The problem](#problem)
 - [Part 1 — the ordered import](#part-1-ordered-import)
 - [Part 2 — base resolution (asset_convert/sources/base_plugins.py)](#part-2-base-resolution)
-- [Part 3 — what is still missing](#part-3-what-still-missing)
+- [Part 3 — loose files](#part-3-what-still-missing)
 - [Interaction worth knowing](#interaction-worth-knowing)
 
 Two problems that look unrelated and are the same one: a conversion decides
@@ -121,37 +121,20 @@ Four consumers, all previously blind:
 plain `dict.update()` **replaces** the base's flags instead of merging them —
 merge per entry, own flags winning.
 
-## Part 3 — what is still missing
+## Part 3 — loose files
 <a id="part-3-what-still-missing"></a>
 
-### Loose files in the Data folder are ignored
+### Loose files in the Data folder: only the ones a plugin owns
 
-`bsa_extract.extract_assets_for_file` iterates BSAs **only** — verified in code
-2026-08-20, and recorded in CLAUDE.md. There is no loose-file overlay.
-
-This matters more than it looks. Bryant's suggested workflow is "let a mod
-manager install everything, then point the converter at the resulting Data
-folder". That is a clean answer — and for Oblivion it is especially apt,
-because Wrye Bash installs **really**, not virtually, so the merged folder
-genuinely exists on disk. But most Oblivion mods ship **loose** assets (against
-the Skyrim norm of shipping BSAs), so today that folder would be skipped almost
-entirely.
-
-Adding the overlay would serve both workflows, and it also fixes the ordinary
-case of a few loose replacers dropped into a normal Nehrim install.
-
-### The two approaches are complementary, not competing
-
-| | mod-manager route | ordered import |
-|---|---|---|
-| assumes | a finished, installed Oblivion setup | only the archives |
-| conflicts resolved by | the mod manager | the order in the command |
-| missing today | the loose-file overlay | — |
-
-The ordered import exists for people whose goal is to play the content **in
-Skyrim** and who do not want to build and maintain a second game install for
-it. It also decouples the two lists: changing the Skyrim side otherwise means
-rebuilding the Oblivion side.
+A Data folder mixes the loose files of the game and of every mod installed into
+it, so a file being there says nothing about its owner. A Data-folder plugin
+converts only the loose files an ownership rule gives it (overriding its
+archives, named by its records and by no master, its voice folder, textures its
+meshes name; [asset_convert_loose_files.md](asset_convert_loose_files.md)),
+never the whole tree, so other mods' assets stay out of its output. A loose
+replacer of a file in a plugin's archives is that plugin's, since the game loads
+it (decision D1, 2026-12-13). Conflicts between mods are still resolved by the ordered import above
+([core_gui.md](core_gui.md#loose-files)).
 
 ## Interaction worth knowing
 <a id="interaction-worth-knowing"></a>

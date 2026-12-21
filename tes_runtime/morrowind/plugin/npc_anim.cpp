@@ -22,6 +22,7 @@
 #include "log.h"
 #include "main_thread.h"
 #include "object_tick.h"
+#include "paths.h"
 #include "script_tables.h"
 #include "store.h"
 
@@ -381,12 +382,21 @@ bool Released(std::uint32_t id) {
 }
 
 // An NPC with no package: held on its authored spot, as Morrowind leaves it,
-// until it fights -- which lets it go for good, where the fight ends.
+// until it fights -- which lets it go for good, where the fight ends. The hold
+// needs a floor: an actor touching no collision underneath falls free, and is
+// held again where it lands.
+// See: docs/commentary/morrowind_runtime.md#a-hold-needs-a-floor
 bool StepHeld(std::uint32_t id, Live& actor) {
     if (Hooks().inCombat && Hooks().inCombat(id)) {
         State().holdReleased.insert(id);
         Leave(id, actor);
         return false;
+    }
+    if (Hooks().onFloor && !Hooks().onFloor(id)) {
+        if (actor.hasGoal) LogVerbose("anim: %s (%08X) falls free", actor.npc.c_str(), id);
+        Release(id, actor);
+        actor.hasPlaced = false;
+        return true;
     }
     if (!actor.hasGoal) TakeGoal(id, actor);
     Hold(id, actor);
@@ -469,7 +479,7 @@ void LoadNpcAnims(const std::string& rootIn) {
     std::string root = rootIn;
     if (root.back() != '\\' && root.back() != '/') root.push_back('\\');
     for (const std::string& plugin : SidecarPlugins(root)) {
-        ForEachTableRow(root + plugin + kFileSuffix,
+        ForEachTableRow(FindSidecar(root, plugin + kFileSuffix, kOldSidecarRoot),
                         [](const std::string& key, const std::string& value) {
                             std::string rest;
                             if (StartsWith(key, kClipPrefix, &rest)) {

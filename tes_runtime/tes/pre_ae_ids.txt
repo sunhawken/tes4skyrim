@@ -1,0 +1,168 @@
+# The ids TESRuntime may resolve on the pre-AE builds (SE 1.5.97, VR 1.4.15).
+# Every struct offset and vtable slot these paths read was checked on both builds;
+# an id not listed stays unresolved there, so a feature whose layout was never
+# checked can never run on a wrong offset.
+# See: docs/reference/address_library_formats.md#pre-ae-tables
+
+# The shared engine services every feature resolves its sidecar forms through
+# (tes_runtime/common/engine.cpp ResolveEngine).
+kFixedStringCtor
+kFixedStringDtor
+kGetFormFromFile
+kLookupFormByID
+# PluginLoaded: the handler singleton is only read and handed to LookupModByName; the TESFile it returns has its
+# compile index at +0x478 on SE 1.5.97 (0x17c670) and VR (0x18c470) as on AE.
+kDataHandler
+kLookupModByName
+
+# The mod-event sink the spin and SetNoRumors requests arrive through
+# (common/mod_event.cpp): the event source's lock at +0x48, its dispatching
+# flag at +0x50, and the sink arrays at +0 and +0x18.
+kAddEventSink
+
+# GameMode spin (spin.cpp, common/glide.cpp): Papyrus natives called with
+# (vm, stack, ref, ...), and the reference's angle at +0x48/+0x4c/+0x50.
+kRefGetPositionX
+kRefGetPositionY
+kRefGetPositionZ
+kRefSetPosition
+kRefSetAngle
+kRefTranslateTo
+
+# SetNoRumors (no_rumors.cpp): the extra-list setters, the reference's base
+# form at +0x40 and extra list at +0x70, TESNPC's flags at +0x38, and
+# TESForm::AddChange at vtable slot 10.
+kSetHasNoRumors
+kRemoveHasNoRumors
+
+# IsAnimPlaying on a reference with no behavior graph (anim_playing.cpp,
+# common/gamebryo_sequence.cpp): the graph holder's vtable (slot 18, the holder
+# at +0x38 of the reference), Get3D at reference slot 0x70, and the Gamebryo
+# controller manager and sequence calls and fields.
+kRefGraphHolderVtable
+kFixedStringHash
+kSequenceActivate
+kSequenceDeactivate
+kControllerManagerVtable
+
+# Jails (crime.cpp): the natives the tick reads the player's place with, and
+# the player's vtable, whose ServeTime and PayCrimeGold are slots 186 and 187
+# (188 and 189 on VR, PlayerSlot). TESFaction's jail, wait, stolen-goods and
+# inventory markers sit at +0x60..+0x78 on every build (TESFaction::InitItem);
+# the jail faction and serve flags go through PlayerField (SE 0x718/0xbdd,
+# VR 0xd10/0x12d5, read off ServeTime, which tests the same bit 0x10).
+kGetPlayer
+kRefGetParentCell
+kRefGetWorldSpace
+kRefIsDisabled
+kCellIsInterior
+kPlayerVtable
+
+# Papyrus natives, each proven by its own registration block in both builds;
+# the quest-case harness that calls most of them stays off without the
+# Address Library database.
+kActorStartSneaking
+kGameForceThirdPerson
+kGameSetPlayerAIDriven
+kRefActivate
+kRefAddItem
+kRefDelete
+kRefIs3DLoaded
+kRefMoveTo
+kRefPlaceAtMe
+kSoundPlay
+kSoundStopInstance
+
+# The PlayerCharacter singleton pointer: the global the journal's objective
+# builder loads the player from on every build (SE 0x2f26ef8, VR 0x2feb9f0).
+kPlayerSingleton
+
+# The movie calls the journal, the choice hold and the item icons share
+# (movie.cpp): MenuManager's open-menu stack at +0x110 with its count at
+# +0x120 (SE's MenuManager code walks it and tests each entry's IMenu flags at
+# +0x1c), the movie view at IMenu+0x10, and the Scaleform object calls.
+kMenuManagerSingleton
+kMenuManagerIsMenuOpen
+kGfxSetMember
+kGfxReleaseManaged
+kGfxObjectInvoke
+
+# Journal stage text (journal_objectives.cpp): the objective builder reads the
+# quest type at +0xdf, the objective's quest at +8 and Or flag at +0x20 on
+# every build (SE 0x8ea320, VR 0x91ef90); Quest.IsObjectiveDisplayed reads the
+# index at +0x1c; the instance walk (SE 0x378ea0, VR 0x388850) reads the array
+# at +0x38, count +0x48, instance id at record +0, then calls the text builder,
+# which reads the stage at +0x38 and entry at +0x3a.
+kLookupFormById
+kQuestInstanceText
+
+# The choice hold (exit_hold.cpp): SelectTopic (SE 0x56e5f0, VR 0x574bf0) reads
+# the topic list at +0x20, its skip flag at +0xb7 and selected node at +0x18;
+# the choice-list builder (SE 0x570150, VR 0x5766f0) the fallback item at
+# +0x38 and an item's +0x10, +0x30 and +0x48; the speaker handle is at +0x68.
+# The AIProcess is at actor +0xf0 before AE (ActorField); the idle countdown
+# reads process +0x10 -> +0x340 on every build.
+kMenuTopicManager
+kLookupByHandle
+kInfoChoices
+kDialogueIdleLeft
+kDialogueIdleAdd
+
+# The crafting bench (crafting.cpp): CraftingMenu's ProcessMessage builds the
+# same sub-menus (sizes 0x220 and 0x1a0, movie +0x10, delegate +0x28, show at
+# slot 2, the allocator's Alloc at +0x50) on every build; VR keeps the sub-menu
+# at +0x50 and passes help ids 0xfa and 0xfd (kVrOffCraftingSubMenu).
+kCraftingMenuVtable
+kCraftingMenuProcessMessage
+kAlchemyMenuCtor
+kEnchantMenuCtor
+kCraftingHelpId
+kDelegateAddHandler
+kScaleformAllocator
+
+# The alchemy apparatus (alchemy_hooks.cpp): InventoryMenu::Accept registers
+# the same ten callbacks through the processor's slot 1 on every build; the
+# FxDelegate args hold the menu at +0x18, which holds its ItemList at +0x48
+# (+0x70 on VR, kVrOffInventoryItemList). AlchemyMenu's slot 5 compares the
+# event with UserEvents+0x300; the effect accessors read the setting at +0x10,
+# flags +0x68, cost +0x6c; the actor value owner is ActorField(0xb8).
+kInventoryMenuVtable
+kInventoryMenuAccept
+kInventoryItemSelect
+kInventoryCloseTween
+kItemListSelected
+kAlchemyMenuVtable
+kAlchemyMenuUserEvent
+kUserEventsSingleton
+kEffectivenessVtable
+kEffectivenessApply
+kEffectGetMagnitude
+kEffectSetMagnitude
+kEffectGetDuration
+kEffectSetDuration
+kActorIsInCombat
+kRefGetItemCount
+kDebugNotification
+
+# Custom menus' load-failure log (common/scaleform_log.cpp): MovieFileExists has
+# the same body on every build and is called at the same two places by the
+# same two movie loaders.
+kMovieFileExists
+
+# Test runner (legacy/test_game.cpp): MessageBoxMenu's buttonPress callback and
+# the queue it reads, as the bridge lists them (proofs there).
+kMessageBoxQueue
+kMessageBoxButtonPress
+
+# Low-process movement queue (legacy/movement_queue.cpp): only functions are
+# called and the pool and queue are only handed to them, so no offset is read.
+kQueueMovementUpdate
+kMovementPoolPop
+kMovementQueuePush
+kMovementPool
+kMovementQueue
+kActorGetHandle
+kActorMovementController
+kMovementControllerDrain
+kUpdateNonHighActors
+kLowMessagesJob

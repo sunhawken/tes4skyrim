@@ -13,10 +13,11 @@ from asset_convert.collision.collision_material import (
     get_havok_material,
     set_havok_material,
 )
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
 
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
+from core.native_ext import load_native
+
+_MESHKIT = load_native('_meshkit_native')
 
 #: Skyrim: 1 Havok unit = 69.9904 game units.
 _GAME_UNITS_PER_HAVOK = 69.9904
@@ -98,7 +99,7 @@ def _covers_same_volume(pts_hk, hull_shape):
     return True
 
 
-def _list_shape_over(piece_shapes, sk_material):
+def list_shape_over(piece_shapes, sk_material):
     """A bhkListShape wrapping the finished piece hulls."""
     ls = NifFormat.bhkListShape()
     set_havok_material(ls.material, sk_material)
@@ -114,7 +115,14 @@ def _list_shape_over(piece_shapes, sk_material):
 
 
 def _hull_volume(pts):
-    """The convex hull's volume, or None when scipy cannot build one."""
+    """The convex hull's volume, or None for a flat or too-small cloud (scipy's qhull if the kernel fails).
+
+    See: docs/commentary/performance.md#native-mesh-kernels
+    """
+    try:
+        return _MESHKIT.hull_volume(pts)
+    except RuntimeError:
+        pass
     from scipy.spatial import ConvexHull
     try:
         return ConvexHull(pts).volume
@@ -286,7 +294,7 @@ def build_clutter_hull(tris_hk, sk_material):
             pts, _SYNTH_HULL_RADIUS, sk_material)] if s is not None]
     if not shapes:
         return None
-    return shapes[0] if len(shapes) == 1 else _list_shape_over(shapes,
+    return shapes[0] if len(shapes) == 1 else list_shape_over(shapes,
                                                                sk_material)
 
 
@@ -324,5 +332,5 @@ def decompose_clutter_hull(node, hull_shape):
             return None
         piece_shapes.append(s)
 
-    return _list_shape_over(piece_shapes, sk_material)
+    return list_shape_over(piece_shapes, sk_material)
 

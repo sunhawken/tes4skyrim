@@ -25,7 +25,9 @@ passes with 0, 10 and 20 s spent at the main menu first.
 `C:\Other Games\Skyrim Test`, built from **hard links** to only the vanilla
 files of the Steam install: the exe, the game-root DLLs, the five masters,
 `_ResourcePack`, `MarketplaceTextures.bsa` and the `Skyrim - *.bsa` archives,
-plus SKSE, the Address Library bin, the game bridge and any `--plugin`.
+plus SKSE, the Address Library bin, the game bridge and any `--plugin` with its
+own archives (`<name>.bsa`, `<name> - *.bsa`). Creation Club content stays out
+unless named that way: `--plugin ccqdrsse001-survivalmode.esl` adds Survival Mode.
 SKSE's Papyrus scripts come from its release archive, extracted once into
 `C:\Other Games\Skyrim Test\_skse` (`SKSE_RELEASE`): without them every
 converted script's SKSE call (`RegisterForModEvent`, `Math.LeftShift`) fails
@@ -85,7 +87,16 @@ bridge DLL and the converted **plugins** (`.esm`/`.esp`/`.esl`) are copies for
 the same reason: a linked bridge DLL could not be relinked while any instance
 ran, and the game holds its plugin open, so a linked plugin made the next
 `--import-only` fail at its final rename ("file is locked"). Assets and
-scripts stay hard links.
+scripts stay hard links. A packed output's root **archives** are copies too
+(skipped when size and time match), and `build` removes any file in Data at a
+path those archives hold that it did not link this time: a link to a loose
+copy the pack has since deleted would override the archive
+([archive-only output](asset_convert_bsa.md#archive-only-output)). Because
+these copies are real disk space (~2 GB per archive), `build` also deletes every
+plugin or archive in the root of Data that it did not place this time; before,
+each instance kept full copies of every mod ever built into it (measured
+2026-11-28: 6–22 GB per instance). `--mod`
+also takes an absolute output folder, for a scratch output root.
 Instance N's `Saves` is a **junction** to
 instance 1's, so a checkpoint saved by one loads in the other. Never run the
 same folder with `--checkpoints` in both at once (same checkpoint names), and
@@ -125,7 +136,86 @@ never take focus, input or the screen.
 - **Screenshots** use `PrintWindow(PW_RENDERFULLCONTENT)`, which captures the
   D3D window on a hidden desktop. The desktop handle must stay open across
   find and capture: once this process closes it, the window handle reads as
-  invalid here (`IsWindow` 0, `PrintWindow` error 1400).
+  invalid here (`IsWindow` 0, `PrintWindow` error 1400). The window is
+  measured in its own DPI mode (`GetWindowDpiAwarenessContext`), because
+  `PrintWindow` draws it at that size. Forcing per-monitor-aware coordinates
+  on a 125% display made an 800x450 bitmap around the 640x360 game frame
+  (black bottom and right); forcing unaware coordinates cuts a DPI-aware
+  window to its top-left part.
+
+### <a id="pre-ae-exes"></a>SE 1.5.97 and VR 1.4.15 instances
+
+**Code:** `tools/live/exe_builds.py`, `game_bridge/old_exe_stubs/`.
+
+`build --exe se|vr` makes an instance run SE 1.5.97 or VR 1.4.15 from the
+depot's unpacked exes (`--exe ae` goes back); the instance remembers its
+choice. The first pre-AE build passes `--skse-archive <release .7z>` and
+`--esl-archive <archive>`, each extracted once beside instance 1. Data is still
+the AE install's.
+
+- Every plugin there, Bethesda's masters and ours, has header version 1.71,
+  which SE and VR refuse ([why](core_setup_check.md#older-skyrim)). Without a
+  loader for it SE reaches the main menu with none of them loaded and `coc`
+  hangs. The ESL-support mod players install is that loader: Backported
+  Extended ESL Support on SE (it logs "Emulated old header version" per file),
+  Skyrim VR ESL Support on VR, whose `Game.pex` is linked over SKSEVR's.
+
+- The pre-AE exes import the original `binkw64.dll`, which the AE install no
+  longer ships. A test-only stub exports its nine functions and answers 0; a
+  null `BinkOpen` is "no video", which the game skips.
+- They also import the old unversioned `SteamUser`/`SteamFriends`/`SteamUserStats`
+  accessors, which AE's `steam_api64.dll` no longer exports (the loader fails with
+  `0xC0000139`). A stub `steam_api64.dll` answers `SteamAPI_Init` false and every
+  accessor null: both exes keep the init result as a flag (`this+0x140`, SE
+  `0x13429a0`) and null-test the accessors' results before using them, so the
+  game runs without Steam.
+- LegacyRuntime and the bridge answer from their built-in pre-AE tables
+  ([pre-AE tables](../reference/address_library_formats.md#pre-ae-tables));
+  `VersionDb::Load` refuses every pre-AE runtime. SE still links the install's
+  `version-1-5-97-0.bin`, which BEES needs: without it BEES shows a message
+  box on the hidden desktop and SKSE's start call never returns. VR's ESL mod
+  needs `version-1-4-15-0.csv` the same way. SSE Engine Fixes is left out (its AE build only). Pre-AE SKSE (2.0.20,
+  SKSEVR) finds a plugin by its `SKSEPlugin_Query` export, not the AE version
+  struct; without one it logs "does not appear to be an SKSE plugin" and skips
+  it, so every DLL the instance loads, the bridge included, exports both.
+- VR also needs `openvr_api.dll` (SteamVR's) and a headset. With none, launch
+  points OpenVR at an instance-local `steamvr.vrsettings` (`VR_CONFIG_PATH`)
+  that forces SteamVR's null driver; the player's own SteamVR settings are not
+  touched. VR's profile is `My Games\Skyrim VR` with `SkyrimVR.ini`, its window
+  class `Skyrim VR`. SKSEVR 2.0.12 reports the runtime as `010400F1`, so the
+  tables and `IsVr()` ignore the low nibble.
+- SKSEVR exports nothing: its `DllMain` starts it, so VR's SKSE is injected with
+  a plain LoadLibrary (`skse_entry=None`). Calling ordinal 1 there, as on SE and
+  AE, called a null `GetProcAddress` result and killed the game at once.
+- VR links its vanilla masters and archives from the Skyrim VR install, not
+  SSE's: `SkyrimVR.exe` forces `SkyrimVR.esm` (`sTestFile3`), and its player
+  setup demands `Data\Meshes\questMarker.nif` (`sTargetLockModelName:VR`), found
+  only in `Skyrim_VR - Main.bsa`; without it a null model crashes the
+  loading thread. A source on another drive than the instances is copied once to
+  `<instance 1>\_other_drive` and hard-linked from there.
+- Checked 2026-12-12 on SE: smoke passes (QASmoke, no pausing menu, game time
+  advancing), an Oblivion interior renders, every hook installs and no address
+  is unresolved. VR, with the null headset: smoke passes the same way, an
+  Oblivion interior renders, nothing is unresolved. VR's start varies by launch
+  (a headset-calibration prompt whatever `bOneTimeCalibrationCompleted` says, its
+  3D main menu, or neither), and coc does nothing while either is up, so `enter_cell`
+  hides whichever is open (registered names `CalibrationOptionMenu`, `Main Menu`;
+  message 3) and retries until `GetInCell` holds. Its first-run tutorial text
+  still draws over the view.
+
+### <a id="screenshots-and-auto-hdr"></a>Screenshots and Auto HDR: the game's own frame
+
+With Windows' Auto HDR on (`AutoHDREnable=1` in `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`),
+the game's SDR output is converted to HDR, and `PrintWindow` reads that converted surface without tone
+mapping it back. Measured on the instance: a gray 100 drew as 179, the whole range about 1.75x, clipped
+above about 140; Skyrim's own `messagebox.swf` with the same patch read the same 179. Dark menus hide it;
+a parchment one (Oblivion's look) comes out flat white. On the player's screen Windows shows the surface
+correctly, so nothing in game is wrong.
+
+`shot` therefore asks the bridge for `frame`: `game_bridge/plugin/frame_capture.cpp` swaps dxgi's
+`IDXGISwapChain::Present` vtable slot (found from a throwaway swap chain, so no code is relocated) and,
+on a request, copies back buffer 0 to a staging texture before the frame is shown. That is the game's
+own SDR frame. With no bridge (during a load) `shot` falls back to `PrintWindow` and says so.
 
 ## <a id="sandbox"></a>Profile sandbox
 
@@ -141,7 +231,22 @@ table (everything bound later: SKSE, every plugin) and the exe's import slot
 Verified: the player's `skse64.log`, `Skyrim.ini`, `SkyrimPrefs.ini` and
 `Plugins.txt` kept their timestamps across every run.
 
-<a id="sandbox-mute"></a>With `TES_SANDBOX_MUTE=1` a thread re-mutes the process's Windows audio
+<a id="sandbox-mute"></a>A recorded run (`--record`) sets `TES_SANDBOX_MUTE=2`: the session is held
+unmuted at about -40 dB (level 0.01), and OBS's game capture records the game's
+own audio (`capture_audio`). At level 0.001 (-60 dB) the track sat near -110 dBFS,
+below what its AAC encoding keeps, and a sound could not be matched in it. OBS's capture follows the session's mute and volume:
+a muted run recorded an audio track that was silent end to end (2026-11-29), NPC
+lines included. Mode 0 and mode 1 put the level back to full.
+
+At -40 dB a quiet sound still sat at the encoder's floor: a vault room tone and the terminal's
+fan hum both measured -90 to -97 dBFS and could not be told apart. So the scene's game capture
+carries an OBS Gain filter of +30 dB (`obs_record.GAME_AUDIO_GAIN_DB`), applied in OBS's float mix
+before the AAC encoder; the speakers still get -40 dB. Routing the game to an output that plays
+nowhere instead (Windows' per-app output device) was tried and dropped: the only such device on
+the development machine, Steam Streaming Speakers, is disabled, and enabling one changes the
+user's own sound setup.
+
+With `TES_SANDBOX_MUTE=1` a thread re-mutes the process's Windows audio
 session every 2 s (`hr=0` logged). Windows remembers that mute per exe path, so a later launch of the
 same exe meant to be heard sets `TES_SANDBOX_MUTE=0`: the session is unmuted for its first minute. That mute is the ONLY silencing: the game
 itself runs at `fAudioMasterVolume=1`, and never at 0. At game volume 0 the
@@ -175,6 +280,15 @@ movie as an argument (`0x94505b`), so the race is inside the movie.
 `enter_cell` therefore force-hides both (UI message 4, kForceHide) before and
 after the `coc`. Message 3 (kHide) leaves a `MessageBoxMenu` open. The
 registered name of `LoginMenu::loginMenu` is `Login Menu`.
+
+A `MessageBoxMenu` is answered with its first button (`press_message_button`),
+not force-hidden: a box opened by a script's `Message.Show` waits for that
+answer, and a force-hidden box never sends one. The script's stack stays
+suspended forever, and a converted per-frame script whose guard expires after
+60 s runs again and reopens the box. New Vegas's `VPreorderClassicSCRIPT`
+("Classic Pack items added") did exactly this, pausing the game every minute
+and never setting `VDLCPackQuest.bClassicItemsGiven`; pressing OK set it to 1
+and the box stopped. The same holds for `test_instance close MessageBoxMenu`.
 
 ## <a id="console-without-a-keystroke"></a>Console without a keystroke
 
@@ -216,6 +330,96 @@ A `coc` keeps the console's print mode on through the cell load, and every
 condition evaluated then echoes: 10.5 MB for one `coc QASmoke`. Capture is
 capped at 64 KB (`[output truncated]`).
 
+### <a id="adjusting-a-kept-game"></a>Adjusting a kept game: the bridge, never a relaunch
+
+A run with `--keep` leaves the game up. Anything still to set up for a look (camera, pose, an item) goes
+through the instance's own bridge pipe, `test_instance.PIPE` (`\\.\pipe\tes_test_bridge`, plus ` N` for
+instance N): `Bridge(pipe=PIPE).console(...)` or `.call(...)`, then `shot`. Each command takes seconds,
+whereas editing the case and rerunning means a relaunch and the whole file over again. The bridge CLI's
+`--pipe` flag loses a backslash through the shell wrapper, so import `PIPE` from Python instead.
+
+Seeing the player in third person (measured on the hybrid split-gauntlet check):
+
+- The console has no third-person command, and `cgf` is not a console command here ("unknown console
+  command"). MWScript `PCForce3rdPerson` compiles but the runtime does nothing with it.
+- <a id="face-fix"></a>**Dark NPC faces are the missing Face Discoloration Fix, never a record bug.**
+  Converted NPCs ship no FaceGen, and without `FaceGenFixes.dll` the engine draws their faces dark.
+  `build` links it into every instance from the user's mod staging (`FACE_FIX` in `test_instance.py`)
+  and warns when it is missing; a dark face on an instance built before 2026-12-15 means rebuild.
+- `bridge.call(id=55565, args_=[0, 0, 0])` calls `Game.ForceThirdPerson` by its Address Library id
+  (result 1); the camera switches.
+- Then `tfc` frees the camera where it stands, and `player.setpos x ...` / `player.setangle z ...` put the
+  player in front of it, facing it. A first-person player stays invisible in front of a `tfc` camera.
+- <a id="invisible-items-are-setup"></a>🛑 **AN INVISIBLE WEAPON OR ARMOR PIECE ON THE INSTANCE:
+  CHECK THE INSTANCE FOR STALE FILES BEFORE ANY DIAGNOSIS.** It has cost several sessions hours
+  (Morrowind armor skin, the thrown-knife cuirass, the Fat Man, an undrawn 10mm SMG). The known cause is
+  sidecars and graph fragments of a mod the build did not load, left under `Data/SKSE` by an earlier
+  build ([below](#stale-mod-files)): list `Data/SKSE/Plugins` (`LegacyRuntime/`, `CreatureRuntime/animation/`
+  and the old `MorrowindRuntime/`, `TESRuntime/`, `FalloutRuntime/` paths the runtime still reads) and
+  rebuild if anything there belongs to another game. Each game must work alone and together.
+- <a id="stale-mod-files"></a>🛑 **A "Fallout 3 only" instance once still ran New Vegas's gun graph, and
+  the first person had NO ARMS AND NO GUN AT ALL.** `build` linked each mod's loose files but never
+  removed what an earlier build had linked from a mod it now left out: after a New Vegas build, `build
+  --mod Fallout3.esm` kept `CreatureRuntime/animation/FalloutNV.json`, `LegacyRuntime/FalloutNV.guns.json`
+  and 311 other New Vegas files. CreatureRuntime then applied New Vegas's higher
+  [claim](tes_runtime_guns.md#two-games) ("claim: ... from Fallout3 dropped") and ran New Vegas's graph
+  against clips that are only in New Vegas's archives, so even the 10mm pistol showed no hands. The user's
+  game (Fallout 3 alone) logs every graph "patched by Fallout3", so every earlier "Fallout 3 only" proof had
+  tested a different game. A record of the previous build's links (`linked_files.txt`) did not fix it:
+  files from before the record, or from builds it never saw (on 12-09, `LegacyRuntime/Fallout3`, `Oblivion`,
+  `Nehrim`, `TR_Mainland`, `Tamriel_Data` and `MorrowindRuntime/Fallout3`, `FalloutNV`, `Morrowind` on a
+  New Vegas build, whose SMG then never drew), stayed forever. `build` now removes every file under
+  `Data/SKSE` this build did not link (`drop_unlinked_mod_files`), before the runtime DLLs, bridge and
+  address library are placed again. **Check after every build:** `CreatureRuntime.log` must
+  show `patched by <the game under test>` and no `claim: ... dropped` for a game you did not load.
+- **Equip every item before `tfc`.** An item equipped while `tfc` is on never draws: the body it covers
+  is hidden and the item itself is missing, so the actor shows a see-through hole where the clothing
+  should be. Measured on hybrid Morrowind: `expensive_shirt_01_a` equipped under `tfc` was invisible
+  (so was `common_shirt_02` re-equipped there, and so was the common shirt's own mesh copied to the
+  expensive shirt's path), while the same shirts swapped in plain third person drew correctly.
+  For a second outfit, relaunch (or leave `tfc`, swap, and frame the shot again).
+
+### <a id="attack-button"></a>The attack button: a real click, not `player.sae`
+
+`player.sae TES4GunFire` sends a graph event and skips the input path: no action dispatcher, no
+`ActionRightRelease`, none of the hooks on them. A click bug (a release arriving early, a held button,
+a double click) cannot show that way. `python tools/live/attack_button.py --instance N [--hold s]
+[--taps n] [--gap s]` builds a `ButtonEvent` for the "Right Attack/Block" user event in game memory and
+hands it to PlayerControls' own `AttackBlockHandler::ProcessButton`: one press, a held frame every
+1/30 s while `--hold` lasts, one release. The chain and offsets are in the tool's docstring. Measured on
+Fallout 3's `MQ04Mine` (automatic): a 0.15 s tap and a 3.5 s hold each played exactly what a mouse does
+in the user's log (`ActionRightAttack`, then `ActionRightRelease`).
+
+`--dispatch` hands the event to every sink of the engine's input event source (id 402776: console
+hotkeys, MenuControls, PlayerControls, SKSE's, the movie player) instead of one handler, as a real key
+press reaches them, so Papyrus `OnKeyDown` fires too. `--event Jump --dispatch` makes the player jump
+(JumpHandler) and Redguard's rope leap (`TMRgMove`'s `OnKeyDown`). Measured on RGCATACOMB's walkway: a
+76-unit rise.
+
+### <a id="runtime-input"></a>Menus and the runtime's hotkeys: `open`, `close`, `press`
+
+**Code:** `tools/live/runtime_input.py`; subcommands of `test_instance`.
+
+- `open <Menu>` / `close <Menu>` post the engine's show (1) / force-hide (4) UI
+  message to a menu by name, the calls `tes_runtime/common/ui_message.cpp`
+  makes. `open StatsMenu` shows Skyrim's perks.
+- `press <key>` presses a key the runtime polls. The character sheet's hotkey
+  reads `GetAsyncKeyState` and checks that `GetForegroundWindow` belongs to
+  the game; on a hidden desktop both say no (they answer for the user's input
+  desktop). So, for 0.5 s, LegacyRuntime.dll's own import slots for those two
+  point at stubs in the game: "the game's window is in front" (found by
+  `FindWindowA` called inside the game, which searches its own desktop) and
+  "this key is down"; then the slots are restored. System DLLs share one base
+  per session, so the tool reads `GetProcAddress` in its own process and calls
+  the same address through the bridge (`VirtualProtect`, `GetModuleHandleA`,
+  `FindWindowA`). Nothing shipped changes, and nothing is patched while no key
+  is held.
+
+The character sheet opens only over the perks (the hotkey and the perks
+button both toggle it there; in the world only on a build that cannot see the
+perks menu), so: `open StatsMenu`, then `press C`, then `shot` (with
+`launch --hd` for a 2560x1440 frame).
+
 ## <a id="mwscript-cases"></a>MWScript opcode cases
 
 ```bash
@@ -231,6 +435,28 @@ movie: `LoadMovie('morrowind_dialogue') FAILED`, and the conversation closes the
 moment it opens. A file is removed before it is written, so a write can never
 go through a hard link into `output/`.
 
+<a id="hybrid-shared-assets"></a>A plugin exported in hybrid mode names its
+borrowed Morroblivion meshes under `meshes\morroblivion\`, which only the loose
+`output/Morroblivion Hybrid Assets` ships, so `build` links that mod too
+(`hybrid_mods`). Without it, `Morrowind.esm` crashed the game in Seyda Neen:
+a placed `ex_de_railing_02` had no 3D, and the engine's queued reference task
+(ID 13023 calling ID 19116, `SkyrimSE+0x2bff03`) read through the null. That
+happened both loading a save there and on `chargen_hatch`'s move onto the ship.
+<a id="game-selector-always"></a>Every build that links converted mods also links
+`output/TESGameSelect` (`game_select_mods`), as every player has it. Without its
+prompt, New Game runs Skyrim's own cart opening with the converted world loaded:
+Skyrim's chargen opens the RaceSex menu, and actor positions read then are
+Skyrim's opening, not the chosen game's start.
+
+<a id="body-slots-patch"></a>Every build that links converted mods also links
+`output/Body Slots Patch` when it has been built (`body_patch_mods`), last in
+the load order, as a player installs it. Converted armor is made for the split
+skin it writes (torso, legs, calves and right hand as their own addons and
+slots: [body slots](asset_convert_armor.md#body-slot-layout)), so without it
+the instance shows how armor covers vanilla's unsplit body, not the player's.
+Its only master is Skyrim.esm. It is not rebuilt here: run
+`--modify-body-meshes` after a plugin's records change.
+
 `mwtest` launches with `TES_MW_TEST_CASES`/`TES_MW_TEST_RESULTS` set, `coc`s,
 and waits for the `done` line. MorrowindRuntime's test runner
 (`test_runner.cpp`) is driven by the object tick once the player is in a cell.
@@ -241,22 +467,23 @@ A case is a list of steps, run in file order:
 | `run` + MWScript lines | runs the body as `actor` through the OpenMW interpreter |
 | `wait <ticks>` | lets that many ticks pass |
 | `expect <condition>` | wraps it as `if ( cond ) set TestResult to 1 else ... 0`; -1 means the probe did not compile or run |
-| `talk <npc>` | activates the NPC as the player does, then waits up to 90 ticks for the conversation to open; a conversation already open with `npc` is taken as is, one left open with someone else gets its Goodbye first (MW backend; `approach` likewise) |
+| `talk <npc>` | activates the NPC as the player does, then waits up to 90 ticks for the conversation to open; a conversation already open with `npc` is taken as is, one left open with someone else gets its Goodbye first (MW backend; `approach` likewise, except that a conversation the approach walk itself started -- a trigger's force greet -- ends the step, and a Goodbye a line's choices refuse fails it after kHeldTicks: FO3 r73 pressed Goodbye against Li's Taft greeting for 30 minutes) |
 | `ask <topic>` | clicks a topic the list shows; fails naming the listed topics when it is not there |
 | `unlisted <topic>` | a check, at once: the open conversation does not list the topic (whole text, any case); fails naming the listed topics. Baurus's `unlisted "Rumors"` (`0040_chargen_baurus`) guards the No Rumors flag |
 | `choose <n>` | answers pending choice `n`; fails naming the pending choices |
 | `bye` | clicks Goodbye; fails while a choice locks it |
 | `button <n>` | clicks button `n` of the open MessageBox once it has been up 2 ticks, then waits (up to 30 ticks) for that box to close, so the next `button` never clicks a box that is still closing. MorrowindRuntime's class quiz raises its next box at once; before the wait, one `button` answered two questions (2026-11-17) |
 | `activate <ref>` | activates the reference as the player does, without waiting for a conversation |
-| `until <ticks> <condition>` | waits for the condition to hold; fails the case after `ticks` with the condition's `left` |
+| `until <ticks> <condition>` | waits for the condition to hold; fails the case after `ticks` with the condition's `left`. A TES4 condition takes ` \|\| ` alternatives of ` && ` parts, judged in the same tick (three blades hidden at once: separate `until`s let the first show again by the third) |
 | `rest <max>[x<hours>] <bed\|-> <condition>` | sleeps `hours` (default 1) in the bed, or waits on the spot for `-`, up to `max` times until the condition holds; each sleep counts once, when its Sleep/Wait menu closes. A script that counts `Day` changes (stronghold builders, Boethiah's shrine) takes `x24`: one day per sleep, seconds instead of ~30 min of 1-hour sleeps |
 
 An action with no `wait` after it settles for 2 ticks. An action that fails
 ends its case; a failed `expect` does not. The clicks are the window's own calls (`ConversationAsk` and the
 rest, handed to the runner through `SetTestConversation`). While a menu other
-than the conversation holds the game, a `run`, `activate`, `until` or a new
-`talk` waits for it to close, and every other step goes on: a `button` has to
-click the MessageBox that holds the game. After 300 held ticks the case fails
+than the conversation holds the game, a `run`, `activate`, `until`, `walk`, `steer`, `press` or `talk` (also one
+already waiting for its conversation) waits for it to close, and every other step goes on: a `button` has to
+click the MessageBox that holds the game. A one-button notice held 30 ticks is clicked (`DismissNotice`); a
+`talk` waiting for its conversation used to ignore one, and Fallout 3's radiation notice ended mq05_fuses (r63). After 300 held ticks the case fails
 with "a menu holds the game" rather than the run hanging; the sleep/wait menu
 gets 20 times that (`kSleepHeldFactor`), because a 24-hour sleep runs in real
 time at 1x and outlasts 300 ticks (Raven Rock's `co_brawl`). A `follow` step
@@ -340,7 +567,24 @@ frame advances the game a fixed 1/N s however long it took to draw. The
 instance draws about 60 frames a second, so the speed is about 60/N, measured
 2026-10-24 in QASmoke: N=15 4.19×, N=6 11.18×, N=3 24.5×. The cost did not
 change with it: about 1.3 cores of 32 and 2 GB at 1× and at 10×. `--fast`
-uses N=6.
+sets N=60 with vsync and the frame lock off (`FAST_INI`): uncapped frames of
+1/60 s each, 27× in QASmoke. The runtime's pace governor
+(`game_calls_query.cpp` `PaceFrames`) then steers that fixed step toward 25×
+real time.
+
+**Long steps change movement (OPEN).** An actor's character controller
+integrates once per frame with the whole frame delta (Havok substeps, `fMaxTime`
+and `uMaxNumPhysicsStepsPerUpdate` changed nothing,
+mwscript_full_runs_archive_1.md), so the governor's steps (up to 100 ms) walk
+and climb differently from play. The governor ran FO3's Project Purity at 85 ms
+frames, and Sarah Lyons stood frozen on `PPLabStairs01` at its top (fo3 p5, s1,
+s2, p11) or beside its foot off her route (fo3 p8, p10), path still
+"following". Capping the step at 33.3 ms got her up the flight but not over its
+top, and cost the speed (8.5-10x at Purity): rejected (USER 12-11). Raising the
+controller's own sub-steps (bhkCharacterController::Update, 78275: N = 1 +
+trunc(20 x delta) capped at 2, patched to rate 50 / cap 6, about 16 ms pieces)
+changed nothing at 80 ms steps (fo3 p12), so the per-frame difference is not in
+that integrate. Not yet known what it is.
 
 The runtime's own tick follows game time, not the wall clock. It still wakes
 30 times a real second, but each wake runs ONE tick covering the game time
@@ -353,6 +597,40 @@ At 10× and 24×, 4 of 186 cases fail because the case assumes time: `==` on
 magicka and fatigue that regenerate, an angle read across ticks, and a fight
 expected to end within 30 ticks. Not engine faults; they want ranges or
 `until`.
+
+### <a id="default-heap-exhaustion"></a>Default-heap exhaustion: the cell-load deadlock
+
+The Fallout 3 "GAME HUNG at a Wasteland load" (4 of 8 loads in fo3 r60-r85,
+[fallout_quest_runs.md](../audits/fallout_quest_runs.md)) is the engine's default heap running out, measured in
+`temp/crash/hang_1205_153353.dmp`: the main thread, holding Havok's lock-all while it clones a character
+controller, asked `MemoryManager::Allocate` (1.6.1170 0xcc414f) for 0x1800 bytes; every heap refused, so it ran
+the out-of-memory handler (0xcc3cb0 -> 0x6289b0), which waits for a job on a loader thread, and that thread
+waits for the Havok lock the main thread holds. The default heap (MemoryManager+0x28) had reserved 2 GB, grown to
+all of it, and handed out 0x7fffff90 bytes. The process itself had 6.8 GB committed: Windows memory was not short.
+
+The instances run without SSE Engine Fixes, whose memory patch replaces this allocator (the user's game has it:
+the tbbmalloc owner in [asset_convert_nif.md](asset_convert_nif.md#bhkpackednitristripsshape-reaching-output-2-gb)).
+`python -m tools.live.heap_watch --instance N` prints the heap's use during a run.
+
+Measured 12-11 on an INI-free instance at a Wasteland load (`temp/esm_copies/scan.py`): `Fallout3.esm` (306 MiB)
+sits in memory as 7 whole-file copies, the five Bethesda masters of `sEsmToLoadInMemoryList`'s default as 1 each, a
+1.4 MiB cell-less mod as one partial buffer. It is engine behavior, not ours: Beyond Skyrim Bruma's
+`BSHeartland.esm` (46 MiB), alone with the vanilla masters, sat as 4 whole-file copies (Engine Fixes active); a
+mod that small never fills the heap. Six 306 MiB copies fit in the 2 GB heap and leave 212 MiB for everything
+else. An INI that put the plugin on the in-memory list hid the hang and was removed (USER 12-11: not a fix). Never put
+INI settings on an instance to get a run through.
+
+### <a id="engine-fixes"></a>The instances run SSE Engine Fixes
+
+**Code:** `tools/live/engine_fixes.py` (`fetch`, `install`), called by `test_instance.build`.
+
+Every `build` links SSE Engine Fixes 7.0.20 and its preloader (`d3dx9_42.dll` in the game root, an
+`EngineFixes_preload.txt` marker beside the DLL) from `C:\Other Games\Skyrim Test\_enginefixes`. Its memory patch
+replaces the 2 GB default heap, so the load no longer deadlocks: same load, still 7 copies of `Fallout3.esm`, 4,954 MB
+process memory, no hang. It does not stop the copying. A machine without the folder gets the one-time command from
+`build`: `python -m tools.live.engine_fixes fetch "<folder>"` (downloads the release from the author's GitHub and
+builds his open-source preloader; needs gh, git, 7-Zip, MSBuild). Without the preloader the DLL logs "plugin did not
+preload" and patches nothing.
 
 ## <a id="quest-runs"></a>Quest runs
 
@@ -380,15 +658,53 @@ player could not.
 
 Cases live in `tes_runtime/morrowind/testdata/quests/<quest>/`.
 
+### <a id="checkpoint-saves-are-engine-queued"></a>Checkpoint saves are engine-queued
+
+**Code:** `tools/live/test_instance.py` `saved`.
+
+The checkpoint is NOT a console `save`. The bridge runs every request through SKSE's
+AddTask, and in play SKSE drains that queue from the engine's job threads: in one
+new-game run, 147 of 160 bridge requests ran on six job threads and only the 13
+during start-up on the main thread (game thread 0). A console `save` there wrote
+the game while the AI jobs were updating actors, and the actors the save caught
+mid-package were left on their package with no movement, in the live game and in
+the save (Renault at the secret wall, Baurus at the cellar door, the walk_marker_g
+party, Herdir, Ocato, Jayred; oblivion_quest_runs.md rows 799-865). Running the
+console `save` as a UI task (main thread) instead deadlocked the frame (main loop
+waiting on job sync 2).
+
+So the harness queues the save the way `Game.RequestSave` does
+(`QueueSaveLoadTask(BGSSaveLoadManager, 0xF0000080)`, Address Library ids 35769 /
+403340), and the engine writes it at its own save point in the main loop, where F5
+writes a quicksave. The autosave-named file (and its `.skse` co-save) is then
+renamed to `mwtest_<case>`. A refused save (chargen with controls off, a
+conversation open) writes nothing and reads as NOT SAVED, as before.
+
+**Corrected 2026-11-29.** Two readings above were wrong:
+- The frozen actors were not caused by the save. They are the engine refusing a path request at its
+  queue cap, which only `--fast` reaches ([the pathing queue cap](tes5_import_package.md#the-pathing-queue-cap));
+  a save only records an actor that is already frozen. To rule the cap in or out for one run:
+  `--ini "Skyrim.ini:Pathfinding:iMaxQueuedPathingRequests=1000"`.
+- A UI task is not "the main thread" either. With requests sent through AddUITask, 60 of 60 ran on
+  six worker threads and none on the process's first thread. In 1.6.1170 the frame's work, UI
+  included, runs on the job workers while the first thread waits on the job list (`0x5fc241`), so
+  "main thread waiting on the job list" is the normal state, not a symptom, and no SKSE queue puts
+  a request on a privileged thread. The bridge stays on AddTask.
+
 ## <a id="tes4-quest-cases"></a>TES4 quest cases (Oblivion, Nehrim)
 
-**Code:** `tes_runtime/common/test_runner.{h,cpp}`, `tes_runtime/tes/test_game.cpp`,
+**Code:** `tes_runtime/common/test_runner.{h,cpp}`, `tes_runtime/legacy/test_game.cpp`,
 `tools/live/tes4_cases.py`, `tools/live/test_instance.py` (`questtest`)
 
 ```bash
 python -m tools.live.test_instance build --mod Oblivion.esm
 python -m tools.live.test_instance questtest --cases tes_runtime/tes/testdata/quests/oblivion_main --new-game <button> --fast --checkpoints --stop-on-fail --timeout 3600
 ```
+
+<a id="case-load-order"></a>`tes4_cases.load_order` numbers plugins as the engine loads them: masters (`.esm` or the
+master flag) before plain plugins, whatever order `Plugins.txt` lists them in. `build --mod TESGameSelect --mod
+Redguard.esm` writes the .esp first; read as listed, every Redguard name resolved one index too high (Tobias
+`062B00D5` for `052B00D5`, "never loaded", 2026-12-16).
 
 A converted TES4 plugin has no interpreter of ours to hook: its quests,
 dialogue and scripts are Skyrim's own records and Papyrus. So the runner is
@@ -406,13 +722,17 @@ menus as a player does:
 | `take` | `AddItem(ref)` on the player |
 | `pick` | MorrowindRuntime's `TESTestPick` export, the same row pick its own cases use: a converted chargen's birthsign and class asks (`TES4_Chargen.Ask`) open that runtime's menus, and `Message.Show` is only the fallback |
 | `walk <ref \| x y z>` | the player is AI-driven (`Game.SetPlayerAIDriven`, third person) and given the path request `Actor.PathToReference` makes (id 37893), to the ref or a placed XMarker; asked again every 300 ticks, done within 128 units |
+| `sneak` | Skyrim's `Actor.StartSneaking` (id 54778) on the player, which acts only for the player (the console's `SetForceSneak` flag sneaks an NPC, never the player): a case that eavesdrops crouches as a player does (se05_eavesdrop) |
 | `hear <ticks> <speaker \| any> [text]` | `SubtitleManager::AddSubtitle` (id 52626, 6 call sites patched) queues each begun line with its speaker |
+| `press <ticks> <control>[+<control>[@<tick>]]` | a ButtonEvent for each control, held together (Forward, Back, Strafe Left, Strafe Right, Jump; its keyboard key; `Forward+Jump` is a jump steered forward; `Forward+Jump@2` a running jump: Jump goes down on the step's second tick while Forward stays held, as a step of its own lets go of Forward between, rg-135; `Forward+Jump@x<-9690` sends Jump the first frame the player's x passes -9690, checked each millisecond, as a tick is about 0.8 s of a --fast game, rg-146; each control's held time counts from its own press; a held strafe is also written to the movement axis (PlayerControls +0x24) each millisecond, as Forward is held as Auto-Move: one event a tick left most pumps of a rope unseen, rg-149) handed each tick to every sink of the input event source (id 402776), held seconds counting up, then one release: the [attack button](#attack-button)'s `--dispatch` from inside the runner. Forward is held as Auto-Move instead (PlayerControls +0x48): the input sink zeroes the movement axes each frame and a real held key resends its event every frame, so one event per 33 ms tick moved Cyrus up a rope 6 units in 8 s. The event's vtable is found by its RTTI name, `.?AVButtonEvent@@`. Redguard's rope climb and jumps (`TMRgMove` hears `JumpUp`, the rope reads the forward axis) |
 
 Spoken lines go to the results the tick they begin
 (`{"speaker","text","tick","during"}`) and onto the case line's `said`.
 AddSubtitle records nothing while both subtitle settings are off, so
 `questtest` turns on `bGeneralSubtitles` and `bDialogueSubtitles`; it skips
-the player. A `hear` takes the first line not yet taken, run-wide, so a
+the player. Under `--fast` a line's subtitle stays on screen ~0.5 s of real time, so a `shot` after the case
+misses it: for a picture, capture the hidden window every 0.5 s while the run plays (a holotape line,
+fo3-64). A `hear` takes the first line not yet taken, run-wide, so a
 force-greet that the last stage of the previous case started is still heard.
 Engine text is cp1252: the harness writes the prepared cases and reads
 results in it.
@@ -442,12 +762,18 @@ FormIDs:
   keep the low 24 bits: all 8,003 named ACHR/REFR in Oblivion.esm do;
 - quests and globals stay names, which the console resolves. A TES4 name
   that Skyrim.esm already uses carries a `TES4` prefix (`MQ00` becomes
-  `TES4MQ00`), and the harness tries both.
+  `TES4MQ00`), and the harness tries both;
+- a token written `#<token>` goes to the console as written, for a Skyrim
+  FormID the source plugin also uses (`player.cast #0001C789 0007674B`:
+  Skyrim's Firebolt at an FO3 target; Fallout3.esm has a REFR 0001C789).
+  The `console` step sends its line untranslated, so a case that names
+  converted records uses `run`.
 
 Measured against the export: every ACHR, NPC_, QUST and REFR EditorID in
 Oblivion.esm (10,875) and Nehrim.esm (6,645) resolves. Each case's line also
-lists the Papyrus error lines logged during it (`questtest` turns on
-`bEnableLogging`).
+lists the Papyrus error lines logged during it. Every instance launch writes
+`bEnableLogging=1` (`SKYRIM_INI`), so the Papyrus log exists for any run, not
+just `questtest`.
 
 Both runtimes run this one step loop, so a `.tes4test` uses exactly the
 `.mwtest` grammar: MorrowindRuntime's `plugin/test_backend.cpp` hands it the
@@ -460,10 +786,24 @@ fails naming it. `persuade` needs the in-game judge.
 TESRuntime's `talk` / `activate` on an ACTOR walks the player up to it again
 when it has left talking reach since `approach`. At test pace a wandering NPC
 crosses a room, or goes out a door, between two steps: run 47a met Jauffre on
-his once-a-day patrols at 17:30, and the talk opened nothing from 523 away. It
-does not turn a player who is already in reach. A SetAngle that lands as the
-conversation opens closes it (47d, 47e: every conversation closed after 10
-ticks with no line). It also waits while the engine's topic manager still names
+his once-a-day patrols at 17:30, and the talk opened nothing from 523 away. A
+SetAngle that lands as the conversation opens closes it (47d, 47e: every
+conversation closed after 10 ticks with no line), so the player is never turned
+on the click's tick.
+
+<a id="talk-faces-the-actor"></a>The player is turned to an actor it has its back
+to, and clicks on a later tick. The engine fades an actor right behind the
+camera, and a click on it opens nothing. A walk-up move leaves the player facing
+the way the NPC faces, so the NPC ends up behind it. In SE06 (12-05) Kaneh stood
+81 behind the player on the Cylarne fountain rim. `talk` failed after every
+`se06_mirel` checkpoint (in session or loaded, 0 of 4), and three clicks opened
+nothing. On the same spot a console click with the player's back turned opened
+nothing; turned toward her, it opened. Runs without that save passed, because
+Kaneh happened to stand elsewhere. With the turn, 3 of 3 from that save and
+SE05..SE06 10 of 10 with checkpoints. Any heading within 90 degrees of the actor
+counts as facing it.
+
+It also waits while the engine's topic manager still names
 a speaker (+0x68). A scene spoken at the player without a menu holds one until
 its last line, and the engine opens no new conversation until then. Run 48a's
 talk with Martin opened nothing during Savlian's chapel speech.
@@ -546,6 +886,21 @@ came up over his 9.82 s line.
   too, and a step the player takes (`ask`, `button`) puts the harness's own
   delay into it.
 
+### <a id="guarded-run-lines"></a>Guarded `run` lines: `when <condition>: <line>`
+
+A `run` line written `when <condition>: <console line>` runs only while the condition
+holds (same grammar as `until`, ` || ` included); otherwise it is logged as skipped and
+the step goes on. It is for a player choice the case cannot know in advance. Fallout 3's
+G.O.A.T. (CG03): five classmates take five of six desks through "any furniture" packages,
+and the player sits at the one left free. Activating a desk while already seated makes the
+player get up, so each try is its own `run` with a wait between:
+
+```
+run
+when player.GetSitting == 0: 0002B5C8.activate player
+wait 60
+```
+
 ### <a id="failure-snapshot"></a>Failure snapshot
 
 **Code:** `tools/live/fail_snapshot.py`, called from `test_instance.tes4_game`.
@@ -586,9 +941,44 @@ faults as the call returns to a request the harness side already gave up
 (`main thread: task faulted, code C0000005 at TESGameBridge.dll+0x8d0a`, runs
 17b, 17c) and the next request answers with an error; `ready_after_load`
 keeps asking until the game answers. The fault itself is a bridge defect that
-is still open. A bridge that never connects, or any other
+is still open.
+
+The prompt's button is the game id (5 Mojave, 6 Capital Wasteland), and
+`answer_selector` clicks it on each box that opens until `sqv TESGSGameSelect`
+reads that `ChosenGame`, then OK on the rest until 5 s pass with none open. A
+converted game's Start Game Enabled quests can open their own boxes beside the
+prompt: FalloutNV.esm's four pre-order pack quests do (`VPreorder*`, "<Pack>
+items added to inventory."). With one click on whichever box was on top, New
+Vegas runs 4, 8 and 9 put the game id on a pack box and the case's later
+`button 0` on the prompt, and Skyrim's Helgen opening started (`ChosenGame` 0,
+`HasRun` true). A wait before the click did not help (run 9, 4 s). The OK
+clicks after the choice take only one-button boxes (`box_buttons` reads the
+engine's box queue): Fallout 3's own "Boy / Girl" box comes up about 4 s into
+CG00, inside the quiet window, and was answered Boy by the harness, so the
+case's `button 0` found no box. A box with a choice ends the start-up answers. A bridge
+that never connects, or any other
 bridge error before the cases start, leaves a `nostart_*` dump in
 `temp/crash/`.
+
+### <a id="a-movie-is-not-a-hang"></a>A movie is not a hang
+
+Skyrim's `Game.PlayBink` freezes the main thread, Papyrus and the bridge until
+the movie ends (measured in the Oblivion finale run: 58 s wall clock, 0.06 s of
+`GetCurrentRealTime`). New Vegas plays `FNVIntro.bik` and two logo movies from
+`VCG00` at New Game, so the runtime log went quiet for over 60 s, no console
+line was answered, and `wait_results` called the game hung and killed it
+(`temp/crash/hang_1126_101411.txt`: main thread in Address Library id 55488 +
+0x63 = `Game.PlayBink`). Before calling a quiet game hung, `playing_movie`
+now walks only the main thread's stack (`crash_capture.main_thread_rvas`, cdb
+`-pv`, no dump) and keeps waiting while a frame lies in `Game.PlayBink`. The
+run's own `--timeout` still bounds a movie that never ends.
+
+A console line sent while the movie plays (or during a long loading screen) is refused by
+the bridge after its 5 s main-thread wait with `E_LOADING`. In the Oblivion finale the case's
+`run 000C5B42.kill` came right after MQ16 65, whose fragment ends with the outro movie, and
+the case failed on that refusal (mq_final12; also row 538's finale run). `tes4_cases.console`
+now offers an `E_LOADING` line again every second for up to `LOADING_RETRY_SECONDS` (150);
+every other error still fails the line at once.
 
 ### <a id="drafting-a-case"></a>Drafting a case
 
@@ -624,7 +1014,24 @@ Keeper's first hit 3 s after the load) while the harness was still in its menu w
 minute at test pace) before `tgm`. So `god_mode_on` now runs BEFORE the `load` as well, and once more after it
 (either answer leaves it on). Note: a console `DamageAV` lowers health even in god mode; combat damage does not.
 
+<a id="a-line-starts-in-real-time"></a>**A line starts in real time (2026-11-29).** ðŸ›‘ **INCORRECT FIX, TO BE REPLACED (user, 2026-11-30).** It breaks two recorded rules: it SLOWS the test game (the frame step is forced to its minimum on every scripted line), and it puts harness-only code in shipped scripts (the two SendModEvent calls in TES4Polyfill.SayLine do nothing for a player). Left in place only so no more time is spent; the replacement must fix the line start on the conversion side, without touching speed and without harness signalling. Its cost was never measured properly (speed log 23.4x / 22.8x mean over two full runs against a 25x target, no same-night baseline). `TES4Polyfill.SayLine`
+waits 0.4 s for the engine to begin a line before calling it refused. The engine begins a line in real
+time (measured 0.15-0.31 s at 1x: the voice file is read first), while the wait counts game time: at
+`--fast` 0.4 s is eight frames, about 16 ms. A line that was about to play then read as refused, its
+timer came back 0 and the next stage cut it: the Emperor's "You ... I've seen you" was never spoken
+("Let me see your face" logged twice), 2 of 6 section runs on 11-29 and about 5 of 17 new games. No
+Papyrus clock is unpaced (Wait and WaitMenuMode both advance by the paced frame clock, exe 0x9bfc49 /
+0x9bfc61), so the script tells the runtime instead: `TES4LineAsked` before the Say and
+`TES4LineSettled` after the wait. MorrowindRuntime (`HoldPaceForLine`, game_calls_query.cpp) sets the
+frame step to its minimum between the two, at most 0.5 s of real time, and puts the old step back; the
+pace stays at 22-25x overall. In normal play the events do nothing. After: 9 of 9 section runs spoke
+the line.
+
 ## Known limits
 
 - One instance at a time (one pipe, `\\.\pipe\tes_test_bridge`, and one
   desktop name).
+- <a id="outer-timeout-kills-the-game"></a>A shell `timeout` around `questtest`/`mwtest` must outlast the run's own
+  `--timeout` plus the launch (~20 s). Git Bash's `timeout` ends the whole Windows process tree, the game included,
+  and the runner then reports `GAME EXITED` as if the game had crashed. On 2026-12-16 two "exits after the wait
+  autosave" were exactly that; with `--timeout 85` inside `timeout 119` the game ran through every wait.

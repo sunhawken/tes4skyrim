@@ -29,7 +29,12 @@ import struct
 
 from .ambush_near import ambush_template, place_reference
 from .sit_at import sit_at_template
+from .fragments_falloutnv import package_vmad, stash_scene_vmad
+from .conversations_falloutnv import (CONVERSATION_SCENE, HOLD_HERE, conversation_flags, conversation_guard,
+                                      conversation_vmad, count_guard)
 from .greet_hold import hold_vmad
+from .types_falloutnv import FNV_DIALOGUE, dialogue_topic, is_player_conversation, says_to_player, travel_goal, trigger_place
+from .use_weapon_falloutnv import FNV_USE_WEAPON, OBJECT_ID, target_two, use_weapon_inputs
 from .escort_when_near import NPC_NEAR_RADIUS, NPC_WAIT, escort_template
 from .templates import (
     ACQUIRE,
@@ -41,6 +46,7 @@ from .templates import (
     HOLD_POSITION,
     PKDT_TYPE_PACKAGE,
     SANDBOX,
+    SAY,
     SIT,
     SIT_TARGET,
     ACTIVATE,
@@ -58,10 +64,12 @@ from .templates import (
 )
 from ..base.conditions import convert_ctda_list_with_strings
 from ..base.owned_records import DIALOGUE_OPEN_GLOBAL, WELL_KNOWN_PROPERTIES
+from .interrupt_falloutnv import fallout_interrupt
 from .interrupt_morrowind import morrowind_interrupt
 from ..record_types.world_falloutnv import is_fallout_source
+from .object_types import object_type_kind, skyrim_object_type
 from .use_magic import spell_item_inputs
-from .location_morrowind import standing_wander_location
+from .location_morrowind import STAY_PUT, standing_wander_location
 from ..base.text_reader import (get_formid, get_int, get_str, remap_formid,
                           PLAYER_REF_FID, PLAYER_BASE_FID)
 
@@ -109,6 +117,9 @@ T4_USEITEMAT = 8
 T4_AMBUSH = 9
 T4_FLEE = 10
 T4_CASTMAGIC = 11
+
+#: TES4 PLDT.Type "current location"; Skyrim's type 2 is "near package start location" instead.
+T4_CURRENT_LOCATION = 2
 
 # Types whose target is a specific reference we must route through a quest
 # alias when the package is quest-owned (see resolve_target()).
@@ -365,57 +376,10 @@ OBJTYPE_FOOD = 15
 OBJTYPE_CHAIR = 27
 OBJTYPE_BED = 26
 
-# TES4 PTDT type-2 "Object Type" -> TES5 wbObjectTypeEnum.  The TWO ENUMS
-# DIFFER (xEdit wbDefinitionsTES4.pas ~3110 vs wbDefinitionsTES5.pas 2636):
-# TES4 has Apparatus at 2 and Clothing at 5, so every entry after Activators
-# is shifted, and TES4 keeps NPCs/Creatures/Soul Gems as kinds Skyrim folds
-# into "Actors: Any" or has no word for.  A TES4 value copied through as-is
-# lands on the wrong kind — TES4 "Furniture" (12) is TES5 "Ammo".
-TES4_TO_TES5_OBJECT_TYPE = {
-    0: 0,    # None
-    1: 1,    # Activators
-    2: 0,    # Apparatus            -> (no TES5 kind)
-    3: 2,    # Armor
-    4: 3,    # Books
-    5: 17,   # Clothing             -> All: Wearable (Skyrim clothes are ARMO)
-    6: 4,    # Containers
-    7: 5,    # Doors
-    8: 6,    # Ingredients
-    9: 7,    # Lights
-    10: 8,   # Miscellaneous
-    11: 9,   # Flora
-    12: 10,  # Furniture
-    13: 11,  # Weapons: Any
-    14: 12,  # Ammo
-    15: 25,  # NPCs                 -> Actors: Any
-    16: 25,  # Creatures            -> Actors: Any
-    17: 0,   # Soul Gems            -> (no TES5 kind)
-    18: 13,  # Keys
-    19: 14,  # Alchemy
-    20: 15,  # Food
-    21: 16,  # All: Combat Wearable
-    22: 17,  # All: Wearable
-    23: 18,  # Weapons: None
-    24: 19,  # Weapons: Melee
-    25: 20,  # Weapons: Ranged
-    26: 21,  # Spells: Any
-    27: 22,  # Spells: Range Target
-    28: 23,  # Spells: Range Touch
-    29: 24,  # Spells: Range Self
-    30: 21, 31: 21, 32: 21, 33: 21, 34: 21, 35: 21,   # Spells: School X -> Any
-}
-# The TES4 object types an actor can pick UP (Find -> Acquire), sit ON, or
-# hunt/seek — the type-2 twin of ITEM_SIGS / FURNITURE_SIGS / ACTOR_SIGS.
-TES4_OBJTYPE_ITEMS = frozenset({3, 4, 5, 8, 9, 10, 13, 14, 17, 18, 19, 20,
-                                21, 22, 23, 24, 25})
-TES4_OBJTYPE_FURNITURE = frozenset({12})
-TES4_OBJTYPE_ACTORS = frozenset({15, 16})
-
-
 def object_criteria_kind(t_type: int, value: int, sig: str = '') -> str:
     """'actor' / 'item' / 'furniture' / '' for a PTDT criteria: a type-1
     Object ID (judged by its base's signature) or a type-2 Object Type
-    (judged by the TES4 enum)."""
+    (judged by the source game's enum)."""
     if t_type == 1:
         if sig in ACTOR_SIGS:
             return 'actor'
@@ -425,12 +389,7 @@ def object_criteria_kind(t_type: int, value: int, sig: str = '') -> str:
             return 'furniture'
         return ''
     if t_type == 2:
-        if value in TES4_OBJTYPE_ACTORS:
-            return 'actor'
-        if value in TES4_OBJTYPE_ITEMS:
-            return 'item'
-        if value in TES4_OBJTYPE_FURNITURE:
-            return 'furniture'
+        return object_type_kind(value)
     return ''
 
 
@@ -458,16 +417,17 @@ def build_object_type_target(obj_type: int) -> bytes:
 
 
 def build_location(loc_type: int, value: int, radius: int) -> bytes:
-    """TES4 PLDT -> TES5 PLDT.  Location types 0..5 are the same enum in both
-    games, and vanilla Skyrim uses every one we lean on (type 1 'in cell'
-    appears 448x), so this is a copy, not an approximation.  Type 5's payload
+    """TES4 PLDT -> TES5 PLDT.  Location types 0..5 share numbers in both
+    games and vanilla Skyrim uses each (type 1 'in cell' appears 448x), so
+    this copies; type 2 differs in meaning (resolve_location holds a radius-0
+    'current location' with near self).  Type 5's payload
     is an object-TYPE enum, and THAT enum differs between the games (see
-    TES4_TO_TES5_OBJECT_TYPE), so it is translated; the caller passes the raw
+    object_types), so it is translated; the caller passes the raw
     TES4 value."""
     if loc_type < 0 or loc_type > 5:
         return _null_location()
     if loc_type == 5:
-        value = TES4_TO_TES5_OBJECT_TYPE.get(int(value), 0)
+        value = skyrim_object_type(value)
     return struct.pack('<iIi', loc_type, value & 0xFFFFFFFF, radius)
 
 
@@ -493,9 +453,7 @@ def build_target(t_type: int, target: int) -> bytes:
     if t_type < 0 or t_type > 2:
         return _null_target()
     if t_type == 2:
-        # An object TYPE, not a FormID: the TES4 enum value, translated (the
-        # caller passes the raw TES4 value — see resolve_target).
-        target = TES4_TO_TES5_OBJECT_TYPE.get(int(target), 0)
+        target = skyrim_object_type(target)
     return struct.pack('<iIi', t_type, target & 0xFFFFFFFF, 0)
 
 
@@ -689,6 +647,10 @@ class PackContext:
         # hunt_chain_targets + writer.derive_formid).
         self.hunt_chains = {}
         self.done_latches = {}
+        #: Low-24 PACK FormIDs written Must Complete (evp_window.held_picks).
+        self.held_picks = set()
+        self.gate_props = {}
+        self.xref = None
         self.script_vars = script_vars or {}
         # Converted FormID of the GREETING topic (TES4 DIAL 0x000000C8).  A
         # ForceGreet package opens THIS -- Oblivion's force-greet raised the
@@ -813,6 +775,10 @@ class PackContext:
         """The quest whose GREETING the force-greet opens, else None."""
         return self.plan.greet_quest(pack_fid, edid, gated) if self.plan else gated or None
 
+    def greet_pooled(self, pack_fid: int, quest: int) -> bool:
+        """Does the force-greet open the GREETING pool (Hello) rather than `quest`'s own topic?"""
+        return bool(self.plan) and self.plan.greet_pooled(pack_fid, quest)
+
     def starts_disabled(self, ref_fid: int) -> bool:
         """Does the placed reference start the game disabled?"""
         return bool(self.plan) and ref_fid & 0x00FFFFFF in self.plan.starts_disabled
@@ -861,7 +827,10 @@ def resolve_target(rec: dict, ctx: PackContext, pack_fid: int) -> bytes:
 
 
 def resolve_location(rec: dict, ctx: PackContext, pack_fid: int) -> bytes:
-    """The TES5 PLDT for a package's TES4 location."""
+    """The TES5 PLDT for a package's TES4 location.
+
+    See: docs/commentary/tes5_import_package.md#current-location-radius-0-is-near-self
+    """
     standing = standing_wander_location(rec)
     if standing:
         return standing
@@ -877,7 +846,8 @@ def resolve_location(rec: dict, ctx: PackContext, pack_fid: int) -> bytes:
         return ctx.search_ground(pack_fid, radius=get_int(rec, 'PLDT.Radius'))
     value = get_formid(rec, 'PLDT.Location')
     radius = get_int(rec, 'PLDT.Radius', 0)
-
+    if loc_type == T4_CURRENT_LOCATION and not radius:
+        return STAY_PUT
     if loc_type == 4 and value:
         # "Near any object of this BASE".  When the plugin places exactly one,
         # that IS the reference: say so as a type-0 location, the form
@@ -1039,11 +1009,22 @@ def _sit_in(p: _Pick, seat: int) -> Inputs:
     See: docs/commentary/tes5_import_package.md#sit-in-a-seat-in-another-cell
     """
     alias = p.ctx.alias_for(p.pack_fid, seat)
+    if alias is None:
+        return sit_inputs(seat)
+    return _sit_inputs(build_alias_location(alias, SEAT_SEARCH_RADIUS), build_alias_target(alias))
+
+
+def sit_inputs(seat: int) -> Inputs:
+    """Sit in the placed furniture reference `seat`, searched for round it."""
+    return _sit_inputs(build_location(0, seat, SEAT_SEARCH_RADIUS), build_target(0, seat))
+
+
+def _sit_inputs(location: bytes, target: bytes) -> Inputs:
+    """Sit (or the TES4SitAt root) at `location` in the seat `target`."""
     i = Inputs(sit_at_template() or SIT)
-    i.set('location', build_alias_location(alias, SEAT_SEARCH_RADIUS) if alias is not None
-          else build_location(0, seat, SEAT_SEARCH_RADIUS))
+    i.set('location', location)
     for slot in ('chair_target', 'seat') if 'seat' in i.t.slots else ('chair_target',):
-        i.set(slot, build_alias_target(alias) if alias is not None else build_target(0, seat))
+        i.set(slot, target)
     return i
 
 
@@ -1053,7 +1034,7 @@ def _pick_travel(p: _Pick) -> Inputs:
     if seat:
         return _sit_in(p, seat)
     i = Inputs(TRAVEL)
-    i.set('location', p.loc)
+    i.set('location', travel_goal(p.loc))
     if p.use_horse:
         i.set('ride_horse', 1)
     return i
@@ -1121,8 +1102,13 @@ def _pick_follow(p: _Pick) -> Inputs:
     arrives = _follow_destination_reachable(p)
     if arrives and p.use_horse:
         return _pick_escort(p)
-    i = Inputs(FOLLOW_TO if arrives else FOLLOW)
+    across = None if arrives else _follow_across(p.tgt)
+    i = Inputs(FOLLOW_TO if arrives else across[0] if across else FOLLOW)
     i.set('target', p.tgt)
+    if across:
+        i.set('location', across[1])
+        i.set('radius', FOLLOW_ACROSS_RADIUS)
+        i.set('place_ref', place_reference(across[1]))
     keep_within(i, float(get_int(p.rec, 'PTDT.Count', 0) or 0))
     i.set('accompany', 1 if get_int(p.rec, 'PKDT.Type', -1) == T4_ACCOMPANY
           else 0)
@@ -1131,6 +1117,25 @@ def _pick_follow(p: _Pick) -> Inputs:
     elif p.use_horse:
         i.set('ride_horse', 1)
     return i
+
+
+#: Within this of its leader a follower follows; farther (another cell) it travels to the leader.
+FOLLOW_ACROSS_RADIUS = 2048.0
+
+#: PTDA target types a location can name, as PLDT types: a specific reference, a reference alias.
+_TARGET_PLACES = {0: 0, 4: 8}
+
+
+def _follow_across(target: bytes):
+    """(TES4AmbushNear, location of the leader) for a Follow of one actor; None when not installed or no single ref.
+    See: docs/commentary/tes5_import_package.md#a-follower-left-in-another-cell-travels
+    """
+    root = ambush_template()
+    t_type, value, _count = struct.unpack('<iIi', target[:12])
+    l_type = _TARGET_PLACES.get(t_type)
+    if root is None or l_type is None or not value:
+        return None
+    return root, _location(l_type, value, int(FOLLOW_ACROSS_RADIUS))
 
 
 def _pick_escort(p: _Pick) -> Inputs:
@@ -1153,19 +1158,23 @@ def _pick_flee(p: _Pick) -> Inputs:
     return i
 
 
-def force_greet_inputs(topic, radius: float = 0) -> Inputs:
-    """A ForceGreet on the player opening `topic`, anchored on the player at `radius`.
+def force_greet_inputs(topic, radius: float = 0, anywhere: bool = False) -> Inputs:
+    """A ForceGreet on the player opening `topic`, anchored on the player at `radius`; `anywhere`: the
+    player is sought wherever they are, not only near the package start.
 
     `topic` is a DIAL FormID or a (PDTO type, value) pair.  The forcegreet
     distance MUST be a type-0 location on ref 0x14: a type-2/type-3 location
     is not relative to the player, so the actor walks to a world spot instead
     of talking.
+    See: docs/commentary/tes5_import_package.md#find-the-player-anywhere
     """
     i = Inputs(FORCE_GREET)
     i.set('target', _target(0, PLAYER_FID, 0))
     i.set('topic', topic)
     if radius > 0:
         i.set('forcegreet_distance', _location(0, PLAYER_FID, int(radius)))
+    if anywhere:
+        i.set('trigger_location', _location(2, 0, int(NPC_NEAR_RADIUS)))
     return i
 
 
@@ -1177,11 +1186,10 @@ def _pldt_radius_f(rec: dict) -> float:
 def _pick_ambush(p: _Pick) -> Inputs:
     """Ambush: ForceGreet the player, approach an actor, else hold position.
 
-    TES4 Ambush means "wait for the target to come near, then act on it" --
-    Oblivion uses it for scripted approaches as well as literal ambushes.
-    An actor is approached to PTDT.Count, the authored talking distance;
-    with a location the actor waits there until the target is within
-    PLDT.Radius (TES4AmbushNear).
+    TES4 Ambush: wait for the target to come near, then act on it. An actor
+    is approached to PTDT.Count; with a location the actor waits there until
+    the target is within PLDT.Radius (TES4AmbushNear). A player ambush waits
+    at its place and greets once the player is inside it.
     See: docs/commentary/tes5_import_package.md#ambush-at-a-place
     """
     if not _has_target(p.rec):
@@ -1190,7 +1198,11 @@ def _pick_ambush(p: _Pick) -> Inputs:
         return i
     radius = _pldt_radius_f(p.rec)
     if _targets_player(p.rec):
-        return force_greet_inputs(p.greet_topic or 0, radius)
+        i = force_greet_inputs(p.greet_topic or 0, radius)
+        if _has_location(p.rec) and radius:
+            i.set('wait_location', p.loc)
+            i.set('trigger_location', p.loc)
+        return i
     reach = float(get_int(p.rec, 'PTDT.Count', 0) or 0) or radius
     at_place = ambush_template() if _has_location(p.rec) and (radius or reach) else None
     i = Inputs(at_place or FOLLOW)
@@ -1330,10 +1342,7 @@ def _pick_find(p: _Pick) -> Inputs:
     See: docs/commentary/tes5_import_package.md#find-the-player-anywhere
     """
     if _targets_player(p.rec):
-        i = force_greet_inputs(p.greet_topic or 0, _pldt_radius_f(p.rec))
-        if not _has_location(p.rec):
-            i.set('trigger_location', _location(2, 0, int(NPC_NEAR_RADIUS)))
-        return i
+        return force_greet_inputs(p.greet_topic or 0, _pldt_radius_f(p.rec), not _has_location(p.rec))
     if _operate_target(p.rec, p.ctx):
         i = Inputs(ACTIVATE)
         i.set('target', p.tgt)
@@ -1357,6 +1366,50 @@ def _pick_find(p: _Pick) -> Inputs:
                     allow_idle_markers=1)
 
 
+def _pick_dialogue(p: _Pick) -> Inputs:
+    """FO3/FNV Dialogue: a conversation with the player is a ForceGreet waiting at the package location (one at a
+    placed reference triggers only near it); one a scene plays holds its speaker; any other Says its topic to its
+    target (to the player, within its distance).
+
+    See: docs/commentary/tes5_import_package.md#fallout-dialogue-packages
+    """
+    if is_player_conversation(p.rec):
+        reach = get_int(p.rec, 'PTDT.Count', 0)
+        i = force_greet_inputs(dialogue_topic(p.rec), reach)
+        i.set('wait_location', p.loc)
+        ltype, place, radius = struct.unpack('<iIi', p.loc)
+        trigger = trigger_place(p.rec)
+        if trigger:
+            i.set('trigger_location', _location(0, *trigger))
+        elif get_int(p.rec, 'PLDT.Type', -1) == 0 and place and radius + reach > 0:
+            i.set('trigger_location', _location(ltype, place, radius + reach))
+        return i
+    if p.pack_fid in CONVERSATION_SCENE:
+        i = Inputs(HOLD_POSITION)
+        i.set('location', HOLD_HERE)
+        return i
+    i = Inputs(SAY)
+    i.set('topic', dialogue_topic(p.rec) or (1, struct.unpack('<I', b'HELO')[0]))
+    i.set('target', p.tgt)
+    if says_to_player(p.rec):
+        i.set('location', _location(0, PLAYER_FID, get_int(p.rec, 'PTDT.Count', 0)))
+    elif p.rec.get('PLDT.Type'):
+        i.set('location', p.loc)
+    return i
+
+
+def _pick_use_weapon(p: _Pick) -> Inputs:
+    """FO3/FNV Use Weapon: Skyrim's UseWeapon, the creature one when only creatures run it.
+
+    See: docs/commentary/tes5_import_package.md#fallout-use-weapon
+    """
+    runners = p.ctx.pack_runner_refs.get(p.pack_fid & 0x00FFFFFF) or ()
+    creature = bool(runners) and all(p.ctx.base_sig_of(ref) == 'CREA' for ref in runners)
+    weapon = get_formid(p.rec, 'PTDT.Target') if get_int(p.rec, "PTDT.Type", -1) == OBJECT_ID else 0
+    return use_weapon_inputs(p.rec, p.loc, resolve_target(target_two(p.rec), p.ctx, p.pack_fid), Inputs, creature,
+                             weapon)
+
+
 #: TES4 PKDT.Type -> the handler that builds that template's inputs.
 _PICK_BY_TYPE = {
     T4_TRAVEL: _pick_travel,
@@ -1371,6 +1424,8 @@ _PICK_BY_TYPE = {
     T4_CASTMAGIC: _pick_cast,
     T4_USEITEMAT: _pick_use_item,
     T4_FIND: _pick_find,
+    FNV_DIALOGUE: _pick_dialogue,
+    FNV_USE_WEAPON: _pick_use_weapon,
 }
 
 
@@ -1399,27 +1454,26 @@ def _choose(rec: dict, ctx: PackContext, pack_fid: int) -> Inputs:
 # ---------------------------------------------------------------------------
 
 def latches_when_done(rec: dict, ctx: PackContext) -> bool:
-    """True for a quest-gated Once Per Day package that is not a force greet.
+    """True for a quest-gated Once Per Day package, force greets included.
 
     See: docs/commentary/tes5_import_package.md#once-per-day-completion-latch
     """
-    if not get_int(rec, 'PKDT.Flags') & T4_ONCE_PER_DAY or ctx.quest_of(get_formid(rec, 'FormID')) is None:
-        return False
-    return not forces_greet(rec)
+    return bool(get_int(rec, 'PKDT.Flags') & T4_ONCE_PER_DAY) and ctx.quest_of(get_formid(rec, 'FormID')) is not None
 
 
 def forces_greet(rec: dict) -> bool:
-    """An Ambush or Find aimed at the player: Oblivion's scripted walk-up that opens a conversation."""
-    return get_int(rec, 'PKDT.Type', -1) in (T4_AMBUSH, T4_FIND) and _targets_player(rec)
+    """An Ambush or Find at the player, or a FO3/FNV Dialogue with the player: a walk-up that talks."""
+    return (get_int(rec, 'PKDT.Type', -1) in (T4_AMBUSH, T4_FIND) and _targets_player(rec)) or is_player_conversation(rec)
 
 
 def convert_PACK(rec: dict, ctx: PackContext = None) -> bytes:
     """TES4 PACK -> TES5 PACK (a Type-18 template instance).
 
-    TES5 subrecord order:
-        EDID PKDT PSDT CTDA* QNAM PKCU
-        <Package Data: ANAM/CNAM/PLDT/PTDA ...  UNAM* XNAM>
-        POBA INAM PDTO   POEA INAM PDTO   POCA INAM PDTO
+    A scripted one-shot (a force greet, operating a switch) takes vanilla's
+    speed and interrupts (MS05InductionForcegreet, CWEscapeCitySceneActivateDoor),
+    keeping the source's Must Complete / Once Per Day; a scene-played FO3/FNV
+    conversation drops Must Complete. Order: EDID VMAD PKDT PSDT CTDA* QNAM
+    PKCU <inputs> UNAM* XNAM POBA/POEA/POCA.
     """
     ctx = ctx or PackContext()
     pack_fid = get_formid(rec, 'FormID')
@@ -1430,56 +1484,73 @@ def convert_PACK(rec: dict, ctx: PackContext = None) -> bytes:
         subs += pack_string_subrecord('EDID', edid)
     done_vmad, done_gate = ctx.done_latches.get(pack_fid, (b'', b''))
     is_forcegreet = forces_greet(rec)
-    subs += done_vmad or (hold_vmad() if is_forcegreet else b'')
+    subs += (conversation_vmad(pack_fid) or package_vmad(rec, ctx.xref, ctx.gate_props.get(pack_fid), is_forcegreet)
+             or done_vmad or (hold_vmad() if is_forcegreet else b''))
+    stash_scene_vmad(rec, pack_fid, ctx.xref)
 
     ptype = get_int(rec, 'PKDT.Type', -1)
     hostile = not (is_forcegreet or _approaches_ref(rec, ptype))
     flags, speed = convert_flags(get_int(rec, 'PKDT.Flags'), ptype, hostile,
                                  quest_gated=ctx.quest_of(pack_fid) is not None or bool(done_gate))
-    # A scripted one-shot (force-greet, or "go operate that switch") must run
-    # at vanilla's pace and with vanilla's interrupt authorisation, or the actor
-    # dawdles / can never break off to do the thing.  Both were measured from
-    # real instances: MS05InductionForcegreet and CWEscapeCitySceneActivateDoor.
+    flags = _held_pick(pack_fid, conversation_flags(pack_fid, flags, T5_MUST_COMPLETE), ctx)
     is_activate = _operate_target(rec, ctx)
     if is_forcegreet:
-        subs += pack_subrecord('PKDT', build_pkdt(_forcegreet_flags(rec, flags, bool(done_gate)),
-                                                  SPEED_RUN,
-                                                  FORCEGREET_INTERRUPT))
+        flags, speed, interrupt = _forcegreet_flags(rec, flags, bool(done_gate)), SPEED_RUN, FORCEGREET_INTERRUPT
     elif is_activate:
-        # Keep the TES4 flags (Must Complete / Once Per Day are real), but take
-        # vanilla's speed and interrupts.
-        subs += pack_subrecord('PKDT', build_pkdt(flags, SPEED_RUN,
-                                                  interrupt=0xFFFF))
+        speed, interrupt = SPEED_RUN, 0xFFFF
     else:
-        subs += pack_subrecord('PKDT', build_pkdt(
-            flags, speed, morrowind_interrupt(rec, DEFAULT_INTERRUPT)))
+        interrupt = morrowind_interrupt(rec, DEFAULT_INTERRUPT)
+    subs += pack_subrecord('PKDT', build_pkdt(flags, speed, fallout_interrupt(rec, interrupt)))
     subs += pack_subrecord('PSDT', build_psdt(rec))
 
     inputs = _choose(rec, ctx, pack_fid)
     t = inputs.t
-    subs += dialogue_gate(t) + done_gate + _source_conditions(rec, ctx)
+    subs += dialogue_gate(t) + done_gate + _source_conditions(rec, ctx) + _conversation_guards(pack_fid, ctx)
 
     owner = ctx.quest_of(pack_fid)
     if owner:
         subs += pack_formid_subrecord('QNAM', owner)
 
-    # PKCU: DataInputCount u32, PackageTemplate formid, VersionCounter u32.
-    # The template lives in Skyrim.esm (master index 0) so it is written
-    # unremapped.
     subs += pack_subrecord('PKCU', struct.pack('<III', len(t.inputs),
                                                t.formid, t.version))
     subs += inputs.emit()
     subs += package_markers()
 
     if inputs.t is FORCE_GREET:
-        _FORCEGREET_PENDING[pack_fid] = ctx.greet_quest(pack_fid, get_str(rec, 'EditorID'), _condition_quest(rec))
+        _queue_force_greet(pack_fid, rec, ctx)
 
     return pack_record('PACK', pack_fid, get_int(rec, 'RecordFlags'), subs)
 
 
-# pack fid -> owning quest fid, for packages whose ForceGreet Topic input still
-# holds the 0 placeholder. Drained by patch_forcegreet_topics.
+def _held_pick(pack_fid: int, flags: int, ctx: PackContext) -> int:
+    """`flags`, Must Complete when an evp picks the package just before its block flips what it tests.
+
+    See: docs/commentary/script_convert.md#evp-picks-before-the-script-goes-on
+    """
+    return flags | T5_MUST_COMPLETE if pack_fid & 0xFFFFFF in ctx.held_picks else flags
+
+
+def _conversation_guards(pack_fid: int, ctx: PackContext) -> bytes:
+    """A scene-played conversation's no-replay gates: its last stage not yet done, its counter below its end.
+
+    See: docs/commentary/tes5_import_dialogue.md#fallout-conversation-scenes
+    """
+    return conversation_guard(pack_fid) + _source_conditions(count_guard(pack_fid) or {}, ctx)
+
+
+#: Pack fid -> owning quest fid while its ForceGreet Topic input holds the 0 placeholder (patch_forcegreet_topics).
 _FORCEGREET_PENDING: dict = {}
+
+#: Pending force greets that open the GREETING pool (Hello) rather than their quest's own topic.
+_FORCEGREET_POOLED: set = set()
+
+
+def _queue_force_greet(pack_fid: int, rec: dict, ctx) -> None:
+    """Note the quest whose GREETING force-greet `pack_fid` opens, and whether it opens the pool instead."""
+    quest = ctx.greet_quest(pack_fid, get_str(rec, 'EditorID'), _condition_quest(rec))
+    _FORCEGREET_PENDING[pack_fid] = quest
+    if ctx.greet_pooled(pack_fid, quest):
+        _FORCEGREET_POOLED.add(pack_fid)
 
 
 # --- Hunt = Find at an actor BASE with several placements ------------------
@@ -1673,35 +1744,26 @@ _FORCEGREET_TOPIC_SLOT = 0
 
 
 def patch_forcegreet_topics(writer) -> int:
-    """Bind each ForceGreet package's Topic input to its quest's GREETING.
+    """Bind each ForceGreet package's Topic input (first PDTO) to its quest's GREETING, else the Hello subtype.
 
-    Skyrim opens a forced conversation by naming a DIAL in the package's Topic
-    data input (PDTO). Those topics are built per quest in Phase 5, after PACK
-    is written, so conversion leaves a 0 placeholder and this fills it in.
+    Those topics are built per quest in Phase 5, after PACK is written, so conversion leaves a 0 placeholder.
+    A greeting no quest decides opens Hello, which holds every quest's GREETING lines (Oblivion's pool).
+    Imports here break the dialogue -> packages import cycle.
+    See: docs/commentary/tes5_import_package.md#find-the-player-anywhere
     """
     from ..dialogue.converter import GREET_TOPIC_BY_QUEST
-    if not _FORCEGREET_PENDING or not GREET_TOPIC_BY_QUEST:
-        return 0
+    from ..dialogue.follow_ups_falloutnv import lead_topic_for
+    from ..dialogue.force_greets import HELLO
     records = writer._top_groups.get('PACK') or []
     patched = 0
     for i, blob in enumerate(records):
-        if len(blob) < 24:
+        fid = struct.unpack_from('<I', blob, 12)[0] if len(blob) >= 24 else 0
+        at = blob.find(b'PDTO', 24) if fid in _FORCEGREET_PENDING else -1
+        if at < 0 or struct.unpack_from('<I', blob, at + 10)[0] != 0:
             continue
-        fid = struct.unpack_from('<I', blob, 12)[0]
-        quest = _FORCEGREET_PENDING.get(fid)
-        if quest is None:
-            continue
-        topic = GREET_TOPIC_BY_QUEST.get(quest)
-        if not topic:
-            continue
-        # First PDTO in the data-input block: 6-byte header then (type, fid).
-        at = blob.find(b'PDTO', 24)
-        if at < 0:
-            continue
-        off = at + 6
-        if struct.unpack_from('<I', blob, off + 4)[0] != 0:
-            continue          # already bound
-        records[i] = (blob[:off + 4] + struct.pack('<I', topic)
-                      + blob[off + 8:])
+        quest = _FORCEGREET_PENDING[fid]
+        own = 0 if fid in _FORCEGREET_POOLED else GREET_TOPIC_BY_QUEST.get(quest)
+        topic = (lead_topic_for(fid, quest) or own) if quest else 0
+        records[i] = blob[:at + 6] + struct.pack('<2I', *((0, topic) if topic else HELLO)) + blob[at + 14:]
         patched += 1
     return patched

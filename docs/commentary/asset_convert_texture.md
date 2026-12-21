@@ -1,6 +1,6 @@
 # asset_convert/texture/parallax.py — textures, shaders and parallax
 
-**Code:** `asset_convert/texture/parallax.py`, `asset_convert/texture/luminance_textures.py`, `asset_convert/texture/spec_mask.py`, `asset_convert/texture/texture_prune.py`, `asset_convert/texture/landscape_normals.py`
+**Code:** `asset_convert/texture/parallax.py`, `asset_convert/texture/uncompressed_textures.py`, `asset_convert/texture/spec_mask.py`, `asset_convert/texture/texture_prune.py`, `asset_convert/texture/landscape_normals.py`
 
 ## Contents
 
@@ -15,6 +15,7 @@
 - [Loose .tga/.bmp textures are transcoded, not just copied](#loose-tgabmp-textures)
 - [The blacklist prune](#the-blacklist-prune)
 - [Texture repairs write in place, never by rename](#texture-repairs-write-in-place)
+- [Uncompressed formats Skyrim cannot read become BGRA](#uncompressed-dds-formats)
 - [Morroblivion texture substitution](#morroblivion-texture-substitution)
   - [Pairing meshes through their records](#pairing-meshes-through-records)
   - [Comparing shapes across the pair](#comparing-shapes-across-the-pair)
@@ -508,10 +509,11 @@ exactly halved (170 KB → 85 KB).
 
 #### The gate: a shape that BLENDS with the alpha vetoes the strip
 
-`strip_diffuse_alpha` runs after the texture copy (same reason as the
-landscape-normal fix) and keys on the presence of `<name>_p.dds` beside
-`<name>.dds` — the mesh stage already decided that texture carried height, so
-no plumbing is needed and a non-parallax build is a no-op by construction.
+The strip (`_strip_alpha` in `texture_repair.py`) runs as each texture is
+written, after its other repairs, and keys on the presence of `<name>_p.dds`
+beside `<name>.dds`, in the same write or already in the output. The mesh stage
+already decided that texture carried height, so no plumbing is needed and a
+non-parallax build is a no-op by construction.
 
 But a texture-level classification is not the whole answer. If some *other*
 shape reads that diffuse's alpha as opacity, that is evidence the channel is
@@ -652,8 +654,8 @@ Each 16-byte block is hand-packed: an 8-byte constant-alpha block followed by a
 4-byte color block whose c0 == c1 (RGB565 for (128,128,255) is R=16, G=32,
 B=31) and whose 32-bit index word is 0, so every texel resolves to c0.
 
-It must run AFTER `normalize_specular_alpha`, which would otherwise count this
-constant-alpha stand-in as one more file it fixed.
+It is written after the texture repairs, which would otherwise count this
+constant-alpha stand-in as one more file they fixed.
 
 ## Dependents borrow a master's textures
 <a id="dependents-borrow-a-masters-textures"></a>
@@ -787,6 +789,21 @@ and those records named `meshes\Nehrim\x.nif` while the copy wrote
 `meshes\nehrim\nehrim\x.nif`, so the meshes did not draw (the intro gear
 `ZahnradGrobLoch01.nif`) and their OBND fell back to the type default. Textures
 authored under `Textures\Nehrim\` (578 files) broke the same way.
+
+### <a id="already-skyrim-meshes"></a>An already-Skyrim mesh still takes the namespace
+
+**Code:** `_copy_skyrim_nif`, `_namespace_textures` in `asset_convert/nif/nif_converter.py`
+
+A source mesh already in Skyrim's format (20.2.0.7, user version 12, BS 83) is
+not converted, but its textures are copied under the namespace like every
+other texture. Copying the mesh byte for byte left its paths un-namespaced, so
+it named a file nothing ships: purple. The New Vegas install carries 9 such
+meshes, all DynDOLOD resources (`landscape\nv_rocks\nvn_rockcanyon{01-06,08-10}_lod.nif`,
+naming `textures\dyndolod\nv_rockformations_01lod_d.dds`); FalloutNV holds no
+other already-Skyrim mesh. Their LOD rocks rendered purple at a distance
+(ref `10A7EF`, `nvn_rockcanyon08.nif`) and textured up close. The mesh is now
+parsed and only its texture slots rewritten (`rewrite_tex_path`); one that
+names no texture is still copied as-is.
 
 ### A master is resolved by `record_dir`, never by joining its name
 <a id="master-resolved-by-record-dir"></a>
@@ -951,7 +968,7 @@ own case and with backslashes:
 and the ARTO, PROJ and EXPL that name them),
 `npc_face_mapper.load_race_skin_tones` (a race's body texture and head `.egt`,
 for its [skin color](asset_convert_facegen.md#where-color-actually-lives)), and
-`creature_races._pile_mesh_bounds` (a [death pile's](asset_convert_creature.md#pile-acti-record-fields)
+`creature_dissolve.pile_mesh_bounds` (a [death pile's](asset_convert_creature.md#pile-acti-record-fields)
 converted mesh under `Actors\tes4\oblivion\ghost`).
 
 ## Converted asset paths are plain ASCII
@@ -1030,9 +1047,6 @@ named by any mesh:
 | rule | files | MB | false positives |
 |---|---|---|---|
 | `faces` | 11,068 | 496.6 | 0 |
-| `menus` | 6,701 | 400.0 | 0 |
-| `menus80` | 3,669 | 177.8 | 0 |
-| `menus50` | 3,787 | 52.9 | 0 |
 | `landscapelod` | 264 | 213.1 | 0 |
 | `distantlod` | 0 | 0.0 | 0 |
 | non-`.dds`/`.tga` | 150 | 1,120.3 | 0 |
@@ -1042,9 +1056,15 @@ held only because mesh conversion stripped the `lowres` segment from every
 path; `_far` meshes now name `lowres` textures that have no full-res twin, so
 the tree ships. See [lowres textures](asset_convert_shader.md#lowres-textures).
 
+`menus`, `menus80` and `menus50` were once on this list as "Oblivion UI
+atlases". Their 0 false positives counted only mesh references: book text
+names `img://textures/<ns>/menus/book/...` (`equipment.py`, Nehrim has 124
+book pictures there), so the trees ship.
+
 `faces/` is FaceGen output keyed `<formid>_0.dds`, which Skyrim regenerates
 from NPC records; `landscapelod/` is superseded by our own bake into
-`AutoConvertLOD`; the `menus*` trees are Oblivion UI atlases.
+`AutoConvertLOD`. Excluded files are deleted with the packed loose copies
+([archive-only output](asset_convert_bsa.md#archive-only-output)).
 
 The extension rule exists because mods ship build junk under `textures/`: one
 nests an entire Oblivion `Data` folder (`.bsa`, `.esp`, `dlclist.txt` --
@@ -1114,10 +1134,22 @@ codec. The only gap was the header: `dds_header` writes one side into both
 dimensions, and 44 of these textures are non-square, so the width word is
 patched after the fact rather than duplicating the 128-byte layout.
 
+### Sides are resampled up to a multiple of 4
+
+Skyrim's D3D11 renderer refuses a DXT1/DXT5 texture whose top level is not a
+whole number of 4x4 blocks on each side (`E_INVALIDARG`; Engine Fixes logs
+"texture load failed unexpectedly" with an empty path, and the surface renders
+black). Oblivion's D3D9 took such files. Redguard's bank images have arbitrary
+sizes (`catacomb\5_0` is 219x96): the 2026-12-14 Redguard build shipped 428 of
+them, 32 failing on entering `RGCATACOMB`. So `encode_dds` resamples the image
+up to the next multiple of 4 before encoding; meshes address it with
+normalized UVs, so the mapping is unchanged. Lower mips may be any size, which
+D3D11 accepts, and are still padded to whole blocks.
+
 <a id="texture-repairs-write-in-place"></a>
 ## Texture repairs write in place, never by rename
 
-**Code:** `convert_file` in `asset_convert/texture/luminance_textures.py`, `strip_diffuse_alpha` in `asset_convert/texture/parallax.py`
+**Code:** `copy_repaired` in `asset_convert/texture/texture_repair.py`, `write_output` in `asset_convert/sources/output_files.py`
 
 User report (2026-09-24): `lights\uppersilverplatecandles01.nif` and many other
 candles glowed red again. The L8 glow-map fix
@@ -1125,8 +1157,8 @@ candles glowed red again. The L8 glow-map fix
 was still in place, and `output/` held a correct grey BGRA `candle_g.dds`.
 The game did not read that file.
 
-The deployed game copy is a **hard link** into `output/`. A rebuild runs
-`_copy_tree` (`shutil.copy2`), which writes the L8 original INTO the existing
+The deployed game copy is a **hard link** into `output/`. A rebuild ran
+`_copy_tree` (`shutil.copy2`), which wrote the L8 original INTO the existing
 file, so every link receives it. The repair then wrote a temp file and
 `os.replace`d it over the path. The rename gives `output/` a new file and cuts
 the link, so the deployed copy keeps the L8 bytes the copy just gave it.
@@ -1135,11 +1167,61 @@ Measured over `output/Oblivion.esm/textures`: 20,436 files had link count 2 and
 count. `landscape_normals` already wrote with `open(path, 'wb')` and its
 normals stayed linked.
 
-Rule: a pass that repairs a file already in `output/` overwrites that file's
-bytes (`open(path, 'wb')`). It never renames a new file over it. Both passes
-read the whole file into memory first, so the in-place write is safe. A
+Rule: a texture already in `output/` is overwritten in place
+(`open(path, 'wb')`), never replaced by renaming a new file over it. Each
+texture is read once, repaired in memory and written once, so the in-place
+write is safe. A
 deployment cut off by the old behavior has to be re-linked once. Guarded by
 `test_hard_linked_copy_receives_the_fix`.
+
+<a id="uncompressed-dds-formats"></a>
+## Uncompressed formats Skyrim cannot read become BGRA
+
+**Code:** `repair_bytes` in `asset_convert/texture/uncompressed_textures.py`, called by `texture_repair.repair_dds`
+
+User report (2026-12-13): Engine Fixes logged "a total of 27 textures failed to
+load" on exit. Its log named Chorrol roofs, wood posts, hinges and barrels.
+Twenty-one were `_n` normal maps rejected as "unsupported format", and
+`architecture\chorrol\doorwooden02.dds` was rejected as "invalid DDS file".
+The headless instance reproduced 23 failures in one Chorrol cell.
+
+Cause: the source view ships loose files a plugin owns over its archive entries
+([source_view.md](../plans/source_view.md#2-loose-file-ownership)), as the
+engine does. Before it, textures came only from BSAs. The Oblivion Data folder
+used for testing holds 14,258 loose textures from old texture mods (dated
+2007-2019). Each failing file in `output/` was byte-identical to its loose
+source. A header census of those loose files found:
+
+| Format | Files | Skyrim |
+|---|---|---|
+| DXT1 / DXT3 / DXT5 | 5,307 / 1,376 / 6,893 | reads |
+| 32-bit RGB(A) | 131 | reads |
+| 16-bit (X1R5G5B5, A4R4G4B4) | 99 (92 `_n`) | "unsupported format" |
+| 8-bit luminance | 8 | renders red (glow maps) |
+| 24-bit RGB | 2 | no DXGI format |
+| shorter than the declared mip chain | 1 | "invalid DDS file" |
+
+Oblivion (D3D9) reads every one of these. The repair keys on the format and the
+file length, never on a suffix or a plugin:
+
+- **Any uncompressed RGB or luminance format of 8, 16 or 24 bits** becomes
+  32-bit BGRA. Each channel is decoded through its header mask and scaled
+  to 0-255 with rounding. Luminance fills R, G and B alike: Oblivion's
+  sampler replicates it, and an L8 glow map whose G and B read zero glows
+  pure red ([asset_convert_nif.md](asset_convert_nif.md)). A missing alpha
+  mask reads opaque. Every whole mip level is kept.
+- **A file shorter than its declared chain** declares only the levels it
+  holds whole. `doorwooden02.dds` is a 2048x2048 DXT1 file declaring 12
+  levels, but its 2,408,448 bytes hold level 0 and only part of level 1. It
+  ships as one level. A file without even a whole level 0 is left alone,
+  because its pixels cannot be known.
+
+Checked on the real files: the decoded normal maps average B 220-255 and R/G
+near 128, as tangent-space normals should. A repaired file is no longer foreign
+and has a whole chain, so a second run changes nothing. The pass runs before the
+specular mask pass, so a transcoded normal map is masked like any other. Cube
+maps and volume textures are skipped, since their layout is not one 2D chain.
+Guarded by `tests/test_uncompressed_textures.py`.
 
 ## <a id="morroblivion-texture-substitution"></a>Morroblivion texture substitution
 
@@ -1204,7 +1286,9 @@ inventory icons) and the other slots still name the vanilla files.
 A twin's alpha channel is authored for the alpha setting Morroblivion put on
 its own shape, not for the vanilla one. Morrowind's Bitter Coast leaves
 (`tx_bc_leaves_02`, `flora_bc_tree_0*`) only blend (flags `0x00ED`, threshold
-0), which works on vanilla's hard-edged alpha. Morroblivion's twin
+0). That alone is wrong in Skyrim even with vanilla's hard-edged alpha: a
+blend-only lit shape writes depth over its clear texels
+([blend-only-depth](asset_convert_shader.md#blend-only-depth)). Morroblivion's twin
 `txubculeavesu02.dds` leaves 4.1% of its texels at alpha 1-31 in the "empty"
 part of the card, and Morroblivion's `floraubcutreeu02.nif` cuts them with an
 alpha test (`0x12ED`, threshold 32). Swapping the texture but keeping the
@@ -1212,8 +1296,8 @@ vanilla setting drew those texels as a dark haze over every leaf card in hybrid
 mode.
 
 So `prove_map` records, beside the map, the alpha test of the Morroblivion
-shapes that proved each twin (`morroblivion_texture_alpha.txt`:
-`<vanilla texture>\t<test flag bits 9-12>\t<threshold>`), and `_twin_alpha` in
+shapes that proved each twin (`morroblivion_texture_alpha_by_mesh.txt`:
+`<vanilla mesh or *>\t<vanilla texture>\t<test flag bits 9-12>\t<threshold>`), and `_twin_alpha` in
 `geometry_shader.py` applies it wherever the swap happens, to a shape that only
 blends: it gains the test bits and threshold. A shape that already tests keeps
 its own, and a shape with no NiAlphaProperty stays opaque, because no alpha is
@@ -1231,6 +1315,21 @@ are tested on some shapes and not others (`tx_bm_ice_05`, `tx_dwrv_lens00`,
 ...) and keep the vanilla setting. Hybrid Morrowind.esm: 1,184 blend-only
 shapes in 259 meshes gain the test (1,078 at threshold 32, 105 at 0, one at
 132); no shape without alpha changes.
+
+**Morroblivion sets the threshold per mesh, not per texture.** The texture-wide
+lowest threshold left the haze on Bitter Coast tree moss: Morroblivion's trees
+(`floraubcutreeu01-08.nif`) cut `txubcumossu01/02/03` at 32, while its
+standalone moss meshes (`floraubcumossu01-21.nif`) cut the same textures at 0.
+The lowest is 0, and a test at 0 still draws the twins' alpha 1-31 texels
+(1.0-1.5% of each moss card). So each record-paired vanilla mesh now also
+records its own counterpart's test (`twins_and_worn`, rows keyed by the mesh
+below `meshes\`). The per-mesh row takes every counterpart shape that wears the
+twin's name, matched geometry or not: tree 08's moss shapes differ from
+Morroblivion's, so tree 08 never proves its moss twins, but its counterpart
+still authors the cut for them. `twin_cutoff` takes the mesh's own row first.
+A counterpart that wears the twin untested records `NO_TEST`, which keeps the
+shape blend-only. A mesh whose shapes disagree, or that has no paired
+counterpart (Tamriel Rebuilt, for example), falls back to the texture-wide row.
 
 ### <a id="pairing-meshes-through-records"></a>Pairing meshes through their records
 
@@ -1290,3 +1389,14 @@ the same way the namespace is: `activate` puts the map's folder in
 first version kept an on/off flag in module state, which a spawned worker never
 sees, so a real build would have swapped nothing while every in-process test
 passed. `test_the_map_reaches_a_spawned_worker` spawns one.
+
+### <a id="hybrid-twin-copies"></a>Where the twins ship
+
+A hybrid export no longer copies anything: every hybrid plugin lists the map's twins (4,782 files with their
+normal and glow maps) as borrowed, and the [shared mod](tes4_export_morrowind.md#hybrid-shared-assets)
+converts each once, so the list costs a dependent nothing. Copying them into every hybrid plugin's export
+had put 3,199 unused textures into the Aesthesia grass mod and made its export take minutes; copying them
+into the root only left a dependent's meshes naming the root's namespace. A twin a mesh takes is always
+named under the shared `morroblivion` namespace (`rewrite_tex_path` via `asset_namespace`). Arktwend, a root
+that is not vanilla, names all 1,594 vanilla textures of the map in its meshes (an earlier count that matched
+Morroblivion's twin file names against mesh names, which are spelled differently, wrongly suggested a third).

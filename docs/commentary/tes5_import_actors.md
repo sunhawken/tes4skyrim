@@ -28,6 +28,7 @@ them does.
 - [Spell merchants sell tomes](#spell-tomes)
 - [The plugin-origin marker faction](#origin-faction)
 - [It also unlocks AI barrier doors](#barrier-door-ownership)
+- [Doors a script locks get the same exemption](#scripted-locks)
 - [Open by Default: unlocked refs only](#open-by-default)
 - [FACT relations: Ally and Friend are not interchangeable](#faction-relations)
 - [Trainers](#trainers)
@@ -128,6 +129,22 @@ Aggression alone cannot catch this: Nehrim's `AbtruennigeMagier` mages in
 `NQ00Karick` have Aggression 5, so they were written as crime victims and the
 player got a bounty for the hit the quest asks for. Census: 117 Evil factions
 in Oblivion.esm, 25 in Nehrim.esm, 44 in FalloutNV.esm, none in Morrowind.esm.
+
+### <a id="fallout-track-crime"></a>Fallout: only Track Crime factions make a victim
+
+FO3/FNV adds a second rule. `Actor::HasFactionThatCaresAboutCrime`
+(`references/fnv_decomp/src/fallout/ai/actor.cpp` ~78642) is true only when one
+of the actor's factions has Track Crime (FACT DATA byte 1, bit 0; xEdit
+`wbDefinitionsFO3` "Flags 2"), and the kill path (~143600) adds crime only when
+it is. The Evil-only test above still applies on its own. So a FO3/FNV NPC gets
+`CRIF` and crime-faction membership only when a faction it holds (template
+factions included: they are flattened first) is Track Crime. Oblivion, Nehrim
+and Morrowind keep the Evil rule alone.
+
+Raiders broke on the Evil rule: `RaiderFaction` is Hidden + Evil, but raiders
+also sit in non-Evil utility factions (`SmokerFaction`, `GeneralIdleFaction`,
+`RaiderHumanVoiceFaction`, `MS13CanMez`), so every raider was a crime victim and
+killing one added a bounty. Fallout3.esm has 112 Track Crime factions.
 
 ## <a id="faction-player-disposition"></a>Faction reactions and player disposition
 
@@ -437,6 +454,12 @@ score tops out near 57, and Flee ≥ 100 flees at once. So a Morrowind actor is
 Cowardly (Flee ≥ 100) or Foolhardy and gets no threshold; FO3/FNV already author
 the Skyrim tier. Neither source creates the faction or ability.
 
+Redguard (`Source=Redguard`) takes the same path: its export is TES4
+vocabulary but authors no Strength, Luck or Oblivion flee rule, so the attack
+score came out near zero and every armed actor flee-margined to Cowardly. In
+game the opening's pirates crouched and cowered, sabres sheathed (2026-12-15).
+Its actors are Foolhardy (Confidence 50) and fight sword in hand.
+
 ## <a id="combat-styles"></a>Combat styles: Oblivion's percentages inverted onto Skyrim's multipliers (2026-09-27, confirmed in game: Nehrim mine exit, Charactergen)
 
 **Code:** `tes5_import/actors/combat_style.py`; export layout in
@@ -549,11 +572,13 @@ the item converters emit (`VENDOR_KYWD` in `record_types/common.py`).
 Training (bit 14), Recharge (bit 16) and Repair (bit 17) have no vendor keyword
 equivalent — Training is handled by CLAS, the others are TES4-only.
 
-`_vendor_faction_cache` maps a service bitmask to a shared vendor FACT, used
-for merchants with no dedicated merchant chest — they trade from their carried
-inventory only. `_merchant_faction_by_npc` holds the per-merchant factions,
-which carry a VENC (Merchant Container) pointing at the actor's own converted
-Oblivion merchant chest so the barter menu stocks its full merchandise.
+Every merchant gets its own vendor FACT, `TES4Merchant_<id>`
+(`_merchant_faction_by_npc`); merchants with the same services share only the
+keyword FLST. Its VENC (Merchant Container) is the actor's own converted
+Oblivion merchant chest when it links one, else a minted chest
+([vendor-chest](#vendor-chest)). Until 2026-12-12 chestless merchants shared
+one faction per service bitmask, which a shared chest would have turned into
+one shared stock across the map.
 
 ### <a id="vendor-faction-needs-plvd"></a>A vendor faction without PLVD is never selected
 
@@ -569,12 +594,38 @@ actor's carried inventory and gold, so its VENC chest is never read.
 So every vendor faction copies vanilla's anywhere-vendors (ServicesDBBabette,
 the caravans, the hunters — 26 factions use PLVD type 12 Near Self): VENV open
 0-24h, PLVD Near Self. Oblivion merchants barter wherever you talk to them. A
-chest-backed merchant joins ONLY its VENC faction: the selector takes the first
-match, and the chest-less shared faction used to sit ahead of it.
+merchant joins ONLY its own vendor faction: the selector takes the first match.
 
 The barter menu copies the merchant's own inventory (`0x1bcd40` → `0x237860`)
 and counts form `0xF` in it (`0x234350`), and adds the VENC chest's only when a
-vendor faction resolved. Carried gold is therefore vendor gold either way.
+vendor faction resolved. So carried gold is SHOWN as vendor gold either way,
+but it is not traded: BarterMenu's `ItemSelect` callback (1.6.1170
+`0x8eb740`) takes the merchant side from the resolved faction's VENC
+(`[actor+0x168]` → faction `+0xD0`). With a faction but no VENC that is null:
+a sale pays the player nothing and the sold item vanishes, and a purchase's
+gold goes nowhere. Measured 2026-12-12 on Morrowind.esm (GitHub #130): Arrille
+(In Cell faction, no VENC) bought an iron dagger; player gold stayed 140,
+Arrille's 800, and neither held the dagger. 144 of Skyrim.esm's 149 vendor
+factions carry a VENC. Of the five without, Update.esm gives the hunters'
+(`WEServicesHunterFaction`) one: an empty respawning `WEMerchantHunterChest`
+placed persistent in the `WEMerchantChests` cell, shared by every hunter.
+Selling a wolf pelt to a spawned `EncHunterNordF` then paid the player 3 out
+of the hunter's own carried gold (10 to 7), and the pelt went into that chest.
+So the chest only has to exist; gold stays on the merchant.
+
+### <a id="vendor-chest"></a>Every vendor faction we write has a chest
+
+**Code:** `record_types/vendor_chests.py`
+
+As Update.esm does for the hunters, each merchant's faction with no authored
+chest gets one: a persistent placed `TES4MerchantChest` (empty, Chest01,
+Respawns), 2000 units under the merchant's first own placement. The reference
+is keyed on the faction's EditorID and held back until the navmesh pass is
+done, like the NPC markers. One chest per merchant, so what is sold to one is
+never on offer at another (Update.esm's hunters share theirs). A merchant not
+placed in this plugin gets none. Measured on Morrowind.esm after the fix:
+Arrille paid 3 for a dagger (player 140 to 143, Arrille 800 to 797) and it
+went into his chest; buying it back moved 10 gold from the player into it.
 
 ### <a id="morrowind-merchant-stock"></a>A Morrowind merchant sells what it owns nearby
 
@@ -613,9 +664,8 @@ that built none lost every merchant's gold: 20/20 Tribunal, 11/11 Bloodmoon and
 none. `create_service_records` now runs for every plugin. A support root
 (`is_support_root()`: a root master, or the Morroblivion patch) creates all its
 records as before, so its FormIDs do not move. A dependent adopts each keyword
-FLST, shared vendor FACT, the merchant marker and the trainer FACT by EditorID
-from its masters and creates only what they lack — its masters' shared factions
-cover 7-12 of TR's 77 service combos — plus its own per-merchant VENC factions.
+FLST, the merchant marker and the trainer FACT by EditorID from its masters and
+creates only what they lack, plus a vendor faction for each of its merchants.
 Trainer classes are also looked up in the masters' export.
 
 ### <a id="barter-gate-ctda-limit"></a>The merchant marker faction: a CTDA ceiling
@@ -757,6 +807,28 @@ because the faction carries no crime data. The player is not a member, so the
 lock still reads Requires Key and activation stays blocked; the OnActivate
 preamble restores the lock after each AI passage.
 
+### <a id="scripted-locks"></a>Doors a script locks get the same exemption
+
+**Code:** `tes5_import/base/scripted_locks.py`, `convert_REFR`
+
+A quest can lock a door its own NPCs still have to use. FO3 CG02 stage 42
+runs `CG02ReactorStairDoor.Lock 100`, and at 44 Dad leads the player to the
+target range. FO3's own navmesh has no other way there: with the door's
+triangles cut out, the range is unreachable from the reactor level. So FO3's
+AI walked through the locked door. In our build Dad planned a partial path to
+the platform above the range and stood there (MovementBlocked) for good.
+Unlocking the door by console sent him to the range marker within 8 s.
+
+A placed door that any script locks by EditorID, and that has no authored
+owner, is owned to the plugin-origin faction, like a barrier door. For an
+FO3/FNV source a door the script locks at Requires Key (255, or a bare `Lock`
+on a door authored at 255) is left alone: FNV's `DoorAccessData::CanUnlockDoor`
+refuses that tier without the key, so the source's AI stopped there too
+(Vault101ExitDoor, MQ08CaptureDoor). Oblivion's AI ignored every lock, so a
+TES4 source has no such exception. Ownership is
+static, so it also applies while the door is unlocked, which changes nothing
+there. While a script holds it locked, the player sees an owned lock.
+
 ### <a id="open-by-default"></a>Open by Default: unlocked refs only
 
 **Code:** `tes5_import/record_types/world.py` `_refr_open_by_default`
@@ -803,6 +875,15 @@ alongside them" contract. Reserving Ally for a faction's relation to ITSELF
 the assist graph vanilla-shaped; a positive relation to a DIFFERENT faction
 means "friendly", which is Friend. This is what stops a converted plugin from
 silently wiring bystanders into someone else's fight.
+
+**FO3/FNV author the reaction itself**, so the modifier thresholds apply only to
+TES4. Their XNAM carries the same third field (xEdit omits it only for TES4);
+the exporter writes it as `Relation[i].Reaction` and the importer copies it
+verbatim. Fallout3.esm sets nearly every modifier to 0 (106 Enemy, 219 Ally,
+219 Friend and 122 Neutral reactions), so deriving from the modifier made them
+all Neutral: `RaiderFaction → SuperMutantFaction` (Enemy) and `RaiderFaction →
+RaiderFaction` (Ally) both read 0 in game, and an Aggressive actor, which
+attacks only Enemies, never fought.
 
 ### FACT DATA flags are numbered differently in the two games
 
@@ -991,8 +1072,17 @@ script calls a bare `Resurrect`, is left unflagged. Nehrim has 10 such refs
 still lie unclothed until raised. A resurrect through a ref variable cannot be
 resolved statically.
 
-FO3/FNV author the flag themselves on the reference, so their refs are left as
-exported. Creatures share the rule: `creature_health_offset` pins a 0 pool at
+<a id="fallout-starts-dead"></a>**FO3/FNV mark the corpse on its base** (ported
+from the ThyMrMan fork, `01162ca0`). The note here used to say Fallout authors
+the flag on the reference, and its refs were left as exported. No FNV ACHR
+carries `0x200` (xEdit lists only Persistent, Initially Disabled and No AI
+Acquire for it); the mark is NPC_/CREA record flag bit 19 (`0x80000`, xEdit
+"Unknown 19"). The fork counted 280 such bases in FalloutNV.esm (218 named
+`...Dead...`, the rest corpses too) and 399 placements. Their placements now
+get Starts Dead, the resurrect rule above included; before, every one loaded
+alive.
+
+Creatures share the rule: `creature_health_offset` pins a 0 pool at
 −32768, and their refs get the same flag.
 
 ## <a id="hair-color"></a>Hair color: a generated CLFM per authored RGB
@@ -1286,6 +1376,20 @@ FormID is keyed on the race key and the authored damage, so creatures of one
 race that hit equally hard share an ability. Oblivion.esm: 202 abilities,
 0 existing FormIDs moved. Confirmed in game (SE02 Gatekeeper scene).
 
+## <a id="fallout-creature-voices"></a>A FO3/FNV creature keeps its authored voice type
+
+**Code:** `tes4_export/record_types/actors.py` `export_CREA` (`VTCK.Voice`), `creature_races.patch_creature_voices`.
+
+FO3/FNV CREA records name a voice type (VTCK) as NPC_ records do: robots are creatures with voices like
+`RobotRoboBrain`, `RobotProtectron` and `RobotMisterHandy`. The exporter wrote VTCK for NPC_ only. A talking
+creature therefore fell through the race chain to `TES4MaleImperial`: its lines were gated `GetIsVoiceType
+TES4MaleImperial`, their voice files moved to that folder, and `patch_creature_voices` then gave the actor its
+generated creature voice (`TES4CrRobobrainVoice`). The gate never matched, so the line could never be said. FO3
+MQ03: the Vault 112 robobrain's "Welcome to Vault 112, Resident!" (GREETING 0009296B, which sets 65) stayed
+silent, and activating it opened nothing (headless fo3 r31). VTCK is now exported, the dialogue pass maps it
+through `FALLOUT_VTYP_BY_SOURCE` as for NPCs, and the creature-voice patch leaves an authored FO3/FNV voice type in
+place. Oblivion creatures have no VTCK, so nothing changes for them.
+
 ## <a id="crea-vtck-always"></a>A creature's VTCK is ALWAYS emitted
 
 Even when the humanoid chain yields nothing — the normal case for a creature,
@@ -1312,6 +1416,40 @@ whatever the behavior graph offered them.
 Order is RNAM → SPCT → SPLO[] → COCT → CNTO, verified against both the xEdit
 TES5 definition (`wbDefinitionsTES5.pas`) and a real Skyrim.esm dump.
 
+## <a id="race-weapon-bits"></a>A race's weapon bits are its weapons' animation types
+
+**Code:** `tes5_import/actors/creature_races.py` `_item_vnam_bits`, `equipment.weapon_anim_type`.
+
+RACE VNAM ("Equipment Flags") is a hard gate in front of a creature's inventory. The
+template value, DogRace's hand-to-hand only, once left armed goblins, dremora and
+skeletons fighting bare-handed with their weapons in CNTO. Bits 13 and up are set in
+every vanilla race (`FFFFE…`); the low bits vary (FalmerRace `FFFFEE8B`,
+DraugrRace / SkeletonRace `FFFFE6FF`, NordRace `FFFFFFFF`).
+
+The engine tests the bit numbered by the weapon's own AnimationType, and it reads the
+weapon's raw type, so FalloutRuntime's hand type 13 does not apply: in SkyrimSE
+1.6.1170 the ranged combat item's factory (0x812910, which builds
+`CombatInventoryItemRanged`) first calls 0x678190, and that function returns false
+for a flagged weapon (+0x198 bit 0), else takes the anim-type byte (+0x19d) and asks
+the race at 0x3e11f0, `bt dword [race+0x428], animType`. So a crossbow (type 9)
+needs bit 9, which xEdit labels "Spell" (and bit 12 "Crossbow"). The converter
+used to map the TES4 weapon type to bits after xEdit's names, and read FO3/FNV
+WEAPs through the TES4 enum: Liberty Prime's laser (FO3 type 5) counted as an
+Oblivion bow, bits 7 and 12. A gun converts to type 9, the race lacked bit 9, and
+no converted creature could use a gun: the AI never built a ranged item, never
+equipped it, and never attacked (fo3 m11_8 .. m11_15). Each carried weapon now
+sets `1 << weapon_anim_type(rec)`, the same function the WEAP converter writes
+DNAM from, so race and weapon cannot disagree.
+
+
+## <a id="ranged-races-do-not-tilt"></a>Race tilt does not set the aim pitch (theory dropped)
+
+Tried and reverted (fo3 m11_37 .. m11_39): clearing DogRace's Tilt Front/Back on races that carry a ranged
+weapon, read as the source of Liberty Prime's body pitch (angle X 8.72) at bus 01. With the bit cleared his
+angle X still read 8.24: the engine pitches an aiming actor toward its target from 0.75 of its bound height.
+The working fix places an embedded gun's `WEAPON` node there:
+[embedded gun origin](asset_convert_falloutnv.md#embedded-gun-origin).
+
 ## <a id="caster-race-needs-a-castable-spell"></a>A creature race is a caster only for a castable spell
 
 **Code:** `tes5_import/actors/creature_races.py` `_creature_equip_flags`.
@@ -1329,10 +1467,14 @@ The Spell bit (and with it the LeftHand QNAM slot a caster needs) used to follow
 turned into a caster because two of its ten creatures carry
 `KrankheitTrollpest` (Disease), `MobGhostEffectGreenNoAlpha` and
 `MobEigenschaftWaffenresistenz100` (Abilities), although no creature on it knows
-a castable spell and its graph has no cast states. The bit now requires a
-castable spell (Type 0, resolved through leveled spell lists by
-`_spell_effect_ranges`), so that race is fists-only with the RightHand slot, like
-the plain troll race.
+a castable spell and its graph has no cast states. The bit now requires a spell
+the actor casts (resolved through leveled spell lists by `_spell_effect_ranges`),
+so that race is fists-only with the RightHand slot, like the plain troll race.
+Cast means Spell (Type 0), Power (2) or Lesser Power (3): the first version
+required Type 0 alone and left 163 Oblivion creatures whose only attacks are
+Lesser Powers (ghosts, atronachs, spriggans, Shivering Isles creatures) without
+the Spell bit, so they never attacked
+([powers in hand](tes5_import_magic.md#actor-powers-in-hand)).
 
 This was found while chasing the intro black troll (`SchattenrufAlptraumTroll01`)
 that swung once and never again, but it was NOT that bug's cause: the troll still
@@ -1439,17 +1581,28 @@ descriptors the engine never voices.
 
 ## <a id="ghost-dissolve"></a>TES4_GhostDissolve: death animations that hide the body
 
+**Code:** `tes5_import/actors/creature_dissolve.py`, `script_convert/static_scripts/TES4_GhostDissolve.psc`
+
 A creature whose AUTHORED death animation dissolves it — ghosts, wraiths, whose
 `death.kf` hides `SkinAttachment` via NiVisController rather than dropping the
-body — carries `TES4_GhostDissolve` alongside any converted TES4 script.
+body — gets `TES4_GhostDissolve` through its generated RACE: per mesh folder,
+the pile ACTI, a hidden constant Script MGEF carrying the script (`AshPile`,
+`DeathAnimSeconds`) and an ability SPEL the race lists in SPLO. The script
+(an ActiveMagicEffect) reproduces the effect with Skyrim's native ash pile.
+Without it the corpse stands upright in mid-air forever, because those
+visibility channels cannot survive into a Havok clip.
 
-The script reproduces the effect with Skyrim's native ash pile. Without it the
-corpse stands upright in mid-air forever, because those visibility channels
-cannot survive into a Havok clip.
-
-`_crea_vmad` takes an already-packed VMAD, so it unwraps, extends and repacks:
-`build_vmad_object_script` writes a fixed "1 attached script" count, which
-`append_vmad_object_script` bumps.
+**Why a race ability, not a script on the CREA's NPC_ (the first version).**
+Nearly every Oblivion ghost spawns from a leveled list: the placed ref's base
+is a `<LVLC>_Lvl` shell whose TPLT names the LVLN. A leveled actor never gets
+the VMAD of the NPC its list picks, even with Use Script set: the Rielle ghost
+`050A0B79` (shell `LL1UndeadEtherealLvl100_Lvl`) died with `sv` reporting "No
+papyrus scripts attached" and stood upright (Discord report, 2026-12-13), while
+a directly placed `CreatureGhost` dissolved. Skyrim.esm agrees: none of its 508
+leveled shells relies on a scripted list entry. The race does flow through the
+template (Use Traits), and vanilla uses exactly this for creatures that leave
+an ash pile: IceWraithRace `AbIceWraithFX`, WispRace `AbWisp`, DragonPriestRace
+`AbDragonPriest`.
 
 ## <a id="voice-resolution"></a>Voice type resolution
 
@@ -1552,6 +1705,15 @@ rest stays in CNTO, and the two are disjoint. Nothing is dropped: an outranked w
   (TESTVampireMage). Cycle detection tracks ancestors only.
 - <a id="outfit-lvli-slots"></a>**A leveled list claims the union of its leaves' slots.** Treating
   lists as slotless put Azzan in LL0NPCClothingShirt/Pants/ShoesMiddle over his steel set.
+- <a id="outfit-use-all"></a>**A sure Use All list is a bundle, unpacked before the split.** FO3/FNV
+  LVLF bit 0x04 (xEdit `wbDefinitionsFO3.pas` "Use All"; Oblivion has it only on LVSP) makes the
+  engine roll ChanceNone once and then give EVERY entry, level ignored, each count scaled by the list's
+  own (FNV decomp `tesleveledlist.cpp`, `PopulateContainerWithLeveledItems`). Fallout 3's Escape!
+  guards carry only `CG04SecurityInventoryWithHelmet` → `CG04SecurityInventoryNoHelmet` (baton,
+  security armor, both Pip-Boy pieces): the baton made the list non-wearable, so all of it was carried
+  and every CG04 guard stood in underwear with the armor in his pockets. With ChanceNone 0 the entries
+  are split one by one (weapon carried, armor worn); a list with any ChanceNone stays one entry, since
+  its contents may not arrive.
 - <a id="outfit-guaranteed"></a>**Only a guaranteed winner closes a slot.** A plain ARMO/CLOT, or an
   LVLI with ChanceNone 0 down to every slot-filling leaf. Bandits carry chance armor
   (LL0NPCArmorLightGreaves25, ChanceNone 75; the `NN` in the name is the equip odds) over a guaranteed
@@ -1581,3 +1743,26 @@ Raven Camoran and every Mythic Dawn guard stood in hood and shoes (2026-11-17 re
 21:01). A census found 35 Oblivion NPCs whose only upper-body garment was dropped this way, including
 the four Black Hand speakers (DBBlackHandRobe) and five shirts (Wumeek, Edgar Vautrine, Severius Atius,
 Erissare Arenim, MS13FallenKnightF). Items covering the upper body are now resolved before the rest.
+
+## <a id="a-script-spawned-leveled-list"></a>A leveled list a script spawns gets the same shell as a placed one
+
+**Code:** `actors/leveled_actors.py` (`plan_spawned_shells`, `spawned_shell`, `_add_shell`),
+`base/object_scripts._bound_formid`, `script_convert/constants.py` (`LVLC` -> `ActorBase`).
+
+A placed leveled creature already spawns through a shell NPC_ whose TPLT is the LVLN and which carries the
+scripts of the list and of its TNAM template (the template's script is where Oblivion keeps the gameplay:
+death counters, stage gates). A script that SPAWNS a list (`Marker.PlaceAtMe SomeList`) skipped all of
+that: its property was typed `LeveledActor` and bound to the bare LVLN. Run si_15d (SE08, Passwall): the
+battle script placed nine knights from `SE08LL1KnightOfOrderBattle`, whose template
+`SE08KnightOfOrderPasswallBattleTEMPLATE` carries `SE08KnightOfOrderSCRIPT` (it counts the deaths that
+bring the next wave and stage 30); no knight ever fought or died near the markers, and SE08 stood at 26.
+
+Now every LVLC a compiled script names (its SCRO list) gets the shell before the script plans bind
+properties (`plan_spawned_shells`: a list that is also placed keeps its `derive_formid('LVLN_SHELL', list)`
+shell; a list only a script spawns derives under its own site `LVLN_SPAWN_SHELL`, because the first build
+under `LVLN_SHELL` hashed 2 of 27 new shells onto existing ids -- SNDR TES4_NPCSkeletalHoundIdle_SNDR and a
+REFR -- and moved them),
+the property is typed `ActorBase` and binds to that shell, and the shell builder writes it even when no
+REFR places the list. Census (Oblivion.esm): 82 PlaceAtMe calls on 41 lists, 33 of them with a template;
+no other script use of an LVLC; Nehrim none. Not carried yet: the template's AI packages, factions and
+AI data (a placed shell does not carry them either).

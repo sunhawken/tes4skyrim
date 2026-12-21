@@ -4,9 +4,12 @@
 
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 
+#include "addresses.h"
 #include "engine_ids.h"
 #include "json.h"
 #include "log.h"
@@ -60,12 +63,39 @@ bool ResolveEngine() {
     core &= Bind(g_api.fixedStringDtor, "BSFixedString::dtor", ids::kFixedStringDtor);
     core &= Bind(g_api.getFormFromFile, "Game.GetFormFromFile", ids::kGetFormFromFile);
     Bind(g_api.lookupForm, "LookupFormByID", ids::kLookupFormByID);
+    Bind(g_api.dataHandler, "TESDataHandler singleton", ids::kDataHandler);
+    Bind(g_api.lookupMod, "TESDataHandler::LookupModByName", ids::kLookupModByName);
+    Bind(g_api.soundPlay, "Sound.Play", ids::kSoundPlay);
+    Bind(g_api.soundStop, "Sound.StopInstance", ids::kSoundStopInstance);
     if (!core) Log("engine: fixed strings or form lookup unresolved; forms unavailable");
     return core;
 }
 
+std::int32_t PlaySoundForm(void* sound, void* source) {
+    if (!g_api.soundPlay || !g_api.vm || !sound || !source) return 0;
+    return g_api.soundPlay(g_api.vm, 0, sound, source);
+}
+
+void StopSoundInstance(std::int32_t instance) {
+    if (instance && g_api.soundStop && g_api.vm) g_api.soundStop(g_api.vm, 0, nullptr, instance);
+}
+
+bool PluginLoaded(const std::string& file) {
+    void* handler = g_api.dataHandler ? *g_api.dataHandler : nullptr;
+    if (!handler || !g_api.lookupMod) return true;
+    static std::mutex lock;
+    static std::unordered_map<std::string, bool> known;
+    const std::lock_guard<std::mutex> hold(lock);
+    const auto it = known.find(file);
+    if (it != known.end()) return it->second;
+    void* mod = g_api.lookupMod(handler, file.c_str());
+    const bool loaded = mod && At<std::uint8_t>(mod, ids::kOffFileCompileIndex) != 0xFF;
+    known.emplace(file, loaded);
+    return loaded;
+}
+
 void* FormFromFile(std::uint32_t local, const std::string& file) {
-    if (!g_api.getFormFromFile || !g_api.vm) return nullptr;
+    if (!g_api.getFormFromFile || !g_api.vm || !PluginLoaded(file)) return nullptr;
     FixedString name(file.c_str());
     return g_api.getFormFromFile(g_api.vm, 0, nullptr, static_cast<std::int32_t>(local), &name.ptr);
 }
@@ -78,28 +108,67 @@ bool RefPosition(void* ref, float* out) {
     return true;
 }
 
-void ForEachSidecar(const char* suffix,
-                    void (*visit)(const std::string& name, const Json& doc)) {
-    ForEachSidecarIn(SidecarDir(), suffix, visit);
+float SecondsSince(long long* last, float cap) {
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    const float dt = *last ? static_cast<float>(now.QuadPart - *last) / static_cast<float>(freq.QuadPart) : 0.0f;
+    *last = now.QuadPart;
+    return dt < cap ? dt : cap;
 }
 
-void ForEachLegacySidecar(const char* folder, const char* suffix,
-                          void (*visit)(const std::string& name, const Json& doc)) {
-    ForEachSidecarIn(PluginsDir() + folder + "\\", suffix, visit, SidecarDir());
+namespace {
+
+constexpr std::size_t kNodeFlagsSe = 0xf4, kNodeFlagsVr = 0x10c;
+constexpr std::size_t kNodeChildren = 0x118, kNodeChildCount = 0x122;
+constexpr std::size_t kChildrenVr = 0x140, kChildCountVr = 0x14a;
+constexpr std::uint32_t kNodeHiddenBit = 1;
+
+std::uint32_t& NodeFlags(void* node) {
+    return At<std::uint32_t>(node, IsVr() ? kNodeFlagsVr : kNodeFlagsSe);
+}
+
+}  // namespace
+
+void** NodeChildren(void* node) {
+    return At<void**>(node, IsVr() ? kChildrenVr : kNodeChildren);
+}
+
+std::uint16_t NodeChildCount(void* node) {
+    return At<std::uint16_t>(node, IsVr() ? kChildCountVr : kNodeChildCount);
+}
+
+bool NodeHidden(void* node) {
+    return (NodeFlags(node) & kNodeHiddenBit) != 0;
+}
+
+void SetNodeHidden(void* node, bool hidden) {
+    std::uint32_t& flags = NodeFlags(node);
+    flags = hidden ? (flags | kNodeHiddenBit) : (flags & ~kNodeHiddenBit);
+}
+
+void ForEachSidecar(const char* suffix,
+                    void (*visit)(const std::string& name, const Json& doc)) {
+    std::set<std::string> seen;
+    const std::string current = SidecarDir();
+    ForEachSidecarIn(current, suffix, visit, &seen);
+    for (const char* old : kOldRuntimes) {
+        const std::string folder = OldFolderBeside(current, old);
+        if (!folder.empty()) ForEachSidecarIn(folder, suffix, visit, &seen, current);
+    }
 }
 
 void ForEachSidecarIn(const std::string& dir, const char* suffix,
                       void (*visit)(const std::string& name, const Json& doc),
-                      const std::string& unlessIn) {
+                      std::set<std::string>* seen, const std::string& movedTo) {
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA((dir + "*." + suffix).c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        if (!unlessIn.empty()) {
-            const std::string current = unlessIn + fd.cFileName;
-            if (GetFileAttributesA(current.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        if (seen && !seen->insert(fd.cFileName).second) continue;
+        if (!movedTo.empty()) {
             Log("sidecar: DEPRECATED -- %s read from %s; rebuild that plugin to "
-                "move it to %s", fd.cFileName, dir.c_str(), unlessIn.c_str());
+                "move it to %s", fd.cFileName, dir.c_str(), movedTo.c_str());
         }
         std::ifstream f(dir + fd.cFileName, std::ios::binary);
         std::stringstream ss;

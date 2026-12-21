@@ -34,11 +34,14 @@ TAG_DEFINE_BITS_LOSSLESS_2 = 36
 TAG_DEFINE_SHAPE_3 = 32
 TAG_DO_ACTION = 12
 TAG_PLACE_OBJECT_2 = 26
+TAG_PLACE_OBJECT_3 = 70
 TAG_DEFINE_SPRITE = 39
 TAG_DO_INIT_ACTION = 59
 TAG_EXPORT_ASSETS = 56
 TAG_DEFINE_SCALING_GRID = 78
 TAG_DEFINE_FONT_3 = 75
+TAG_FRAME_LABEL = 43
+TAG_REMOVE_OBJECT_2 = 28
 
 #: DefineFont3's em square: 1024 units at 20 sub-units each, so a 2048-unit face converts EXACTLY.
 FONT_EM = 1024 * 20
@@ -155,7 +158,7 @@ class Swf:
         total = 8 + len(body)
         if compress:
             return b'CWS' + bytes([self.version]) + struct.pack('<I', total) \
-                + zlib.compress(bytes(body), 9)
+                + zlib.compress(bytes(body))
         return b'FWS' + bytes([self.version]) + struct.pack('<I', total) \
             + bytes(body)
 
@@ -321,7 +324,7 @@ def define_bits_lossless2(character_id: int, width: int, height: int,
     if len(argb) != expect:
         raise ValueError(f'ARGB data is {len(argb)} bytes, expected {expect}')
     data = struct.pack('<HBHH', character_id, 5, width, height)
-    data += zlib.compress(bytes(argb), 9)
+    data += zlib.compress(bytes(argb))
     return Tag(TAG_DEFINE_BITS_LOSSLESS_2, data)
 
 
@@ -485,8 +488,8 @@ def define_shape3_solid_rects(character_id: int, rects: list,
 
 
 def place_object2(depth: int, character_id: int = None, name: str = None,
-                  translate: tuple = None) -> Tag:
-    """PlaceObject2 for a new character at `depth`.
+                  translate: tuple = None, scale: float = 1.0) -> Tag:
+    """PlaceObject2 for a new character at `depth`, scaled by `scale`.
 
     A NAME is what makes the child addressable from ActionScript, which is the
     whole reason the frame's pieces are separate clips rather than one shape.
@@ -509,11 +512,26 @@ def place_object2(depth: int, character_id: int = None, name: str = None,
     if character_id is not None:
         out += struct.pack('<H', character_id)
     tx, ty = translate or (0, 0)
-    out += pack_matrix(1.0, 1.0,
+    out += pack_matrix(scale, scale,
                        int(round(tx * TWIPS)), int(round(ty * TWIPS)))
     if name is not None:
         out += name.encode('latin1') + b'\x00'
     return Tag(TAG_PLACE_OBJECT_2, bytes(out))
+
+
+def place_object3(depth: int, character_id: int, name: str, filters: list) -> Tag:
+    """`place_object2`'s placement with a surface filter list (each record from `drop_shadow`).
+
+    See: docs/commentary/morrowind_runtime.md#bar-numbers
+    """
+    body = place_object2(depth, character_id, name).data
+    return Tag(TAG_PLACE_OBJECT_3, bytes([body[0], 0x01]) + body[1:] + bytes([len(filters)]) + b''.join(filters))
+
+
+def drop_shadow(rgba: tuple, blur: float, strength: float, distance: float = 0.0, angle: float = 0.0) -> bytes:
+    """One single-pass DropShadowFilter record; at distance 0, an outline `blur` px wide."""
+    fixed = [round(v * 65536) for v in (blur, blur, angle, distance)]
+    return bytes([0, *rgba]) + struct.pack('<iiiih', *fixed, round(strength * 256)) + bytes([0x21])
 
 
 class BitReader:
@@ -613,6 +631,16 @@ def define_sprite(character_id: int, tags: list) -> Tag:
 
 def do_action(block: bytes) -> Tag:
     return Tag(TAG_DO_ACTION, block)
+
+
+def frame_label(name: str) -> Tag:
+    """FrameLabel: names the frame it sits in, for `gotoAndStop(name)`."""
+    return Tag(TAG_FRAME_LABEL, name.encode('utf-8') + b'\x00')
+
+
+def remove_object2(depth: int) -> Tag:
+    """RemoveObject2: clears the character at `depth`."""
+    return Tag(TAG_REMOVE_OBJECT_2, struct.pack('<H', depth))
 
 
 #: StyleChangeRecord flag bits, by the VALUE each one carries.

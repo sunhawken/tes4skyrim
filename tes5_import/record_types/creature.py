@@ -11,6 +11,8 @@ from ..base.constants import TES5_SKILL_ORDER
 from ..actors.creature_races import (creature_capped_level, creature_health_offset, race_attacks,
                                      spell_record)
 from ..actors.disease_contact import actor_diseases, attack_subs
+from ..packages.continue_in_combat_falloutnv import ecor_subrecord
+from ..actors.actor_spells import authored_spells, spell_list_subs
 from ..actors.combat_style import actor_combat_style
 from ..actors.confidence import flee_memberships, flee_spells
 from ..actors.stat_factions import stat_memberships
@@ -31,6 +33,7 @@ from .actor_common import (GOLD001_FID, NAM5_UNKNOWN, SOUND_LEVEL_NORMAL,
                            get_vendor_faction_fids_for_actor, npc_vtyp,
                            read_items)
 from .spell_tomes import tome_items
+from ..base.writer import pack_snam
 from .common import (
     get_float,
     get_formid,
@@ -294,26 +297,6 @@ def crea_acbs(rec: dict) -> bytes:
                        tes5_flags, magicka_offset, 0, tes5_level,
                        min(calc_min, 65535), min(calc_max, 65535),
                        100, 0, 0, health_offset, 0)
-def _crea_vmad(rec: dict, packed: bytes) -> bytes:
-    """The creature's VMAD subrecord, plus TES4_GhostDissolve when it applies.
-
-    `packed` is a packed VMAD subrecord (or b''), unwrapped and repacked here.
-
-    See: docs/commentary/tes5_import_actors.md#ghost-dissolve
-    """
-    from ..actors.creature_races import creature_dissolve_info
-    dissolve = creature_dissolve_info(get_formid(rec, 'FormID'))
-    if dissolve is None:
-        return packed
-
-    from script_convert.pipeline import append_vmad_object_script
-    ash_pile, death_secs = dissolve
-    raw = packed[6:] if packed else b''
-    raw = append_vmad_object_script(
-        raw, 'TES4_GhostDissolve',
-        object_props={'AshPile': ash_pile},
-        value_props={'DeathAnimSeconds': ('float', death_secs or 1.2)})
-    return pack_subrecord('VMAD', raw)
 def _crea_snams(rec: dict, vendor_fids: list) -> bytes:
     """Every faction this creature joins: its own, vendor, plugin-origin, flee threshold, stats."""
     ranked = [(get_formid(rec, f'Faction[{i}].FormID'),
@@ -323,8 +306,7 @@ def _crea_snams(rec: dict, vendor_fids: list) -> bytes:
     ranked += [(origin_fid, 0) for origin_fid in origin_memberships()]
     ranked += flee_memberships(rec)
     ranked += stat_memberships(rec, creature=True) + disposition_ranks(rec)
-    return b''.join(pack_subrecord('SNAM', struct.pack('<IbBBB', fid, rank, 0, 0, 0))
-                    for fid, rank in ranked)
+    return b''.join(pack_snam(fid, rank) for fid, rank in ranked)
 
 
 def _crea_race(rec: dict, edid: str) -> int:
@@ -358,25 +340,15 @@ def _crea_voice(rec: dict) -> int:
             or VOICE_TYPE_MAP.get(('Imperial', gender), 0))
 
 
-def _crea_spell_subs(rec: dict, race_fid: int) -> bytes:
-    """SPCT + SPLO for a creature's spells, then the attacks passing its diseases on.
-
-    The target may be a SPEL, SHOU or LVSP -- xEdit types SPLO as all three --
-    so a TES4 leveled spell is referenced directly rather than unrolled.  The
-    creature's unarmed-damage ability, when its race's base is lower, follows
-    them, then the confidence flee ability.
+def _crea_spell_subs(rec: dict, race_fid: int, writer) -> bytes:
+    """SPCT + SPLO (authored spells, unarmed ability, flee ability), then the disease attacks.
 
     See: docs/commentary/tes5_import_actors.md#crea-spells
     """
-    fids = [get_formid(rec, f'Spell[{i}]')
-            for i in range(get_int(rec, 'SpellCount'))]
-    fids.append(creature_unarmed_ability(get_formid(rec, 'FormID') & 0x00FFFFFF))
-    fids += flee_spells(rec)
-    fids = [f for f in fids if f]
-    subs = pack_subrecord('SPCT', struct.pack('<I', len(fids))) if fids else b''
-    for fid in fids:
-        subs += pack_formid_subrecord('SPLO', fid)
-    return subs + attack_subs(race_fid, race_attacks(race_fid), actor_diseases(rec, spell_record))
+    generated = [creature_unarmed_ability(get_formid(rec, 'FormID') & 0x00FFFFFF)]
+    generated += flee_spells(rec)
+    attacks = attack_subs(race_fid, race_attacks(race_fid), actor_diseases(rec, spell_record))
+    return spell_list_subs(authored_spells(rec), generated, writer) + attacks
 
 
 def _crea_inventory_subs(carried: list, barter_gold: int) -> bytes:
@@ -523,12 +495,11 @@ def convert_CREA(rec: dict, writer=None) -> bytes:
         subs += pack_string_subrecord('EDID', edid)
 
     from ..base.object_scripts import get_object_vmad
-    subs += _crea_vmad(rec, get_object_vmad(get_formid(rec, 'FormID')))
+    subs += get_object_vmad(get_formid(rec, 'FormID'))
     subs += pack_obnd(-12, -12, 0, 12, 12, 60)
     subs += pack_subrecord('ACBS', crea_acbs(rec))
 
-    crea_vendor_fids = get_vendor_faction_fids_for_actor(
-        get_formid(rec, 'FormID'), get_int(rec, 'AIDT.Services'))
+    crea_vendor_fids = get_vendor_faction_fids_for_actor(get_formid(rec, 'FormID'))
     subs += _crea_snams(rec, crea_vendor_fids)
     crea_vendor_fid = crea_vendor_fids[0] if crea_vendor_fids else 0
 
@@ -540,7 +511,8 @@ def convert_CREA(rec: dict, writer=None) -> bytes:
     subs += pack_formid_subrecord('VTCK', _crea_voice(rec))
     subs += pack_formid_subrecord('RNAM', crea_race_fid)
 
-    subs += _crea_spell_subs(rec, crea_race_fid)
+    subs += _crea_spell_subs(rec, crea_race_fid, writer)
+    subs += ecor_subrecord(get_formid(rec, 'FormID'), npc_packages(authored_packages(rec)))
 
     full = get_str(rec, 'FULL')
     outfit_fids, carried = split_inventory(read_items(rec))

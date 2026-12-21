@@ -19,6 +19,8 @@ from .common import get_float, get_formid, get_int, get_str, prefix_path
 
 #: FNV PROJ DATA type Continuous Beam, which TES5 lacks -> TES5 Beam (0x04).
 _FNV_TYPE_CONTINUOUS_BEAM = 0x10
+#: TES5 PROJ type Beam.
+_BEAM = 0x04
 #: PROJ flags kept, never Hitscan. See: docs/commentary/tes4_export_falloutnv.md#no-hitscan
 _SHARED_FLAGS = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200
 #: FNV PROJ DATA flag bit 0: the shot is instant, so it flies straight (no gravity).
@@ -30,6 +32,26 @@ GUN_SOUND_SIGS = ('SNAM', 'XNAM', 'NAM7', 'TNAM', 'UNAM')
 _AMMO_PROJECTILE = {}
 #: FLST FormID (low 24 bits) -> member FormIDs, built per run.
 _FORMLISTS = {}
+#: PROJ FormID (low 24 bits) -> its fuse in seconds, for every fused-only projectile; built per run.
+_FUSES = {}
+#: PROJ FormID (low 24 bits) -> its explosion's DATA.Damage, for every exploding projectile; built per run.
+_BLASTS = {}
+#: PROJ FormIDs (low 24 bits) of every lobber, which Skyrim never moves itself; built per run.
+_LOBBERS = set()
+
+#: PROJ FormIDs of every mine (plugin and masters): New Vegas's proximity trigger governs them; built per run.
+_MINES = []
+#: The mine game settings the plugin or its masters author; built per run.
+_MINE_SETTINGS = {}
+#: GMSTs Projectile::CheckExplosionProximity (FalloutNV.exe 0x009c39e0) reads.
+MINE_SETTING_NAMES = ('fMinesDelayMin', 'fMineExteriorRadiusMult', 'iProjectileMineShooterCanTrigger')
+
+#: FO3/FNV PROJ DATA flags Explosion and Alt. Trigger: it explodes, on its proximity or timer.
+_FNV_FLAG_EXPLOSION_ALT = 0x02 | 0x04
+#: FO3/FNV PROJ DATA type Lobber (Skyrim's GrenadeProjectile).
+_FNV_TYPE_LOBBER = 2
+#: A fused-only projectile's proximity: positive stops Skyrim's grenade exploding on contact (tes_runtime_guns#thrown).
+FUSE_PROXIMITY = 1.0
 
 
 def _records(by_type: dict, master_export: dict, sig: str):
@@ -59,6 +81,19 @@ def index_gun_projectiles(by_type: dict, master_export: dict = None) -> int:
     """
     _AMMO_PROJECTILE.clear()
     _FORMLISTS.clear()
+    _FUSES.clear()
+    projectiles = list(_records(by_type, master_export, 'PROJ'))
+    _index_blasts(projectiles, _records(by_type, master_export, 'EXPL'))
+    _FUSES.update({get_formid(r, 'FormID') & 0xFFFFFF: get_float(r, 'DATA.AltTriggerTimer')
+                   for r in projectiles if is_fused(r)})
+    _LOBBERS.clear()
+    _LOBBERS.update(get_formid(r, 'FormID') & 0xFFFFFF for r in projectiles
+                    if get_int(r, 'DATA.Type') == _FNV_TYPE_LOBBER)
+    _MINES[:] = [get_formid(r, 'FormID') for r in projectiles if is_mine(r)]
+    _MINE_SETTINGS.clear()
+    for rec in reversed(list(_records(by_type, master_export, 'GMST'))):
+        if rec.get('EditorID') in MINE_SETTING_NAMES:
+            _MINE_SETTINGS[rec['EditorID']] = float(rec['DATA.Value'])
     _FORMLISTS.update(_formlist_members(by_type, master_export))
     votes = {}
     for rec in _records(by_type, master_export, 'WEAP'):
@@ -68,6 +103,52 @@ def index_gun_projectiles(by_type: dict, master_export: dict = None) -> int:
     for ammo, c in votes.items():
         _AMMO_PROJECTILE[ammo] = c.most_common(1)[0][0]
     return len(_AMMO_PROJECTILE)
+
+
+def _index_blasts(projectiles: list, explosions) -> None:
+    """Fill `_BLASTS` from each PROJ's DATA.Explosion and that EXPL's damage."""
+    damage = {get_formid(r, 'FormID') & 0xFFFFFF: get_float(r, 'DATA.Damage') for r in explosions}
+    _BLASTS.clear()
+    _BLASTS.update({get_formid(r, 'FormID') & 0xFFFFFF: damage.get(get_formid(r, 'DATA.Explosion') & 0xFFFFFF, 0.0)
+                    for r in projectiles if get_formid(r, 'DATA.Explosion')})
+
+
+def blast_damage(proj: int) -> float:
+    """The damage of the explosion a PROJ (plugin or master) sets off, 0 for none."""
+    return _BLASTS.get(proj & 0xFFFFFF, 0.0)
+
+
+def is_fused(rec: dict) -> bool:
+    """Whether a PROJ is a lobber that explodes on its timer alone: Explosion and Alt. Trigger, no proximity."""
+    flags = get_int(rec, 'DATA.Flags')
+    return (get_int(rec, 'DATA.Type') == _FNV_TYPE_LOBBER
+            and flags & _FNV_FLAG_EXPLOSION_ALT == _FNV_FLAG_EXPLOSION_ALT
+            and get_float(rec, 'DATA.AltTriggerProximity') <= 0.0 < get_float(rec, 'DATA.AltTriggerTimer'))
+
+
+def is_mine(rec: dict) -> bool:
+    """Whether a PROJ waits for an actor in range: Explosion and Alt. Trigger with a proximity (0x009bdf80)."""
+    flags = get_int(rec, 'DATA.Flags')
+    return (flags & _FNV_FLAG_EXPLOSION_ALT == _FNV_FLAG_EXPLOSION_ALT
+            and get_float(rec, 'DATA.AltTriggerProximity') > 0.0)
+
+
+def mine_block(file_of) -> dict:
+    """The guns sidecar's `mines` block: the authored settings and every mine PROJ as {id, file}.
+    See: docs/commentary/tes_runtime_guns.md#mines
+    """
+    return {**_MINE_SETTINGS,
+            'projectiles': [{'id': f'{fid & 0xFFFFFF:06X}', 'file': file_of(fid)} for fid in _MINES]}
+
+
+def is_lobber(proj: int) -> bool:
+    """Whether a PROJ (plugin or master) is a lobber: Skyrim's grenade, which flies only as a Havok body."""
+    return proj & 0xFFFFFF in _LOBBERS
+
+
+def fuse_seconds(proj: int) -> float:
+    """The fuse of a fused-only projectile (plugin or master), 0 for any other."""
+    return _FUSES.get(proj & 0xFFFFFF, 0.0)
 
 
 def gun_ammo(rec: dict) -> list:
@@ -105,15 +186,15 @@ def gun_sheathe_sounds(rec: dict, writer) -> tuple:
 
 
 def convert_PROJ(rec: dict, writer=None) -> bytes:
-    """A FNV PROJ as a TES5 PROJ of the same type and flags with the FNV
-    flight data (a bullet is a Missile: consumed on contact).
+    """A FNV PROJ as a TES5 PROJ of the same type, flags and flight data.
 
-    TES5 DATA (92 bytes, wbDefinitionsTES5): 0 flags u16, 2 type u16,
-    4 gravity, 8 speed, 12 range, 16 light, 20 muzzle flash light, 24 tracer
-    chance, 28/32 alt-trigger proximity/timer, 36 explosion, 40 sound,
-    44 muzzle flash duration, 48 fade, 52 impact force, 72 collision radius,
-    80 relaunch interval.
-    See: docs/commentary/tes4_export_falloutnv.md#formlists
+    TES5 DATA (92 bytes, wbDefinitionsTES5): 0 flags, 2 type, 4 gravity,
+    8 speed, 12 range, 16 light, 20 flash light, 24 tracer chance (0),
+    28/32 alt-trigger proximity (FUSE_PROXIMITY if fused)/timer,
+    36 explosion, 40 sound, 44 flash time, 48 fade, 52 impact force (0 on a
+    beam), 56/60 countdown/disable sound, 72 collision radius, 80 relaunch.
+    See: docs/commentary/tes4_export_falloutnv.md#no-tracers
+    See: docs/commentary/tes_runtime_guns.md#beam-impact-force
     """
     subs = pack_string_subrecord('EDID', get_str(rec, 'EditorID'))
     subs += pack_obnd(*(get_int(rec, f'OBND.{k}') for k in
@@ -128,22 +209,24 @@ def convert_PROJ(rec: dict, writer=None) -> bytes:
                else get_float(rec, 'DATA.Gravity'))
     ptype = get_int(rec, 'DATA.Type', 1)
     if ptype == _FNV_TYPE_CONTINUOUS_BEAM:
-        ptype = 0x04
+        ptype = _BEAM
     data = bytearray(92)
     struct.pack_into('<HH', data, 0, fnv_flags & _SHARED_FLAGS, ptype)
     struct.pack_into('<fff', data, 4, gravity,
                      get_float(rec, 'DATA.Speed', 3600.0),
                      max(get_float(rec, 'DATA.Range'), 60000.0))
     struct.pack_into('<II', data, 16, get_formid(rec, 'DATA.Light'), 0)
-    struct.pack_into('<fff', data, 24, get_float(rec, 'DATA.TracerChance'),
-                     get_float(rec, 'DATA.AltTriggerProximity'),
+    struct.pack_into('<fff', data, 24, 0.0,
+                     FUSE_PROXIMITY if is_fused(rec) else get_float(rec, 'DATA.AltTriggerProximity'),
                      get_float(rec, 'DATA.AltTriggerTimer'))
     struct.pack_into('<II', data, 36, get_formid(rec, 'DATA.Explosion'),
                      sndr_of(writer, get_formid(rec, 'DATA.Sound')))
     struct.pack_into('<fff', data, 44,
                      get_float(rec, 'DATA.MuzzleFlashDuration'),
                      get_float(rec, 'DATA.FadeDuration', 0.5),
-                     get_float(rec, 'DATA.ImpactForce', 1.0))
+                     0.0 if ptype == _BEAM else get_float(rec, 'DATA.ImpactForce', 1.0))
+    struct.pack_into('<II', data, 56, sndr_of(writer, get_formid(rec, 'DATA.CountdownSound')),
+                     sndr_of(writer, get_formid(rec, 'DATA.DisableSound')))
     struct.pack_into('<f', data, 72, 0.5)
     struct.pack_into('<f', data, 80, 0.25)
     subs += pack_subrecord('DATA', bytes(data))

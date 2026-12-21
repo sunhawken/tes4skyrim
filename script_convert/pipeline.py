@@ -12,18 +12,19 @@ import os
 import re
 import struct
 
+from core.spawn_guard import init_once_pool
 from core.worker_budget import worker_count
 
 from asset_convert.game_paths import (current_namespace,
                                       set_namespace)
 from script_convert.constants import (sanitize_name, papyrus_script_name,
-                                     REMOTE_HOLD, REMOTE_RELEASE,
+                                     CARRIED_SIGNATURES, REMOTE_HOLD, REMOTE_RELEASE,
                                      SERVICE_MENU_CALL, UDF_WIDE_TYPES,
                                      is_generated_script_type, script_prefix)
 from script_convert.conversation_sequence import (
     choice_tested_vars,
+    order_writes,
     sequence_gate,
-    split_choice_writes,
     split_counter_step,
     split_stage_advances,
     split_turn_handoff,
@@ -31,23 +32,36 @@ from script_convert.conversation_sequence import (
     stepped_gate,
 )
 from core.plugin_masters import masters_from_export_header
+from output_layout import MUSIC_MANIFEST, ledger_file
 from script_convert.cross_ref import CrossRefGraph
+from tes5_import.dialogue.scripted_greetings import GreetingIndex
 from script_convert.converter import ScriptConverter
 from script_convert.context_setup import (
-    build_xref, chargen_menu_plan, deploy_static_scripts, load_bounds_cache,
-    load_records, prepare_output_dir, quest_edids_by_fid,
+    build_xref, deploy_export_papyrus, deploy_static_scripts, load_bounds_cache,
+    load_chain_records, load_records, prepare_output_dir, quest_edids_by_fid,
     service_menu_topics, topic_reveals, add_topic_call)
+from script_convert.chargen_plan import chargen_menu_plan
 from script_convert.ownership import departed_owners, owner_key, write_owned
 from script_convert.message_menus import build_message_plan
 from script_convert.movie_last import movie_last
+from script_convert.evp_window import package_tests
+from script_convert.poll_wake import watched_reads
 from script_convert.commands_falloutnv import (quest_objective_indices,
+                                               set_objective_mirrors,
                                                set_quest_objectives)
 from script_convert.poll_interval import quest_script_delays
 from script_convert.redress import armor_names, redress_runs
+from script_convert.say_to_done import fragment_calls, say_to_done_hooks, say_to_done_topics
+from script_convert.package_fragments import package_fragment_name, package_psc, scene_fragment_name, scene_psc
+from tes5_import.packages.scripts_falloutnv import package_sections, package_texts
+from script_convert.terminal_plan import item_count, reachable_menus
+from script_convert.terminal_scripts import terminal_psc, terminal_script_name
+from tes5_import.record_types.world_falloutnv import is_fallout_export
+from tes5_import.base.objectives_falloutnv import objective_mirrors
 from script_convert.quest_fragments import (quest_fragment_psc,
                                             scripted_count, stage_fragments)
 from script_convert.say_durations import info_seconds, scan_voice_durations
-from script_convert.scro_refs import (preload_scro_refs, resolve_scro_aliases,
+from script_convert.scro_refs import (compiled_slots, preload_scro_refs, resolve_scro_aliases,
                                       scro_list)
 from script_convert.symbols import property_declarations, IMPLICIT_NAMES
 from script_convert.tes5.blocks import Kind, classify
@@ -61,8 +75,10 @@ from tes5_import.dialogue.conversations import (build_conversation_plan,
                                                 generate_driver_psc)
 from tes5_import.dialogue.say_topics import build_force_greet_slots
 from tes5_import.dialogue.say_topics import build_force_flee_slots
+from tes5_import.packages.use_weapon_calls import build_use_weapon_slots
 from tes5_import.dialogue.unlocks import (SAID_ONCE_PREFIX, build_unlock_plan,
                                           said_once_global)
+from tes5_import.dialogue.goodbye_fallback import GOODBYE_PREFIX, goodbye_says, property_type
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +94,7 @@ def _new_stats() -> dict:
         'scpt_total': 0, 'scpt_ok': 0, 'scpt_err': 0,
         'info_total': 0, 'info_ok': 0, 'info_err': 0,
         'qust_total': 0, 'qust_ok': 0, 'qust_err': 0,
+        'pack_ok': 0, 'pack_err': 0, 'term_ok': 0, 'term_err': 0,
         'todo_count': 0, 'errors': [],
         # script name (lower) -> OBSE user-function parameter types, in order.
         # Collected AS each script converts, so the cross-script cast pass is
@@ -97,11 +114,9 @@ def _load_music_cues(output_dir) -> dict:
     from pathlib import Path as _P
     from .constants import music_cue_editor_id, music_type_editor_id
 
-    # The manifest sits in the plugin's OUTPUT root; scripts are written to a
-    # subfolder of it, so walk up until it turns up.
     d = _P(output_dir).resolve()
     for _ in range(4):
-        cand = d / 'music_tracks.json'
+        cand = ledger_file(d, MUSIC_MANIFEST)
         if cand.is_file():
             break
         d = d.parent
@@ -142,7 +157,8 @@ def script_worker_init(xref, output_dir, info_reveals, service_topics,
                         music_cues=None, namespace=None,
                         quest_delays=None, quest_objectives=None,
                         conversation_starts=None, force_greet_slots=None,
-                        force_flee_slots=None, choice_tests=None):
+                        force_flee_slots=None, choice_tests=None, say_to_done=None,
+                        begin_scripts=False, objective_mirrors=None, use_weapon_slots=None):
     """Seed one worker with the parent state that spawning does not carry.
 
     `namespace` is installed FIRST: the generated-script prefix derives from
@@ -168,13 +184,17 @@ def script_worker_init(xref, output_dir, info_reveals, service_topics,
                        quest_script_vars=quest_script_vars or {},
                        quest_edid_by_fid=quest_edid_by_fid or {},
                        quest_delays=quest_delays or {},
-                       choice_tests=choice_tests or {})
+                       choice_tests=choice_tests or {},
+                       say_to_done=say_to_done or {},
+                       begin_scripts=begin_scripts)
     if quest_objectives:
         set_quest_objectives(quest_objectives)
+    set_objective_mirrors(objective_mirrors or {})
     # Class-level, so every ScriptConverter a worker builds sees the measured
     # voice-line lengths (per INFO for the Begin fragments, per topic for the
     # SayLine fallback).
     ScriptConverter.say_durations = say_durations or {}
+    ScriptConverter.fallout_source = bool(begin_scripts)
     # Topics a script drives via Say/SayTo.  Windows SPAWNS workers, so this
     # must be passed in explicitly -- a set built in the parent while scanning
     # scripts does not survive into the child, and an empty set here would
@@ -184,6 +204,7 @@ def script_worker_init(xref, output_dir, info_reveals, service_topics,
     ScriptConverter.conversation_starts = conversation_starts or {}
     ScriptConverter.force_greet_slots = force_greet_slots or {}
     ScriptConverter.force_flee_slots = force_flee_slots or {}
+    ScriptConverter.use_weapon_slots = use_weapon_slots or {}
     # script EditorID -> button-MessageBox MESG plan; the importer writes the
     # records this makes the converter reference (message_menus.py).
     ScriptConverter.message_menus = message_menus or {}
@@ -199,17 +220,19 @@ def script_worker_init(xref, output_dir, info_reveals, service_topics,
 
 
 def _script_worker_run(job):
+    """Convert one (kind, records) batch in a worker; its stats and the files it wrote."""
     kind, records = job
     ctx = _WORKER_CTX
     stats = _new_stats()
-    if kind == 'scpt':
-        _scpt_batch(records, ctx['output_dir'], ctx['xref'], stats)
-    elif kind == 'info':
-        _info_batch(records, ctx['output_dir'], ctx['xref'], stats,
-                    ctx['info_reveals'], ctx['service_topics'])
-    elif kind == 'qust':
-        _qust_batch(records, ctx['output_dir'], ctx['xref'], stats,
-                    ctx['stage_reveals'])
+    out, xref = ctx['output_dir'], ctx['xref']
+    batches = {
+        'scpt': lambda: _scpt_batch(records, out, xref, stats),
+        'info': lambda: _info_batch(records, out, xref, stats, ctx['info_reveals'], ctx['service_topics']),
+        'qust': lambda: _qust_batch(records, out, xref, stats, ctx['stage_reveals']),
+        'pack': lambda: _pack_batch(records, out, xref, stats),
+        'term': lambda: _term_batch(records, out, xref, stats),
+    }
+    batches[kind]()
     stats['written'] = _drain_written()
     return stats
 
@@ -245,10 +268,13 @@ def build_script_context(export_dir: str, output_dir: str) -> dict:
     shared = prepare_output_dir(output_dir, owner,
                                 departed_owners(output_dir, export_dir))
     bounds_cache = load_bounds_cache(export_dir)
-    _WRITTEN.extend(deploy_static_scripts(export_dir, output_dir, shared))
+    _WRITTEN.extend(deploy_static_scripts(export_dir, output_dir, shared)
+                    + deploy_export_papyrus(export_dir, output_dir))
     xref = build_xref(export_dir)
     by_type = load_records(export_dir, ('DIAL', 'INFO', 'QUST', 'SCPT', 'NPC_',
-                                        'MESG'))
+                                        'MESG', 'PACK', 'TERM'))
+    xref.greetings = GreetingIndex(by_type)
+    _index_script_reads(export_dir, xref)
     unlock_plan = build_unlock_plan(by_type)
     print(f'    AddTopic unlocks: {len(unlock_plan["gated"])} gated topics, '
           f'{len(unlock_plan["info_reveals"])} revealer INFOs')
@@ -257,6 +283,8 @@ def build_script_context(export_dir: str, output_dir: str) -> dict:
     scpt_work = [r for r in by_type['SCPT'] if r.get('SCTX', '').strip()]
     info_work = [r for r in by_type['INFO'] if r.get('FormID')]
     qust_work = [r for r in by_type['QUST'] if r.get('EditorID', '')]
+    pack_work = [r for r in by_type.get('PACK', ()) if package_sections(r)]
+    term_work = terminal_work(export_dir)
     print(f'  Converting {len(scpt_work)} SCPT / {len(info_work)} INFO / '
           f'{len(qust_work)} QUST scripts...')
     say_durations = scan_voice_durations(export_dir)
@@ -287,11 +315,22 @@ def build_script_context(export_dir: str, output_dir: str) -> dict:
                 conversation_starts,
                 build_force_greet_slots(by_type),
                 build_force_flee_slots(by_type),
-                choice_tested_vars(by_type.get('INFO', []), quest_script_vars, quest_edids))
+                choice_tested_vars(by_type.get('INFO', []), quest_script_vars, quest_edids),
+                say_to_done_hooks(by_type, say_topics),
+                is_fallout_export(by_type),
+                objective_mirrors(by_type),
+                build_use_weapon_slots(by_type))
     stats['written'] = _drain_written()
     return {'initargs': initargs, 'scpt_work': scpt_work,
-            'info_work': info_work, 'qust_work': qust_work, 'stats': stats,
+            'info_work': info_work, 'qust_work': qust_work, 'pack_work': pack_work, 'term_work': term_work, 'stats': stats,
             'owner': owner, 'shared': shared}
+
+
+def _index_script_reads(export_dir: str, xref) -> None:
+    """Give `xref` the variables each package tests and the variables each GameMode poll reads from other scripts."""
+    scripts = load_chain_records(export_dir, 'SCPT')
+    xref.package_tests = package_tests(load_chain_records(export_dir, 'PACK'), scripts, xref)
+    xref.watched_reads = watched_reads(scripts, xref)
 
 
 def _write_conversation_driver(export_dir: str, output_dir: str,
@@ -359,17 +398,16 @@ def convert_all_scripts(export_dir: str, output_dir: str, workers: int = None) -
                                        ctx['qust_work'])
     jobs = ([('scpt', c) for c in _chunk(scpt_work, 48)]
             + [('info', c) for c in _chunk(info_work, 128)]
-            + [('qust', c) for c in _chunk(qust_work, 8)])
+            + [('qust', c) for c in _chunk(qust_work, 8)]
+            + [('pack', c) for c in _chunk(ctx['pack_work'], 48)]
+            + [('term', c) for c in _chunk(ctx['term_work'], 32)])
     if workers <= 1 or len(jobs) <= 2:
         script_worker_init(*initargs)
         for job in jobs:
             _merge_stats(stats, _script_worker_run(job))
         _WORKER_CTX.clear()
     else:
-        from concurrent.futures import ProcessPoolExecutor
-        with ProcessPoolExecutor(max_workers=min(workers, len(jobs)),
-                                 initializer=script_worker_init,
-                                 initargs=initargs) as ex:
+        with init_once_pool(min(workers, len(jobs)), script_worker_init, initargs) as ex:
             for part in ex.map(_script_worker_run, jobs):
                 _merge_stats(stats, part)
 
@@ -378,11 +416,13 @@ def convert_all_scripts(export_dir: str, output_dir: str, workers: int = None) -
     _record_ownership(output_dir, ctx, stats['written'])
 
     total = stats['scpt_ok'] + stats['info_ok'] + stats['qust_ok']
-    errs = stats['scpt_err'] + stats['info_err'] + stats['qust_err']
+    errs = stats['scpt_err'] + stats['info_err'] + stats['qust_err'] + stats['pack_err'] + stats['term_err']
     print('\n  Script conversion complete:')
     print(f'    SCPT: {stats["scpt_ok"]}/{stats["scpt_total"]} converted')
     print(f'    INFO: {stats["info_ok"]}/{stats["info_total"]} fragments')
     print(f'    QUST: {stats["qust_ok"]}/{stats["qust_total"]} stage scripts')
+    print(f'    PACK: {stats["pack_ok"]}/{len(ctx["pack_work"])} package fragments')
+    print(f'    Terminals: {stats["term_ok"]}/{len(ctx["term_work"])} scripts')
     print(f'    Total: {total} converted, {errs} errors, {stats["todo_count"]} TODOs')
     if stats['errors']:
         # One line per DISTINCT failure, with a count and an example: 2,393
@@ -562,10 +602,13 @@ def primed_converter(rec: dict, xref: CrossRefGraph, source: str) -> ScriptConve
     formid = rec.get('FormID', '')
     conv = ScriptConverter(xref)
     preload_scro_refs(conv, rec, xref)
-    conv.set_scro_aliases(resolve_scro_aliases(source, scro_list(rec), xref))
+    conv.set_scro_aliases(resolve_scro_aliases(source, scro_list(rec), xref, compiled_slots(rec)))
     conv.sc.quest_delay = _WORKER_CTX.get('quest_delays', {}).get(
         formid.upper(), 0.0)
-    conv.sc.on_book = xref.attached_signatures(formid) == {'BOOK'}
+    attached = xref.attached_signatures(formid)
+    conv.sc.on_book = attached == {'BOOK'}
+    conv.sc.on_item = bool(attached & CARRIED_SIGNATURES)
+    conv.sc.on_object = bool(attached - {'', 'NPC_', 'CREA'})
     return conv
 
 
@@ -685,14 +728,15 @@ def _info_begin_fragment(body_lines: list, seq_gate: str,
 
 
 def _info_end_fragment(body_lines: list, seq_gate: str, reveals,
-                       service_kind, length: float) -> list:
-    """Fragment_0 (OnEnd): unlocks, the TES4 result, then LineEnded LAST.
+                       service_kind, length: float, done_calls=()) -> list:
+    """Fragment_0 (OnEnd): unlocks, the TES4 result, LineEnded, then the speaker's SayToDone.
 
     A poll waiting on this speaker must see the result's state writes before
     it can issue the next line. The body is gated only when it owns the
     handoff; when the QUEST SCRIPT advances the counter instead, the value has
     already moved on and gating here would discard the whole body.
     See: docs/commentary/script_convert.md#sequenced-fragment-surgery
+    See: docs/commentary/script_convert.md#saytodone
     """
     out = ['Function Fragment_0(ObjectReference akSpeakerRef)']
     out += [f'  {add_topic_call(ScriptConverter.topic_reveals, gname)}' for gname in reveals]
@@ -712,7 +756,7 @@ def _info_end_fragment(body_lines: list, seq_gate: str, reveals,
     if service_kind:
         out.append(SERVICE_MENU_CALL[service_kind])
     out.append(f'  TES4Polyfill.LineEnded(akSpeakerRef, {length:g})')
-    return out + ['EndFunction', '']
+    return out + list(done_calls) + ['EndFunction', '']
 
 
 #: Seconds past a line's own length after which its OnEnd counts as lost; an unvoiced line has no length.
@@ -805,6 +849,21 @@ def _first_say_only(lines: list) -> list:
     return ['  If TES4_firstSay', *('  ' + b for b in lines), '  EndIf']
 
 
+def _info_parts(rec: dict, result_script: str) -> tuple:
+    """(Begin, End) sources of an INFO: FO3/FNV's Begin runs as the line starts; TES4's all runs at its end.
+
+    See: docs/commentary/script_convert.md#fallout-begin-scripts
+    """
+    if not _WORKER_CTX.get('begin_scripts'):
+        return '', result_script
+    return rec.get('ResultScript') or '', rec.get('ResultScriptEnd') or ''
+
+
+def _convert_info_part(conv: ScriptConverter, source: str) -> list:
+    """One result-script part as TopicInfo fragment lines, a movie moved last ([] for none)."""
+    return movie_last(conv.convert_fragment(source, 'TopicInfo')) if source.strip() else []
+
+
 def _info_fragment_psc(rec: dict, xref: CrossRefGraph, reveals: list,
                        service_kind: str) -> tuple:
     """(script name, Papyrus source) of one INFO's TES4_TIF__<fid> fragment.
@@ -814,17 +873,19 @@ def _info_fragment_psc(rec: dict, xref: CrossRefGraph, reveals: list,
     """
     formid = rec['FormID']
     result_script = info_result_script(rec)
-    body_lines, prop_refs, conv = [], {}, None
+    body_lines, begun, prop_refs, conv = [], [], {}, None
     if result_script.strip():
         conv = primed_converter(rec, xref, result_script)
-        body_lines = movie_last(conv.convert_fragment(result_script, 'TopicInfo'))
+        begun, body_lines = (_convert_info_part(conv, part) for part in _info_parts(rec, result_script))
         prop_refs = dict(conv.sc.property_refs)
+        begun = redress_runs(begun, armor_names(prop_refs))
         body_lines = redress_runs(body_lines, armor_names(prop_refs))
     length = info_seconds(ScriptConverter.say_durations, formid)
     seq_gate = sequence_gate(rec, _WORKER_CTX.get('quest_script_vars') or {},
                              _WORKER_CTX.get('quest_edid_by_fid') or {})
     tested = (_WORKER_CTX.get('choice_tests') or {}).get(int(formid, 16) & 0xFFFFFF, ())
-    early, body_lines = split_choice_writes(body_lines, tested)
+    early, body_lines = order_writes(begun, body_lines, tested, rec, _WORKER_CTX.get('quest_script_vars') or {},
+                                     _WORKER_CTX.get('quest_edid_by_fid') or {})
     own = said_once_global(int(formid, 16) & 0xFFFFFF)
     once = own in reveals and not seq_gate and bool(early or body_lines)
     if once:
@@ -833,7 +894,7 @@ def _info_fragment_psc(rec: dict, xref: CrossRefGraph, reveals: list,
     out = [f'ScriptName {script_name} extends TopicInfo Hidden', '']
     out += ['Bool TES4_firstSay', ''] if once else []
     declared = {gname.lower() for gname in reveals}
-    out += [f'GlobalVariable Property {gname} Auto' for gname in reveals]
+    out += [f'{property_type(gname)} Property {gname} Auto' for gname in reveals]
     if prop_refs:
         out += property_declarations(prop_refs, declared)
     if declared:
@@ -844,12 +905,50 @@ def _info_fragment_psc(rec: dict, xref: CrossRefGraph, reveals: list,
         + _said_once_lines(int(formid, 16) & 0xFFFFFF, reveals) + early, xref.holds)
     end = _info_end_fragment(
         body_lines, seq_gate,
-        [g for g in reveals if not g.startswith(SAID_ONCE_PREFIX)],
-        service_kind, length)
+        [g for g in reveals if not g.startswith((SAID_ONCE_PREFIX, GOODBYE_PREFIX))],
+        service_kind, length,
+        fragment_calls((_WORKER_CTX.get('say_to_done') or {}).get((rec.get('ParentDIAL') or '').upper(), ()))
+        + goodbye_says(reveals))
     out += _end_watch(begin, end, length)
     if conv is not None:
         out.extend(conv.get_cell_family_helpers())
     return script_name, '\n'.join(out)
+
+
+def _pack_batch(records: list, output_dir: str, xref: CrossRefGraph, stats: dict):
+    """Write the fragment script of every FO3/FNV package with a section to run, and a conversation's scene script.
+
+    See: docs/commentary/script_convert.md#package-fragments
+    """
+    for rec in records:
+        try:
+            write_psc(output_dir, package_fragment_name(rec['FormID']), package_psc(rec, xref))
+            if rec.get('PKDD.Type') == 'Conversation':
+                write_psc(output_dir, scene_fragment_name(rec['FormID']), scene_psc(rec, xref))
+            stats['pack_ok'] += 1
+        except Exception as e:
+            stats['pack_err'] += 1
+            stats['errors'].append(f'PACK {rec.get("FormID")}: {e}')
+
+
+def terminal_work(export_dir: str) -> list:
+    """Each FO3/FNV terminal with menu items, as its reachable menus (terminal_plan.reachable_menus)."""
+    terms = {r['FormID'].upper(): r for r in load_records(export_dir, ('TERM',)).get('TERM', ())}
+    return [reachable_menus(r, terms) for r in terms.values() if item_count(r)]
+
+
+def _term_batch(work: list, output_dir: str, xref: CrossRefGraph, stats: dict):
+    """Write the TM_ script of every terminal with menu items.
+
+    See: docs/commentary/script_convert.md#terminals
+    """
+    for menus in work:
+        try:
+            write_psc(output_dir, terminal_script_name(menus[0]['FormID']), terminal_psc(menus, xref))
+            stats['term_ok'] += 1
+        except Exception as e:
+            stats['term_err'] += 1
+            stats['errors'].append(f'TERM {menus[0].get("FormID")}: {e}')
 
 
 def _qust_batch(records: list, output_dir: str, xref: CrossRefGraph,
@@ -985,16 +1084,15 @@ def build_vmad_quest_fragments(quest_edid: str, stage_fragments: list[tuple[int,
     return bytes(buf)
 
 
-# `[set X to] [ref.]Say[To] [target] <TopicEDID> [flags]` in raw TES4 script
-# text.  Both forms are matched in one pass; which capture holds the topic
-# depends on whether this was SayTo (target first) or Say (topic first).
+#: `[ref.]Say[To] [target][,] <TopicEDID>`: SayTo puts the target first, and TES4 allows a comma after it.
 _TES4_SAY_RE = re.compile(
-    r'\b(?:\w+\s*\.\s*)?say(to)?\s+(\w+)(?:\s+(\w+))?', re.IGNORECASE)
+    r'\b(?:\w+\s*\.\s*)?say(to)?\s+(\w+)(?:\s*,\s*(\w+)|\s+(\w+))?', re.IGNORECASE)
 
 
 def scan_say_topic_fids(by_type: dict) -> set:
     """DIAL FormIDs (upper hex, as INFO.ParentDIAL stores them) whose topic a
-    script drives via Say/SayTo or a StartConversation walk reaches.
+    script drives via Say/SayTo, a StartConversation walk reaches, or the export
+    marks `ScriptSaid=1` (a source whose scripts are not TES4 text: Redguard's lines).
 
     Keyed by FORMID, not EditorID: an INFO record carries only
     `ParentDIAL=000000AA`, so the emitter would otherwise have to resolve a
@@ -1007,8 +1105,19 @@ def scan_say_topic_fids(by_type: dict) -> set:
     for rec in by_type.get('DIAL', []):
         edid = (rec.get('EditorID') or '').strip().lower()
         fid = (rec.get('FormID') or '').strip().upper()
-        if fid and ((edid and edid in names) or int(fid, 16) in walked):
+        if fid and ((edid and edid in names) or int(fid, 16) in walked or rec.get('ScriptSaid') == '1'):
             out.add(fid)
+    return out
+
+
+def _said_topics(line: str, dial_edids: set) -> set:
+    """The topic EditorIDs (lowercase) one script line's Say / SayTo calls name; SayTo names the target first."""
+    out = set()
+    for m in _TES4_SAY_RE.finditer(line):
+        first, second = m.group(2), m.group(3) or m.group(4)
+        cand = next((c for c in ((second, first) if m.group(1) else (first,)) if c and c.lower() in dial_edids), '')
+        if cand:
+            out.add(cand.lower())
     return out
 
 
@@ -1027,25 +1136,13 @@ def scan_say_topics(by_type: dict) -> set:
     if not dial_edids:
         return set()
 
+    texts = [rec.get(field) or '' for kind in ('SCPT', 'INFO', 'QUST') for rec in by_type.get(kind, [])
+             for field in ('SCTX', 'ResultScript', 'ResultScriptEnd', 'ScriptText')]
     topics = set()
-    for kind in ('SCPT', 'INFO', 'QUST'):
-        for rec in by_type.get(kind, []):
-            for field in ('SCTX', 'ResultScript', 'ResultScriptEnd',
-                          'ScriptText'):
-                text = rec.get(field) or ''
-                if not text:
-                    continue
-                for raw in text.splitlines():
-                    line = raw.split(';', 1)[0]
-                    for m in _TES4_SAY_RE.finditer(line):
-                        is_to = bool(m.group(1))
-                        first, second = m.group(2), m.group(3)
-                        # SayTo names the TARGET first, then the topic.
-                        for cand in ((second, first) if is_to else (first,)):
-                            if cand and cand.lower() in dial_edids:
-                                topics.add(cand.lower())
-                                break
-    return topics
+    for text in texts + package_texts(by_type):
+        for raw in text.splitlines():
+            topics |= _said_topics(raw.split(';', 1)[0], dial_edids)
+    return topics | say_to_done_topics(by_type.get('SCPT', []), dial_edids)
 
 
 def info_needs_fragment(rec: dict, info_reveals: dict = None,
@@ -1159,14 +1256,14 @@ def build_vmad_info_fragment(info_formid: str, property_values: dict = None,
 
 
 def build_vmad_package_fragment(script_name: str, value_props: dict = None, object_props: dict = None,
-                                on_begin: str = '', on_end: str = 'Fragment_0') -> bytes:
-    """VMAD attaching `script_name` to a PACK: function `on_begin` runs OnBegin, `on_end` OnEnd ('' for none).
+                                on_begin: str = '', on_end: str = 'Fragment_0', on_change: str = '') -> bytes:
+    """VMAD attaching `script_name` to a PACK: functions `on_begin` / `on_end` / `on_change` ('' for none).
 
     xEdit wbVMADFragmentedPACK: the script block, then bind version 2, flags
-    (bit0 = OnBegin, bit1 = OnEnd), FileName, and one entry per set flag bit, OnBegin first.
+    (bit0 OnBegin, bit1 OnEnd, bit2 OnChange), FileName, and one entry per set flag bit in that order.
     """
-    fragments = [name for name in (on_begin, on_end) if name]
-    flags = (0x01 if on_begin else 0) | (0x02 if on_end else 0)
+    fragments = [name for name in (on_begin, on_end, on_change) if name]
+    flags = (0x01 if on_begin else 0) | (0x02 if on_end else 0) | (0x04 if on_change else 0)
     buf = build_vmad_object_script(script_name, object_props, value_props)
     buf += struct.pack('<bB', 2, flags) + _pack_wstring(script_name)
     for name in fragments:
@@ -1174,64 +1271,33 @@ def build_vmad_package_fragment(script_name: str, value_props: dict = None, obje
     return buf
 
 
-# Papyrus property object-type codes for the VMAD property record (objectFormat 2).
-#   1 = Object (FormID + alias), 2 = wstring, 3 = Int32, 4 = Float, 5 = Bool
-_VMAD_PROP_OBJECT = 1
-_VMAD_PROP_INT = 3
-_VMAD_PROP_FLOAT = 4
-_VMAD_PROP_BOOL = 5
+def build_vmad_scene_fragment(script_name: str, object_props: dict = None, on_begin: str = 'Fragment_0',
+                              on_end: str = 'Fragment_1') -> bytes:
+    """VMAD attaching `script_name` to a SCEN: its OnBegin and OnEnd functions, no phase fragments.
+
+    xEdit wbVMADFragmentedSCEN: the script block, then bind version 2, flags (bit0 OnBegin, bit1 OnEnd),
+    FileName, one entry per set flag in that order, and a u16 count of phase fragments.
+    """
+    fragments = [name for name in (on_begin, on_end) if name]
+    flags = (0x01 if on_begin else 0) | (0x02 if on_end else 0)
+    buf = build_vmad_object_script(script_name, object_props)
+    buf += struct.pack('<bB', 2, flags) + _pack_wstring(script_name)
+    for name in fragments:
+        buf += struct.pack('<B', 1) + _pack_wstring(script_name) + _pack_wstring(name)
+    return buf + struct.pack('<H', 0)
+
+
+#: VMAD property type codes (objectFormat 2): Object, Int32, Float, Bool, Object array.
+_VMAD_PROP_OBJECT, _VMAD_PROP_INT, _VMAD_PROP_FLOAT, _VMAD_PROP_BOOL, _VMAD_PROP_OBJECT_ARRAY = 1, 3, 4, 5, 11
+#: VMAD array type codes: String, Int32 and Float arrays.
+_VMAD_PROP_STRING_ARRAY, _VMAD_PROP_INT_ARRAY, _VMAD_PROP_FLOAT_ARRAY = 12, 13, 14
 
 
 def build_vmad_object_script(script_name: str,
                              object_props: dict = None,
                              value_props: dict = None) -> bytes:
-    """Build VMAD binary attaching a single Papyrus script to an object record.
-
-    Unlike QUST/INFO VMADs this has NO fragment section — plain object scripts
-    (ACTI/CONT/DOOR/FLOR/… on their placed instances or, as here, on the base
-    record) run their own event handlers (OnActivate, OnLoad, …) directly.
-
-    Args:
-        script_name: full Papyrus script name (e.g. 'TES4_SE07AltarScript').
-        object_props: {property_name: formid_int} — Object-typed properties
-            bound to a record FormID (records/spells/quests/globals/actors).
-        value_props: {property_name: (kind, value)} — literal-valued properties
-            where kind is 'int' | 'float' | 'bool'.  Optional; usually the
-            script's non-ref locals stay unbound and default to 0.
-
-    Returns VMAD binary data (version 5, objectFormat 2).
-    """
-    object_props = object_props or {}
-    value_props = value_props or {}
-    buf = bytearray()
-
-    # VMAD header
-    buf += struct.pack('<HH', 5, 2)   # version=5, objectFormat=2
-
-    # Attached scripts: exactly 1
-    buf += struct.pack('<H', 1)
-    buf += _pack_wstring(script_name)
-    buf += struct.pack('<B', 0)       # flags=0
-
-    total_props = len(object_props) + len(value_props)
-    buf += struct.pack('<H', total_props)
-    for pname, fid in object_props.items():
-        buf += _pack_wstring(pname)
-        buf += struct.pack('<BB', _VMAD_PROP_OBJECT, 1)   # type=Object, status=Edited
-        buf += struct.pack('<HhI', 0, -1, fid)            # unused=0, alias=-1, FormID
-    for pname, (kind, value) in value_props.items():
-        buf += _pack_wstring(pname)
-        if kind == 'float':
-            buf += struct.pack('<BB', _VMAD_PROP_FLOAT, 1)
-            buf += struct.pack('<f', float(value))
-        elif kind == 'bool':
-            buf += struct.pack('<BB', _VMAD_PROP_BOOL, 1)
-            buf += struct.pack('<B', 1 if value else 0)
-        else:  # int
-            buf += struct.pack('<BB', _VMAD_PROP_INT, 1)
-            buf += struct.pack('<i', int(value))
-
-    return bytes(buf)
+    """Object VMAD: one script, `object_props` and typed `value_props`."""
+    return struct.pack('<HHH', 5, 2, 1) + _script_entry(script_name, object_props, value_props)
 
 
 def append_vmad_object_script(existing: bytes, script_name: str,
@@ -1239,50 +1305,55 @@ def append_vmad_object_script(existing: bytes, script_name: str,
                               value_props: dict = None) -> bytes:
     """Add one more attached script to an already-built object VMAD.
 
-    build_vmad_object_script writes a fixed "attached scripts = 1" count, so a
-    record that needs TWO scripts (a converted TES4 creature SCRI *and* the
-    generated TES4_GhostDissolve) has to have the count bumped and the second
-    script's entry concatenated.  `existing` may be empty, in which case this
-    is just build_vmad_object_script.
-
-    Both scripts then run side by side, which is what Skyrim does natively --
-    a record's VMAD is a list, and each attached script gets its own event
-    handlers.  Layout is otherwise identical (version 5, objectFormat 2), and
-    the entries after the count are a flat sequence, so appending is safe
-    without reparsing the first script's properties.
+    A record's VMAD is a script list, and each attached script gets its own
+    event handlers; the entries after the count are a flat sequence, so the
+    count is bumped and the new entry appended without reparsing the first.
+    `existing` may be empty, in which case this is build_vmad_object_script.
     """
     if not existing:
-        return build_vmad_object_script(script_name, object_props,
-                                        value_props)
-
-    # header is <H version><H objectFormat><H scriptCount>
+        return build_vmad_object_script(script_name, object_props, value_props)
     version, obj_format, count = struct.unpack_from('<HHH', existing, 0)
-    body = existing[6:]
+    return (struct.pack('<HHH', version, obj_format, count + 1) + existing[6:]
+            + _script_entry(script_name, object_props, value_props))
 
-    tail = bytearray()
-    tail += _pack_wstring(script_name)
-    tail += struct.pack('<B', 0)                 # flags=0
+
+def build_vmad_quest_script(script_name: str, value_props: dict) -> bytes:
+    """Quest VMAD: one attached script with typed `value_props`, no fragments, no alias scripts."""
+    return (struct.pack('<HHH', 5, 2, 1) + _script_entry(script_name, None, value_props)
+            + struct.pack('<bH', 2, 0) + _pack_wstring('') + struct.pack('<h', 0))
+
+
+def _script_entry(script_name: str, object_props: dict = None,
+                  value_props: dict = None) -> bytes:
+    """One attached script: its name, flags 0, then its properties (status Edited)."""
     object_props = object_props or {}
     value_props = value_props or {}
-    tail += struct.pack('<H', len(object_props) + len(value_props))
+    out = _pack_wstring(script_name) + struct.pack('<BH', 0, len(object_props) + len(value_props))
     for pname, fid in object_props.items():
-        tail += _pack_wstring(pname)
-        tail += struct.pack('<BB', _VMAD_PROP_OBJECT, 1)
-        tail += struct.pack('<HhI', 0, -1, fid)
+        out += _pack_wstring(pname) + struct.pack('<BBHhI', _VMAD_PROP_OBJECT, 1, 0, -1, fid)
     for pname, (kind, value) in value_props.items():
-        tail += _pack_wstring(pname)
-        if kind == 'float':
-            tail += struct.pack('<BB', _VMAD_PROP_FLOAT, 1)
-            tail += struct.pack('<f', float(value))
-        elif kind == 'bool':
-            tail += struct.pack('<BB', _VMAD_PROP_BOOL, 1)
-            tail += struct.pack('<B', 1 if value else 0)
-        else:
-            tail += struct.pack('<BB', _VMAD_PROP_INT, 1)
-            tail += struct.pack('<i', int(value))
+        out += _pack_wstring(pname) + _property_value(kind, value)
+    return out
 
-    return (struct.pack('<HHH', version, obj_format, count + 1)
-            + body + bytes(tail))
+
+def _property_value(kind: str, value) -> bytes:
+    """A literal property's type byte, status and payload."""
+    if kind == 'float':
+        return struct.pack('<BBf', _VMAD_PROP_FLOAT, 1, float(value))
+    if kind == 'bool':
+        return struct.pack('<BBB', _VMAD_PROP_BOOL, 1, 1 if value else 0)
+    if kind == 'object':
+        return struct.pack('<BBHhI', _VMAD_PROP_OBJECT, 1, 0, -1, value)
+    if kind == 'objects':
+        return (struct.pack('<BBI', _VMAD_PROP_OBJECT_ARRAY, 1, len(value))
+                + b''.join(struct.pack('<HhI', 0, -1, fid) for fid in value))
+    if kind == 'ints':
+        return struct.pack(f'<BBI{len(value)}i', _VMAD_PROP_INT_ARRAY, 1, len(value), *value)
+    if kind == 'floats':
+        return struct.pack(f'<BBI{len(value)}f', _VMAD_PROP_FLOAT_ARRAY, 1, len(value), *value)
+    if kind == 'strings':
+        return struct.pack('<BBI', _VMAD_PROP_STRING_ARRAY, 1, len(value)) + b''.join(map(_pack_wstring, value))
+    return struct.pack('<BBi', _VMAD_PROP_INT, 1, int(value))
 
 
 def _pack_wstring(s: str) -> bytes:

@@ -32,16 +32,27 @@ import struct
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from asset_convert.lod.esm_scan import plugin_masters
+from asset_convert.sources import output_files
+from asset_convert.sources.hybrid_assets import MOD_NAME as HYBRID_MOD, is_hybrid
+from output_layout import BODY_SLOTS_PATCH, GAME_SELECT, ledger_file, record_dir
 from core.chargen_source import candidates
+from core.runtime_paths import OLD_RUNTIMES, RUNTIME_NAME
 from core.subprocess_flags import POPEN_FLAGS
 from source_paths import find_game_path
-from tools.live import crash_capture, fail_snapshot, hidden_launch, instance_lock, obs_record, silences, tes4_cases
+from tools.disasm import address_lib
+from tools.live import (crash_capture, engine_fixes, exe_builds, fail_snapshot, hidden_launch, instance_lock, obs_record, runtime_input,
+                        silences, tes4_cases)
 from tools.live.game_bridge import Bridge, BridgeError
+from PIL import Image
 from tools.navmesh import navmesh_rescue
-from tools.release.package_runtime_dll import (EXPORT_ROOT, MOD_NAME, MODS, chargen_table,
-                                               configured_choice, morrowind_menus)
+from asset_convert.ui.menu_art import ICON_SETS, STYLES
+from tools.release.package_runtime_dll import (EXPORT_ROOT, chargen_table, configured_choice,
+                                               fallout_menus, morrowind_menus)
+from tools.release.make_runtime_mcm import mcm_files
+from tools.release.runtime_files import MOD_NAME, MODS
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 #: Instance 1's folder; instance N > 1 lives in "<this> N" with its own pipe and desktop.
@@ -50,50 +61,54 @@ INSTANCE = FIRST_INSTANCE
 PROFILE = os.path.join(INSTANCE, '_profile')
 DOCUMENTS = os.path.join(PROFILE, 'Documents')
 LOCAL_APPDATA = os.path.join(PROFILE, 'LocalAppData')
-MY_GAMES = os.path.join(DOCUMENTS, 'My Games', 'Skyrim Special Edition')
+#: The build this instance runs (tools/live/exe_builds.py).
+BUILD = exe_builds.chosen(INSTANCE)
+MY_GAMES = os.path.join(DOCUMENTS, 'My Games', BUILD.my_games)
 PID_FILE = os.path.join(PROFILE, 'pid.txt')
 #: The test instance's own bridge pipe, never the player's tes_game_bridge.
 PIPE = r'\\.\pipe\tes_test_bridge'
 DESKTOP = 'TESConversionTest'
-WINDOW_CLASS = 'Skyrim Special Edition'
 MENU_MANAGER_ID = 400327
-#: tes_runtime/common/engine_ids.h: BSFixedString ctor, UIManager::AddMessage, UIManager singleton.
-FIXED_STRING_CTOR_ID = 69161
-UI_ADD_MESSAGE_ID = 13631
-UI_MANAGER_ID = 400445
-#: UI message kForceHide; kHide (3) leaves a MessageBoxMenu open.
-MESSAGE_FORCE_HIDE = 4
 #: MainMenu's `StartNewGame` callback (1.6.1170 0x9426a0), what clicking New runs.
 NEW_GAME_ID = 52118
 #: MessageBoxMenu's `buttonPress` callback (1.6.1170 0x94bbe0): runs the box's own callback.
 BUTTON_PRESS_ID = 52279
+#: BGSSaveLoadManager singleton (1.6.1170 0x317abf0) and its QueueSaveLoadTask (0x612d70), Game.RequestSave's pair.
+SAVE_MANAGER_ID, QUEUE_SAVE_TASK_ID = 403340, 35769
+#: The task Game.RequestSave queues (its native, 1.6.1170 0xa0d2b0): a normal save at the engine's save point.
+REQUEST_SAVE = 0xF0000080
+#: The message-box queue (tes_runtime/tes/ids.h kMessageBoxQueue): array, count at +0x10; buttons at box +0x30.
+MESSAGE_BOX_QUEUE_ID = 406362
 #: Startup popups that pause the game, RTTI class -> registered menu name.
 STARTUP_POPUPS = (('MessageBoxMenu', 'MessageBoxMenu'), ('loginMenu@LoginMenu', 'Login Menu'))
 LOADING_MENU = 'LoadingMenu'
-UNPACKED_EXE = (r'C:\Program Files (x86)\Steam\steamapps\content\app_489830'
-                r'\depot_489833\SkyrimSE.1.6.1170.unpacked.exe')
-SKSE_DLL = 'skse64_1_6_1170.dll'
-#: The SKSE release archive, extracted here: its Data\Scripts are the .pex its Papyrus functions need.
-SKSE_RELEASE = os.path.join(INSTANCE, '_skse')
-ADDRESS_LIBRARY = os.path.join('SKSE', 'Plugins', 'versionlib-1-6-1170-0.bin')
+#: SSE Engine Fixes and its preloader, fetched once for every instance (`tools.live.engine_fixes fetch`).
+ENGINE_FIXES = os.path.join(FIRST_INSTANCE, '_enginefixes')
+#: Face Discoloration Fix in the user's mod staging, linked into every build: without it NPC faces render dark.
+FACE_FIX = r'C:\Other Games\Mod Staging\skyrimse\Face Discoloration Fix SE-42441-1-0-3-1664040600\SKSE\Plugins\FaceGenFixes.dll'
+
+#: The log LegacyRuntime writes under the profile's SKSE folder; both case tools read it.
+RUNTIME_LOG = RUNTIME_NAME + '.log'
 SANDBOX_DLL = os.path.join(REPO, 'game_bridge', 'sandbox', 'TESSandbox.dll')
 BRIDGE_DLL = os.path.join(REPO, 'game_bridge', 'TESGameBridge.dll')
 #: Game-root files the vanilla game and SKSE need; the CK, mod loaders and ENB stay out.
 ROOT_FILES = ('steam_api64.dll', 'bink2w64.dll', 'd3dcompiler_46.dll', 'tbb.dll',
               'tbbmalloc.dll', 'Skyrim_Default.ini', 'Low.ini', 'Medium.ini', 'High.ini',
-              'Ultra.ini', SKSE_DLL)
-#: The vanilla masters and archives; Creation Club content is left out on purpose.
-DATA_FILES = ('Skyrim.esm', 'Update.esm', 'Dawnguard.esm', 'HearthFires.esm',
-              'Dragonborn.esm', '_ResourcePack.esl', '_ResourcePack.bsa',
-              'MarketplaceTextures.bsa')
-#: Tick unfocused, no intro, no Bethesda.net "Thanks for buying" box, no idle camera orbit around the player.
-SKYRIM_INI = (('General', 'bAlwaysActive', '1'), ('General', 'sIntroSequence', ''),
+              'Ultra.ini')
+#: Tick unfocused; no intro, Bethesda.net box, idle camera orbit or game-pausing tutorials; Papyrus log on.
+SKYRIM_INI = (('General', 'bAlwaysActive', '1'), ('General', 'sIntroSequence', ''), ('Interface', 'bShowTutorials', '0'),
               ('Bethesda.net', 'bEnablePlatform', '0'), ('Bethesda.net', 'bAutoSkipMainMenuLogin', '1'),
-              ('Camera', 'fAutoVanityModeDelay', '1000000'))
+              ('Camera', 'fAutoVanityModeDelay', '1000000'), ('Papyrus', 'bEnableLogging', '1'))
 #: Low preset + a small hidden window; FULL volume (sandbox mutes): docs/commentary/headless_testing.md#sandbox-mute
 PREFS_INI = (('Display', 'bFull Screen', '0'), ('Display', 'bBorderless', '1'),
              ('Display', 'iSize W', '640'), ('Display', 'iSize H', '360'),
              ('AudioMenu', 'fAudioMasterVolume', '1.0000'), ('General', 'bUpsellOwned', '1'))
+#: The sandbox's audio switch: '1' muted, '0' unmuted, SANDBOX_QUIET a recorded run's level (game_bridge/sandbox).
+SANDBOX_MUTE = 'TES_SANDBOX_MUTE'
+#: A recorded run's game audio: unmuted at about -40 dB, so OBS's capture of the game measures every sound.
+SANDBOX_QUIET = '2'
+#: The running block's `--ini` settings as (file, (section, key, value)), which `launch` applies last.
+_RUN_INI = []
 #: The window size of a recorded run (`--record`), width then height.
 RECORD_SIZE = (('Display', 'iSize W', '2560'), ('Display', 'iSize H', '1440'))
 #: Skyrim.ini lines of a recorded run: field of view 90 (the user's choice; the game's own is ~65).
@@ -107,7 +122,8 @@ def instance_folder(slot: int) -> str:
 
 def my_games(slot: int) -> str:
     """Test instance `slot`'s My Games folder (SKSE logs, Saves)."""
-    return os.path.join(instance_folder(slot), '_profile', 'Documents', 'My Games', 'Skyrim Special Edition')
+    folder = instance_folder(slot)
+    return os.path.join(folder, '_profile', 'Documents', 'My Games', exe_builds.chosen(folder).my_games)
 
 
 def use_instance(slot: int) -> None:
@@ -115,9 +131,10 @@ def use_instance(slot: int) -> None:
 
     See: docs/commentary/headless_testing.md#parallel-instances
     """
-    global INSTANCE, PROFILE, DOCUMENTS, LOCAL_APPDATA, MY_GAMES, PID_FILE, PIPE, DESKTOP
+    global INSTANCE, PROFILE, DOCUMENTS, LOCAL_APPDATA, MY_GAMES, PID_FILE, PIPE, DESKTOP, BUILD
     suffix = '' if slot == 1 else ' %d' % slot
     INSTANCE = instance_folder(slot)
+    BUILD = exe_builds.chosen(INSTANCE)
     PROFILE = os.path.join(INSTANCE, '_profile')
     DOCUMENTS = os.path.join(PROFILE, 'Documents')
     LOCAL_APPDATA = os.path.join(PROFILE, 'LocalAppData')
@@ -133,7 +150,7 @@ def share_saves() -> None:
     Never `rmtree` a profile holding it: rmtree follows the junction into instance 1's saves.
     """
     saves = os.path.join(MY_GAMES, 'Saves')
-    first = os.path.join(FIRST_INSTANCE, '_profile', 'Documents', 'My Games', 'Skyrim Special Edition', 'Saves')
+    first = os.path.join(FIRST_INSTANCE, '_profile', 'Documents', 'My Games', BUILD.my_games, 'Saves')
     if INSTANCE == FIRST_INSTANCE or os.path.exists(saves):
         return
     os.makedirs(MY_GAMES, exist_ok=True)
@@ -141,18 +158,32 @@ def share_saves() -> None:
     subprocess.run(['cmd', '/c', 'mklink', '/J', saves, first], check=True, capture_output=True, **POPEN_FLAGS)
 
 
-def steam_dir() -> str:
-    """The Steam install's game root, from the registry."""
-    data = find_game_path('skyrimse')
+def steam_dir(game: str = 'skyrimse') -> str:
+    """The `game` install's root (Skyrim SE by default), from the registry."""
+    data = find_game_path(game)
     if not data:
-        sys.exit('Skyrim SE install not found in the registry')
+        sys.exit('%s install not found in the registry' % game)
     return os.path.dirname(data)
+
+
+def same_drive(src: str) -> str:
+    """`src`, or for one on another drive than the instances its copy beside instance 1, made or refreshed once."""
+    if os.path.splitdrive(src)[0].lower() == os.path.splitdrive(INSTANCE)[0].lower():
+        return src
+    drive, rest = os.path.splitdrive(os.path.abspath(src))
+    copy = os.path.join(FIRST_INSTANCE, '_other_drive', drive.rstrip(':'), rest.lstrip(r'\/'))
+    if not os.path.isfile(copy) or os.path.getsize(copy) != os.path.getsize(src):
+        os.makedirs(os.path.dirname(copy), exist_ok=True)
+        shutil.copyfile(src, copy + '.part')
+        os.replace(copy + '.part', copy)
+    return copy
 
 
 def link(src: str, dst: str) -> None:
     """Hard-links `src` to `dst` inside the instance, replacing a stale `dst`."""
     if not os.path.isfile(src):
         sys.exit('missing source file: %s' % src)
+    src = same_drive(src)
     if os.path.exists(dst):
         if os.path.samefile(src, dst):
             return
@@ -190,9 +221,19 @@ def set_ini(text: str, settings) -> str:
     return '\n'.join(lines) + '\n'
 
 
+def ini_path(name: str) -> str:
+    """The profile's INI `name`; Skyrim.ini is the build's own name for it (VR's SkyrimVR.ini)."""
+    return os.path.join(MY_GAMES, BUILD.skyrim_ini if name == 'Skyrim.ini' else name)
+
+
+def plugins_txt() -> str:
+    """The profile's Plugins.txt."""
+    return os.path.join(LOCAL_APPDATA, BUILD.my_games, 'Plugins.txt')
+
+
 def apply_ini(name: str, settings, base: str = None) -> None:
     """Sets `settings` in the profile's INI `name`, on top of `base` or the file as it is."""
-    path = os.path.join(MY_GAMES, name)
+    path = ini_path(name)
     if base is None:
         try:
             with open(path, encoding='utf-8', errors='replace') as f:
@@ -220,34 +261,76 @@ def write_profile(root: str, plugins) -> None:
     os.makedirs(MY_GAMES, exist_ok=True)
     write_skyrim_ini(root)
     write_prefs(root, 'Low.ini')
-    plugin_dir = os.path.join(LOCAL_APPDATA, 'Skyrim Special Edition')
-    os.makedirs(plugin_dir, exist_ok=True)
-    with open(os.path.join(plugin_dir, 'Plugins.txt'), 'w', encoding='utf-8') as f:
+    os.makedirs(os.path.dirname(plugins_txt()), exist_ok=True)
+    with open(plugins_txt(), 'w', encoding='utf-8') as f:
         f.write(''.join('*%s\n' % name for name in plugins))
 
 
-def link_mod(name: str, data: str) -> list:
-    """Links the converted `output/<name>` tree into `data` and COPIES the plugins at its root.
+def link_mod(name: str, data: str, linked: set = None) -> list:
+    """Links the converted `output/<name>` tree (or the absolute folder `name`) into `data`, COPYING root plugins/archives.
 
-    The game holds a plugin open, so a linked one made the next import fail at
-    its final rename. The root's other files are build records, not game data.
+    The game holds a plugin or archive open, so a linked one made the next
+    import or pack fail at its final rename. The root's other files are build
+    records, not game data. Loose files an earlier link left at paths the
+    archives now hold are removed, or they would override the archives;
+    `linked` collects every file a build links, across its mods.
     See: docs/commentary/headless_testing.md#parallel-instances
     """
-    root = os.path.join(REPO, 'output', name)
+    root = name if os.path.isabs(name) else os.path.join(REPO, 'output', name)
     if not os.path.isdir(root):
         sys.exit('no converted output at %s' % root)
     plugins = []
+    linked = set() if linked is None else linked
     for folder, _, files in os.walk(root):
         rel = os.path.relpath(folder, root)
         for file in files:
             is_plugin = file.lower().endswith(('.esm', '.esp', '.esl'))
-            if rel == '.' and not is_plugin:
+            if rel == '.' and not (is_plugin or file.lower().endswith('.bsa')):
                 continue
-            place = copy_runtime_file if rel == '.' else link
-            if rel == '.':
+            dst = os.path.normpath(os.path.join(data, rel, file))
+            linked.add(os.path.normcase(dst))
+            if rel != '.':
+                link(os.path.join(folder, file), dst)
+            elif is_plugin:
                 plugins.append(file)
-            place(os.path.join(folder, file), os.path.normpath(os.path.join(data, rel, file)))
+                copy_runtime_file(os.path.join(folder, file), dst)
+            else:
+                copy_if_changed(os.path.join(folder, file), dst)
+    drop_shadowing_links(root, data, linked)
     return plugins
+
+
+def copy_if_changed(src: str, dst: str) -> None:
+    """Copies `src` to `dst` unless a copy of the same size and time is there already."""
+    if os.path.isfile(dst):
+        a, b = os.stat(src), os.stat(dst)
+        if (a.st_size, a.st_mtime_ns) == (b.st_size, b.st_mtime_ns):
+            return
+    copy_runtime_file(src, dst)
+
+
+def drop_shadowing_links(root: str, data: str, linked: set) -> int:
+    """Removes files in `data` at paths the archives of output folder `root` hold but this link did not place.
+
+    They are links an earlier build made to loose copies since deleted; left
+    in place they would override the archives.
+
+    See: docs/commentary/asset_convert_bsa.md#archive-only-output
+    """
+    try:
+        with open(ledger_file(root, output_files.MANIFEST_NAME), encoding='utf-8') as f:
+            archived = json.load(f).get('files', {})
+    except (OSError, ValueError):
+        return 0
+    dropped = 0
+    for rel in archived:
+        dst = os.path.normpath(os.path.join(data, *rel.split('\\')))
+        if os.path.normcase(dst) not in linked and os.path.isfile(dst):
+            os.remove(dst)
+            dropped += 1
+    if dropped:
+        print('removed %d stale loose link(s) the archives of %s replace' % (dropped, os.path.basename(root)))
+    return dropped
 
 
 def copy_runtime_file(src: str, dst: str) -> None:
@@ -261,34 +344,44 @@ def copy_runtime_file(src: str, dst: str) -> None:
     shutil.copy2(src, dst)
 
 
-def link_runtime(data: str, plugins: list) -> None:
-    """Copies the runtime DLLs and their INIs, and writes the menus and tables the package composes,
-    with the chargen of the first of `plugins` that has one (else the config's)."""
+def link_runtime(data: str, plugins: list, choice: tuple = (None, None)) -> list:
+    """Copies the runtime DLLs and their INIs, and writes the menus, tables and MCM page the package composes,
+    with the chargen of the first of `plugins` that has one (else the config's). An earlier build's copy of a DLL
+    LegacyRuntime replaced is deleted: while one is there LegacyRuntime stays off. Returns every path written."""
+    for name in OLD_RUNTIMES:
+        old = os.path.join(data, 'SKSE', 'Plugins', name + '.dll')
+        if os.path.exists(old):
+            os.remove(old)
     required, optional = MODS[MOD_NAME]
     for source, target in required + optional:
         if os.path.isfile(source):
             copy_runtime_file(str(source), os.path.join(data, str(target)))
     games = {name.lower() for name in candidates(EXPORT_ROOT)}
     chosen = next((name for name in plugins if name.lower() in games), None)
-    composed = ((morrowind_menus(EXPORT_ROOT, configured_choice(), chosen) or [])
-                + chargen_table(EXPORT_ROOT, chosen))
+    choice = tuple(mine or configured for mine, configured in zip(choice, configured_choice()))
+    composed = ((morrowind_menus(EXPORT_ROOT, choice, chosen) or [])
+                + chargen_table(EXPORT_ROOT, chosen) + fallout_menus(EXPORT_ROOT, choice) + (mcm_files() or []))
+    written = []
     for target, payload in composed:
         path = os.path.join(data, str(target))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if os.path.exists(path):
             os.remove(path)
         with open(path, 'wb') as f:
-            f.write(payload)
-    print('wrote %d composed menu and table file(s)' % len(composed))
+            f.write(payload if isinstance(payload, bytes) else Path(payload).read_bytes())
+        written.append(path)
+    print('wrote %d composed menu, table and MCM file(s)' % len(composed))
+    return written
 
 
-def link_skse_scripts(data: str) -> int:
-    """Links the SKSE release's Papyrus scripts into `data`; how many it linked."""
-    scripts = glob.glob(os.path.join(SKSE_RELEASE, '*', 'Data', 'Scripts', '*.pex'))
-    for path in scripts:
+def link_skse_scripts(data: str, overrides=()) -> int:
+    """Links the SKSE release's Papyrus scripts into `data`, then `overrides` over them; how many SKSE's had."""
+    release = os.path.join(FIRST_INSTANCE, BUILD.skse_dir)
+    scripts = glob.glob(os.path.join(release, '*', 'Data', 'Scripts', '*.pex'))
+    for path in scripts + list(overrides):
         link(path, os.path.join(data, 'Scripts', os.path.basename(path)))
     if not scripts:
-        print('no SKSE scripts under %s: extract the SKSE release archive there' % SKSE_RELEASE)
+        print('no SKSE scripts under %s: extract the SKSE release archive there' % release)
     return len(scripts)
 
 
@@ -305,15 +398,54 @@ def loadable(data: str, plugins: list) -> list:
     return keep
 
 
-def unlink_plugins(data: str) -> None:
-    """Removes plugin hard links an earlier build left in `data`."""
-    for path in glob.glob(os.path.join(data, '*.es[mpl]')):
-        if os.stat(path).st_nlink > 1:
+def drop_unbuilt_root_files(data: str, placed: set) -> None:
+    """Removes every plugin or archive in the root of `data` that this build did not place (normcased paths).
+
+    See: docs/commentary/headless_testing.md#parallel-instances
+    """
+    for path in glob.glob(os.path.join(data, '*')):
+        if path.lower().endswith(('.esm', '.esp', '.esl', '.bsa')) and os.path.normcase(path) not in placed:
             os.remove(path)
 
 
+#: The one folder under Data the game writes itself; every other is the build's.
+GAME_DATA_DIRS = frozenset({'shadercache'})
+
+
+def mod_folders(data: str) -> list:
+    """Every folder in the root of `data` the build owns (all but GAME_DATA_DIRS); a folder whose real
+    path leaves the instance (a junction or link) is never one, so the sweep cannot reach outside it."""
+    inside = os.path.normcase(os.path.realpath(data)) + os.sep
+    return [p for p in glob.glob(os.path.join(data, '*'))
+            if os.path.isdir(p) and os.path.basename(p).lower() not in GAME_DATA_DIRS
+            and os.path.normcase(os.path.realpath(p)).startswith(inside)]
+
+
+def drop_unlinked_mod_files(data: str, linked: set) -> int:
+    """Removes every file in a mod folder of `data` (meshes, textures, SKSE, ...) this build did not link.
+
+    Runs before the runtime, bridge, scripts and address library are placed
+    again. A mod left out of this build, by this build or any earlier one, must
+    not keep its loose assets, sidecars or graph fragments in the instance.
+    See: docs/commentary/headless_testing.md#stale-mod-files
+    """
+    found = (os.path.join(folder, f) for top in mod_folders(data) for folder, _, files in os.walk(top) for f in files)
+    stale = [path for path in found if os.path.normcase(path) not in linked]
+    for path in stale:
+        os.remove(path)
+    for top in mod_folders(data):
+        for folder, _, _ in os.walk(top, topdown=False):
+            if not os.listdir(folder):
+                os.rmdir(folder)
+    if stale:
+        print('removed %d file(s) in Data this build did not link (its runtime and scripts are placed again)'
+              % len(stale))
+    return len(stale)
+
+
 def link_extra_skse(data: str, dlls) -> None:
-    """Links third-party SKSE plugin `dlls` into `data`, first removing those an earlier build linked."""
+    """Links third-party SKSE plugin files `dlls` (and their csv data) into `data`, first removing those an earlier
+    build linked."""
     listed = os.path.join(PROFILE, 'extra_skse_plugins.txt')
     folder = os.path.join(data, 'SKSE', 'Plugins')
     old = open(listed, encoding='utf-8').read().split() if os.path.exists(listed) else []
@@ -327,27 +459,110 @@ def link_extra_skse(data: str, dlls) -> None:
         f.write('\n'.join(os.path.basename(dll) for dll in dlls))
 
 
-def build(steam_exe: bool, plugins, mods=(), skse_plugins=()) -> None:
-    """Links the vanilla game, SKSE, the bridge and each converted mod, and writes the profile."""
+def face_fix() -> list:
+    """[FACE_FIX] when staged; a loud warning when not, since every NPC face then renders dark.
+
+    See: docs/commentary/headless_testing.md#face-fix
+    """
+    if os.path.exists(FACE_FIX):
+        return [FACE_FIX]
+    print('WARNING: Face Discoloration Fix not found at %s: NPC faces will render dark' % FACE_FIX)
+    return []
+
+
+def plugins_of(mods) -> list:
+    """The plugin files at the root of each converted output folder in `mods`."""
+    roots = [m if os.path.isabs(m) else os.path.join(REPO, 'output', m) for m in mods]
+    return [f for root in roots if os.path.isdir(root) for f in os.listdir(root)
+            if f.lower().endswith(('.esm', '.esp', '.esl'))]
+
+
+def hybrid_mods(plugins, mods) -> list:
+    """[the shared hybrid assets mod] when a hybrid-mode plugin needs it.
+
+    See: docs/commentary/headless_testing.md#hybrid-shared-assets
+    """
+    if HYBRID_MOD in mods or not os.path.isdir(os.path.join(REPO, 'output', HYBRID_MOD)):
+        return []
+    return [HYBRID_MOD] if any(is_hybrid(record_dir(EXPORT_ROOT, p)) for p in plugins) else []
+
+
+def game_select_mods(mods) -> list:
+    """[the game selector] whenever converted mods are linked without it, as every player has it.
+
+    See: docs/commentary/headless_testing.md#game-selector-always
+    """
+    if not mods or GAME_SELECT in mods or not os.path.isdir(os.path.join(REPO, 'output', GAME_SELECT)):
+        return []
+    return [GAME_SELECT]
+
+
+def body_patch_mods(mods) -> list:
+    """[the body-slot patch] whenever converted mods are linked and it is built; it loads last.
+
+    See: docs/commentary/headless_testing.md#body-slots-patch
+    """
+    if not mods or BODY_SLOTS_PATCH in mods or not os.path.isdir(os.path.join(REPO, 'output', BODY_SLOTS_PATCH)):
+        return []
+    return [BODY_SLOTS_PATCH]
+
+
+def plugin_archives(data: str, plugins) -> list:
+    """The archives the game loads for each of `plugins` from `data`: `<name>.bsa` and `<name> - *.bsa`."""
+    found = []
+    for plugin in plugins:
+        stem = os.path.join(data, glob.escape(os.path.splitext(plugin)[0]))
+        found += [os.path.basename(p) for p in glob.glob(stem + '.bsa') + glob.glob(stem + ' - *.bsa')]
+    return found
+
+
+def skse_dll(root: str, archive: str) -> str:
+    """The build's SKSE DLL: AE's beside the Steam exe, a pre-AE build's from its release, extracted once."""
+    if BUILD.key == 'ae':
+        return os.path.join(root, BUILD.skse_dll)
+    release = os.path.join(FIRST_INSTANCE, BUILD.skse_dir)
+    exe_builds.extract_once(archive, release, '--skse-archive')
+    found = glob.glob(os.path.join(release, '*', BUILD.skse_dll))
+    if not found:
+        sys.exit('no %s under %s' % (BUILD.skse_dll, release))
+    return found[0]
+
+
+def build(steam_exe: bool, plugins, mods=(), skse_plugins=(), choice: tuple = (None, None),
+          skse_archive: str = None, esl_archives=()) -> None:
+    """Links the vanilla game, SKSE, the bridge and each converted mod, and writes the profile; `choice` is the
+    `(menuStyle, menuIcons)` the menus are composed in, the config's for either left None; `skse_archive` the
+    SKSE release and `esl_archives` the ESL-support files a pre-AE build extracts on its first build."""
     root = steam_dir()
     data = os.path.join(INSTANCE, 'Data')
-    unlink_plugins(data)
     enabled = list(plugins)
-    for mod in mods:
-        enabled += link_mod(mod, data)
+    linked = set()
+    for mod in list(mods) + hybrid_mods(plugins_of(mods), mods) + game_select_mods(mods) + body_patch_mods(mods):
+        enabled += link_mod(mod, data, linked)
+    drop_unlinked_mod_files(data, linked)
     if mods:
-        link_runtime(data, enabled)
-    link(os.path.join(root, 'SkyrimSE.exe') if steam_exe else UNPACKED_EXE,
-         os.path.join(INSTANCE, 'SkyrimSE.exe'))
-    for name in ROOT_FILES:
-        link(os.path.join(root, name), os.path.join(INSTANCE, name))
-    archives = [os.path.basename(p) for p in glob.glob(os.path.join(root, 'Data', 'Skyrim - *.bsa'))]
-    for name in list(DATA_FILES) + archives + list(plugins):
-        link(os.path.join(root, 'Data', name), os.path.join(data, name))
-    link(os.path.join(root, 'Data', ADDRESS_LIBRARY), os.path.join(data, ADDRESS_LIBRARY))
+        for path in link_runtime(data, enabled, choice):
+            linked.add(os.path.normcase(path))
+            enabled += [os.path.basename(path)] if path.lower().endswith('.esp') else []
+    for name, source in [(BUILD.exe_name, os.path.join(root, 'SkyrimSE.exe') if steam_exe else BUILD.exe),
+                         (BUILD.skse_dll, skse_dll(root, skse_archive))] + \
+            [(n, os.path.join(root, n)) for n in ROOT_FILES] + list(BUILD.root_extras):
+        link(source, os.path.join(INSTANCE, name))
+    vanilla = os.path.join(steam_dir(BUILD.game), 'Data')
+    archives = [os.path.basename(p) for p in glob.glob(os.path.join(vanilla, 'Skyrim - *.bsa'))]
+    archives += plugin_archives(vanilla, plugins)
+    for name in list(BUILD.data_files) + archives + list(plugins):
+        link(os.path.join(vanilla, name), os.path.join(data, name))
+        linked.add(os.path.normcase(os.path.join(data, name)))
+    drop_unbuilt_root_files(data, linked)
+    if BUILD.address_library:
+        link(os.path.join(root, 'Data', BUILD.address_library), os.path.join(data, BUILD.address_library))
     copy_runtime_file(BRIDGE_DLL, os.path.join(data, 'SKSE', 'Plugins', 'TESGameBridge.dll'))
-    link_extra_skse(data, skse_plugins)
-    link_skse_scripts(data)
+    esl_dlls, esl_scripts = exe_builds.esl_support(FIRST_INSTANCE, BUILD, esl_archives)
+    link_extra_skse(data, list(skse_plugins) + esl_dlls + face_fix())
+    (engine_fixes.install(ENGINE_FIXES, INSTANCE, data, link) if BUILD.engine_fixes
+     else engine_fixes.remove(INSTANCE, data))
+    link_skse_scripts(data, esl_scripts)
     if os.path.exists(os.path.join(INSTANCE, 'steam_appid.txt')):
         os.remove(os.path.join(INSTANCE, 'steam_appid.txt'))
     enabled = loadable(data, enabled)
@@ -384,12 +599,16 @@ def launch(extra_env=None, prefs=(), skyrim=()) -> None:
         sys.exit('test instance already running (pid %d)' % running_pid())
     apply_ini('Skyrim.ini', SKYRIM_INI + tuple(skyrim))
     apply_ini('SkyrimPrefs.ini', PREFS_INI + tuple(prefs))
+    for name, setting in _RUN_INI:
+        apply_ini(name, [setting])
     env = {'TES_BRIDGE_PIPE': PIPE,
-           'TES_SANDBOX_MUTE': '1',
+           SANDBOX_MUTE: '1',
            'TES_SANDBOX_DOCUMENTS': DOCUMENTS, 'TES_SANDBOX_LOCALAPPDATA': LOCAL_APPDATA,
            **(extra_env or {})}
-    pid = hidden_launch.launch(os.path.join(INSTANCE, 'SkyrimSE.exe'), INSTANCE, DESKTOP,
-                               [SANDBOX_DLL, (os.path.join(INSTANCE, SKSE_DLL), 1)], env)
+    if BUILD.key == 'vr':
+        env.update(exe_builds.vr_env(PROFILE))
+    pid = hidden_launch.launch(os.path.join(INSTANCE, BUILD.exe_name), INSTANCE, DESKTOP,
+                               [SANDBOX_DLL, (os.path.join(INSTANCE, BUILD.skse_dll), BUILD.skse_entry)], env)
     with open(PID_FILE, 'w') as f:
         f.write(str(pid))
     print('launched pid %d on hidden desktop %s' % (pid, DESKTOP))
@@ -409,7 +628,7 @@ def status() -> int:
     pid = running_pid()
     print('process: %s' % ('pid %d' % pid if pid else 'not running'))
     for log in (os.path.join(DOCUMENTS, 'TESSandbox.log'),
-                os.path.join(MY_GAMES, 'SKSE', 'skse64.log'),
+                os.path.join(MY_GAMES, 'SKSE', BUILD.skse_dll.split('_')[0] + '.log'),
                 os.path.join(MY_GAMES, 'SKSE', 'TESGameBridge.log')):
         print('--- %s' % log)
         for line in tail(log, 8):
@@ -424,8 +643,21 @@ def status() -> int:
 
 
 def shot(path: str) -> None:
-    """Saves a screenshot of the hidden game window to `path`."""
-    image = hidden_launch.capture(DESKTOP, WINDOW_CLASS)
+    """Saves the game's own frame (its back buffer, through the bridge) to `path`; with no bridge, a capture
+    of the hidden window, which Windows' Auto HDR brightens.
+
+    See: docs/commentary/headless_testing.md#screenshots-and-auto-hdr
+    """
+    frame = os.path.abspath(path) + '.bmp'
+    try:
+        Bridge(pipe=PIPE).frame(frame)
+        Image.open(frame).save(path)
+        os.remove(frame)
+        print('saved %s' % path)
+        return
+    except BridgeError as err:
+        print('bridge frame unavailable (%s); capturing the window, which Auto HDR brightens' % err)
+    image = hidden_launch.capture(DESKTOP, BUILD.window_class)
     if image is None:
         sys.exit('no game window on desktop %s' % DESKTOP)
     image.save(path)
@@ -443,21 +675,43 @@ def open_menus(bridge: Bridge, with_address: bool = False) -> list:
 
     Layout: MenuManager singleton id 400327, IMenu* array at +0x110 and count
     at +0x120 (tes_runtime/tes/ids.h); IMenu flags at +0x1C, bit 0 pauses the game.
-    The RTTI offsets are relative to the module defining the class -- a plugin's
-    menu lives in its DLL -- and the locator's own offset at +0x14 gives that base.
     """
     manager = _read_u(bridge, int(bridge.readmem(id=MENU_MANAGER_ID, length=8)['address']), 8)
     stack = _read_u(bridge, manager + 0x110, 8)
     menus = []
     for i in range(_read_u(bridge, manager + 0x120, 4)):
         menu = _read_u(bridge, stack + 8 * i, 8)
+        entry = (_menu_class(bridge, menu), _read_u(bridge, menu + 0x1C, 4))
+        menus.append(entry + (menu,) if with_address else entry)
+    return menus
+
+
+#: The class `open_menus` reports for a menu whose vtable carries no RTTI.
+NO_RTTI_MENU = '(no RTTI)'
+
+
+def _menu_class(bridge: Bridge, menu: int) -> str:
+    """The RTTI class of the IMenu at `menu`; NO_RTTI_MENU for LegacyRuntime's own menus, whose
+    hand-built vtable (common/custom_menu.cpp) has none. RTTI offsets are relative to the defining
+    module, whose base the locator's own offset at +0x14 gives.
+    """
+    try:
         locator = _read_u(bridge, _read_u(bridge, menu, 8) - 8, 8)
         base = locator - _read_u(bridge, locator + 0x14, 4)
         type_name = base + _read_u(bridge, locator + 12, 4) + 16
-        name = bridge.readmem(address=type_name, length=96, as_string=True)['string']
-        entry = (name[4:-2], _read_u(bridge, menu + 0x1C, 4))
-        menus.append(entry + (menu,) if with_address else entry)
-    return menus
+        return bridge.readmem(address=type_name, length=96, as_string=True)['string'][4:-2]
+    except BridgeError:
+        return NO_RTTI_MENU
+
+
+def box_buttons(bridge: Bridge) -> int:
+    """How many buttons the newest queued message box has; 0 with none queued."""
+    queue = int(bridge.readmem(id=MESSAGE_BOX_QUEUE_ID, length=8)['address'])
+    count = _read_u(bridge, queue + 0x10, 4)
+    if not count:
+        return 0
+    box = _read_u(bridge, _read_u(bridge, queue, 8) + 8 * (count - 1), 8)
+    return _read_u(bridge, box + 0x30, 4) if box else 0
 
 
 def press_message_button(bridge: Bridge, button: int) -> bool:
@@ -482,38 +736,39 @@ def press_message_button(bridge: Bridge, button: int) -> bool:
 
 
 def close_menu(bridge: Bridge, name: str) -> None:
-    """Posts the engine's force-hide message to menu `name`, as PostMenuMessage does.
+    """Posts the engine's force-hide message to menu `name`, as PostMenuMessage does."""
+    runtime_input.post_menu_message(bridge, name, runtime_input.MESSAGE_FORCE_HIDE)
 
-    Same calls as tes_runtime/common/ui_message.cpp: intern the name with the
-    BSFixedString constructor (AddMessage compares by pointer), then
-    UIManager::AddMessage(manager, &name, 4, null).
-    """
-    slot = bridge.alloc(16)
-    bridge.writemem(slot, bytes(16))
-    bridge.call(id=FIXED_STRING_CTOR_ID, args_=[slot, bridge.put_string(name)])
-    if not _read_u(bridge, slot, 8):
-        sys.exit('interning %r produced nothing' % name)
-    manager = _read_u(bridge, int(bridge.readmem(id=UI_MANAGER_ID, length=8)['address']), 8)
-    bridge.call(id=UI_ADD_MESSAGE_ID, args_=[manager, slot, MESSAGE_FORCE_HIDE, 0])
+
+def open_or_press(action: str, target: str) -> None:
+    """`open` menu `target`, or `press` key `target` as the runtime polls it; prints the menus open after."""
+    with Bridge(pipe=PIPE, timeout=10) as bridge:
+        if action == 'open':
+            runtime_input.post_menu_message(bridge, target, runtime_input.MESSAGE_OPEN)
+        else:
+            runtime_input.press(bridge, target, BUILD.window_class)
+        time.sleep(1)
+        print_menus(bridge)
 
 
 def dismiss_popups(bridge: Bridge) -> list:
-    """Force-hides each open startup popup; the registered names it closed.
+    """Answers each open message box with its first button, force-hides the rest; the registered names closed.
 
-    The Bethesda.net login box still appears on some launches despite the INIs.
     See: docs/commentary/headless_testing.md#startup-popups
     """
     open_now = {name for name, flags in open_menus(bridge) if flags & 1}
     closed = [menu for rtti, menu in STARTUP_POPUPS if rtti in open_now]
     for menu in closed:
-        close_menu(bridge, menu)
+        if menu != 'MessageBoxMenu' or not press_message_button(bridge, 0):
+            close_menu(bridge, menu)
     return closed
 
 
 def close_named(name: str) -> None:
-    """Closes menu `name` in the running instance and prints the menus left open."""
+    """Closes menu `name` in the running instance (a message box by its first button); prints the menus left open."""
     with Bridge(pipe=PIPE, timeout=10) as bridge:
-        close_menu(bridge, name)
+        if name != 'MessageBoxMenu' or not press_message_button(bridge, 0):
+            close_menu(bridge, name)
         print_menus(bridge)
 
 
@@ -530,7 +785,7 @@ def menus() -> None:
 
 
 def connect(seconds: float) -> Bridge:
-    """A bridge connection once the game answers `ping`, polling up to `seconds`."""
+    """A bridge connection once the game answers `ping`, polling up to `seconds`; fails at once if the game exits."""
     deadline = time.time() + seconds
     while True:
         try:
@@ -538,6 +793,8 @@ def connect(seconds: float) -> Bridge:
             bridge.ping()
             return bridge
         except BridgeError:
+            if not running_pid():
+                raise BridgeError('GAME EXITED before the bridge came up', 'E_EXITED')
             if time.time() > deadline:
                 raise
             time.sleep(1)
@@ -548,12 +805,38 @@ def game_hour(bridge: Bridge) -> float:
     return float(bridge.console('show GameHour').split('=')[1])
 
 
+#: VR's start menus (RTTI, registered name); see docs/commentary/headless_testing.md#pre-ae-exes.
+VR_START_MENUS = (('CalibrationOptionMenu', 'CalibrationOptionMenu'), ('MainMenu', 'Main Menu'))
+
+
+def vr_coc(bridge: Bridge, cell: str, seconds: float = 90) -> None:
+    """coc into `cell` on VR, whose start menus swallow it: hides any open one and retries until the player is in
+    `cell`; exits after `seconds`."""
+    deadline = time.time() + seconds
+    while True:
+        open_now = {name for name, _flags in open_menus(bridge)}
+        for rtti, name in VR_START_MENUS:
+            if rtti in open_now:
+                runtime_input.post_menu_message(bridge, name, runtime_input.MESSAGE_HIDE)
+        bridge.console('coc %s' % cell)
+        bridge.wait_ready(60000)
+        if '>> 1.00' in bridge.console('player.GetInCell %s' % cell):
+            return
+        if time.time() > deadline:
+            sys.exit('VR never entered %s; menus open: %s' % (cell, sorted(open_now)))
+        time.sleep(2)
+
+
 def enter_cell(bridge: Bridge, cell: str, settle: float) -> None:
-    """Waits `settle` s at the main menu, then coc into `cell`, dismissing startup popups."""
+    """Waits `settle` s at the main menu, then coc into `cell`, dismissing startup popups (and VR's start menus,
+    which ignore coc)."""
     time.sleep(settle)
     closed = dismiss_popups(bridge)
-    bridge.console('coc %s' % cell)
-    bridge.wait_ready(60000)
+    if BUILD.key == 'vr':
+        vr_coc(bridge, cell)
+    else:
+        bridge.console('coc %s' % cell)
+        bridge.wait_ready(60000)
     closed += dismiss_popups(bridge)
     if closed:
         print('dismissed startup popup(s): %s' % ', '.join(closed))
@@ -599,21 +882,24 @@ def frame_deltas(bridge: Bridge) -> dict:
 @contextlib.contextmanager
 def ini_overrides(settings: list):
     """Sets each `File.ini:Section:key=value` in the profile's INI of that name for
-    the block, then restores each file, so one run's settings never outlive it."""
+    the block, then restores each file, so one run's settings never outlive it;
+    `launch` re-applies them over its own, so one can set the window size."""
     saved = {}
     for setting in settings:
         name, section, entry = setting.split(':', 2)
         key, value = entry.split('=', 1)
-        path = os.path.join(MY_GAMES, name)
+        path = ini_path(name)
         if name not in saved:
             with open(path, encoding='utf-8', errors='replace') as f:
                 saved[name] = f.read()
         apply_ini(name, [(section, key, value)])
+        _RUN_INI.append((name, (section, key, value)))
     try:
         yield
     finally:
+        _RUN_INI.clear()
         for name, text in saved.items():
-            with open(os.path.join(MY_GAMES, name), 'w', encoding='utf-8') as f:
+            with open(ini_path(name), 'w', encoding='utf-8') as f:
                 f.write(text)
 
 
@@ -644,12 +930,11 @@ def speed(cell: str, settle: float, commands: list, seconds: float) -> None:
             name, values[len(values) // 2], 1 / max(values[len(values) // 2], 1e-6), values[0], values[-1]))
 
 
-#: Settings `--fast` adds: uncapped frames of a fixed game step, which the runtime then steers to ~25x real time.
+#: Settings `--fast` adds: frames of a fixed game step steered to ~25x real time; the path queue cap x 25 (default 50).
 FAST_INI = ['Skyrim.ini:General:iFPSClamp=60', 'Skyrim.ini:Display:iVSyncPresentInterval=0',
-            'Skyrim.ini:Display:bLockFramerate=0']
-#: Settings `questtest` adds: the Papyrus log, and subtitles, without which no spoken line is recorded.
-PAPYRUS_INI = ['Skyrim.ini:Papyrus:bEnableLogging=1', 'SkyrimPrefs.ini:Interface:bGeneralSubtitles=1',
-               'SkyrimPrefs.ini:Interface:bDialogueSubtitles=1']
+            'Skyrim.ini:Display:bLockFramerate=0', 'Skyrim.ini:Pathfinding:iMaxQueuedPathingRequests=1250']
+#: Settings `questtest` adds: subtitles, without which no spoken line is recorded.
+PAPYRUS_INI = ['SkyrimPrefs.ini:Interface:bGeneralSubtitles=1', 'SkyrimPrefs.ini:Interface:bDialogueSubtitles=1']
 
 def checkpoint_name(case: str) -> str:
     """The sandbox save made after `case` passed."""
@@ -661,23 +946,37 @@ def file_state(path: str) -> tuple:
     return (os.path.getmtime(path), os.path.getsize(path)) if os.path.exists(path) else (0, 0)
 
 
-def saved(bridge: Bridge, name: str, seconds: float = 15) -> bool:
-    """Saves the game as `name` in the sandbox; whether the save file was written
-    and then held still for a poll within `seconds`.
+def saves_now() -> dict:
+    """Each `.ess` in the sandbox's Saves folder -> its (size, mtime)."""
+    return {p: file_state(p) for p in glob.glob(os.path.join(MY_GAMES, 'Saves', '*.ess'))}
 
-    See: docs/commentary/headless_testing.md#quest-runs
+
+def new_save(before: dict, last: dict) -> str:
+    """The save written since `before` that held still since `last` ('' while none has)."""
+    now = saves_now()
+    fresh = [p for p, state in now.items() if state != before.get(p) and state == last.get(p)]
+    return max(fresh, key=os.path.getmtime) if fresh else ''
+
+
+def saved(bridge: Bridge, name: str, seconds: float = 15) -> bool:
+    """Saves the game as `name` in the sandbox the way Game.RequestSave does; whether it was written within `seconds`.
+
+    See: docs/commentary/headless_testing.md#checkpoint-saves-are-engine-queued
     """
-    path = os.path.join(MY_GAMES, 'Saves', name + '.ess')
-    before = file_state(path)
-    bridge.console('save %s' % name)
-    deadline = time.time() + seconds
-    last = before
+    before = saves_now()
+    manager = struct.unpack('<Q', bytes.fromhex(bridge.readmem(id=SAVE_MANAGER_ID, length=8)['hex']))[0]
+    bridge.call(id=QUEUE_SAVE_TASK_ID, args_=[manager, REQUEST_SAVE])
+    deadline, last = time.time() + seconds, before
     while time.time() < deadline:
         time.sleep(0.5)
-        now = file_state(path)
-        if now != before and now == last:
+        written = new_save(before, last)
+        if written:
+            target = os.path.join(MY_GAMES, 'Saves', name)
+            for ext in ('.ess', '.skse'):
+                if os.path.isfile(written[:-4] + ext):
+                    os.replace(written[:-4] + ext, target + ext)
             return True
-        last = now
+        last = saves_now()
     return False
 
 
@@ -747,6 +1046,24 @@ def game_answers(bridge: Bridge) -> bool:
         return False
 
 
+#: Game.PlayBink's Address Library id: Skyrim freezes the main thread, Papyrus and the bridge until the movie ends.
+PLAYBINK_ID = 55488
+
+
+def playing_movie(pid) -> bool:
+    """True when `pid`'s main thread is inside Game.PlayBink (a movie is a wait, not a hang).
+    See: docs/commentary/headless_testing.md#a-movie-is-not-a-hang
+    """
+    if not pid or BUILD.key != 'ae':
+        return False
+    db = address_lib.load(address_lib.find_versionlib(BUILD.version))
+    owners = (address_lib.owning_id(db, rva) for rva in crash_capture.main_thread_rvas(pid))
+    if any(owner and owner[0] == PLAYBINK_ID for owner in owners):
+        print('a movie is playing (Game.PlayBink): waiting for its end', flush=True)
+        return True
+    return False
+
+
 def wait_results(path: str, seconds: float, bridge: Bridge, checkpoints: bool, game) -> list:
     """The result lines in `path` once its `done` line lands, the game exits or hangs (its runtime log
     unchanged for HUNG_SECONDS and no answer to a console line), or `seconds` pass, answering the runner's requests (`game.respond`)."""
@@ -774,7 +1091,7 @@ def wait_results(path: str, seconds: float, bridge: Bridge, checkpoints: bool, g
             break
         if file_state(log_path) != log_state:
             log_state, log_moved = file_state(log_path), time.time()
-        elif time.time() - log_moved > HUNG_SECONDS and game_answers(bridge):
+        elif time.time() - log_moved > HUNG_SECONDS and (game_answers(bridge) or playing_movie(running_pid())):
             log_moved = time.time()
         elif time.time() - log_moved > HUNG_SECONDS:
             print('GAME HUNG after %d result line(s): %s unchanged for %d s' % (len(lines), game.log, HUNG_SECONDS))
@@ -890,8 +1207,54 @@ def start_new_game(bridge: Bridge, settle: float, game: int) -> None:
     ready_after_load(bridge, 300)
     if not wait_message_box(bridge, 120):
         raise SystemExit('no game selector prompt after New Game; is TESGameSelect.esp linked?')
-    time.sleep(1)
-    press_message_button(bridge, game)
+    answer_selector(bridge, game)
+
+
+#: The selector quest's chosen-game variable, as `sqv TESGSGameSelect` prints it.
+_CHOSEN_GAME_RE = re.compile(r'ChosenGame_var\s*=\s*(-?\d+)')
+
+#: Seconds with no box open, once the game is chosen, before the start-up boxes count as answered.
+_BOXES_QUIET_SECONDS = 5
+
+
+def selector_choice(bridge: Bridge) -> int:
+    """The game TESGameSelect has recorded (0 = Skyrim, also before the choice, or while no console runs)."""
+    try:
+        match = _CHOSEN_GAME_RE.search(bridge.console('sqv TESGSGameSelect'))
+    except BridgeError:
+        return 0
+    return int(match.group(1)) if match else 0
+
+
+def answer_selector(bridge: Bridge, game: int) -> None:
+    """Clicks `game` on each New Game box until the selector holds it, then OK on the one-button notices, as a player does.
+
+    A converted game's Start Game Enabled quests can open boxes beside the
+    prompt (FalloutNV's four pre-order packs), and either may be on top. Once
+    the game is chosen, a box offering a choice is the game's own (Fallout 3's
+    "Boy / Girl") and is left for the cases.
+    See: docs/commentary/headless_testing.md#new-game-click
+    """
+    deadline, quiet_since, chosen = time.time() + 120, time.time(), False
+    while time.time() < deadline:
+        try:
+            boxed = wait_message_box(bridge, 1)
+            if boxed and chosen and box_buttons(bridge) > 1:
+                return
+            if boxed:
+                time.sleep(1)
+                press_message_button(bridge, 0 if chosen else game)
+                time.sleep(1)
+                quiet_since = time.time()
+        except BridgeError as error:
+            if playing_movie(running_pid()):
+                deadline = time.time() + 120
+            print('new game: box not answered yet (%s); retrying' % error, flush=True)
+            continue
+        chosen = chosen or selector_choice(bridge) == game
+        if chosen and not boxed and time.time() - quiet_since > _BOXES_QUIET_SECONDS:
+            return
+    raise SystemExit('the game selector never recorded game %d' % game)
 
 
 def save_to_load(args, cases: str) -> str:
@@ -972,7 +1335,7 @@ class CaseGame:
 def mw_respond(_bridge: Bridge):
     """The line handler for one MorrowindRuntime run: answers a stalled walk's `onmesh` request.
     See: docs/commentary/headless_testing.md#quest-runs"""
-    plugins = tes4_cases.load_order(os.path.join(LOCAL_APPDATA, 'Skyrim Special Edition', 'Plugins.txt'))
+    plugins = tes4_cases.load_order(plugins_txt())
     worlds = {}
 
     def reply(line: dict):
@@ -986,7 +1349,7 @@ def mw_respond(_bridge: Bridge):
 
 
 #: MorrowindRuntime runs MWScript itself; the harness runs console lines and answers stalled walks.
-MW_GAME = CaseGame('TES_MW_TEST_', '.mwtest', 'MorrowindRuntime.log', 0.5, mw_respond)
+MW_GAME = CaseGame('TES_MW_TEST_', '.mwtest', RUNTIME_LOG, 0.5, mw_respond)
 
 
 def print_failure(bridge: Bridge, line: dict, names) -> None:
@@ -1007,9 +1370,9 @@ def tes4_game() -> CaseGame:
     runs console lines and judges conditions, and reports each case's Papyrus errors.
     See: docs/commentary/headless_testing.md#tes4-quest-cases
     """
-    plugins_txt = os.path.join(LOCAL_APPDATA, 'Skyrim Special Edition', 'Plugins.txt')
-    names = tes4_cases.build_names(plugins_txt)
-    lengths = silences.Lengths(silences.export_dirs(plugins_txt))
+    load_order = plugins_txt()
+    names = tes4_cases.build_names(load_order)
+    lengths = silences.Lengths(silences.export_dirs(load_order))
 
     def respond(bridge: Bridge):
         """The line handler for one run; reads the Papyrus log from its start."""
@@ -1034,7 +1397,7 @@ def tes4_game() -> CaseGame:
         return reply
 
     prepared = os.path.join(PROFILE, 'cases_prepared.tes4test')
-    return CaseGame('TES_TEST_', '.tes4test', 'TESRuntime.log', 0.1, respond,
+    return CaseGame('TES_TEST_', '.tes4test', RUNTIME_LOG, 0.1, respond,
                     lambda cases: tes4_cases.prepare(cases, names, prepared), tes4_cases.GAME_ENCODING)
 
 
@@ -1061,6 +1424,8 @@ def run_cases(args, game: CaseGame) -> int:
            game.prefix + 'RESULTS': results}
     flags = {game.prefix + 'STOP_ON_FAIL': args.stop_on_fail, game.prefix + 'CHECKPOINTS': args.checkpoints}
     env.update({name: '1' for name, on in flags.items() if on})
+    if args.record:
+        env[SANDBOX_MUTE] = SANDBOX_QUIET
     with recording(args.record):
         launch(env, RECORD_SIZE if args.record else (), RECORD_SKYRIM_INI if args.record else ())
         debugger_attach(args)
@@ -1069,7 +1434,8 @@ def run_cases(args, game: CaseGame) -> int:
                 enter_game(bridge, args, cases)
                 lines = wait_results(results, args.timeout, bridge, args.checkpoints, game)
         except BridgeError:
-            crash_capture.snapshot(running_pid(), tag='nostart_%s' % time.strftime('%m%d_%H%M%S'))
+            if running_pid():
+                crash_capture.snapshot(running_pid(), tag='nostart_%s' % time.strftime('%m%d_%H%M%S'))
             raise
         finally:
             if not args.keep:
@@ -1216,17 +1582,29 @@ def parse_args():
     sub.add_parser('checkouts', help='list who holds each instance')
     sub.add_parser('checkin', help='stop the instance and release its lease')
     b = sub.add_parser('build', help='link the instance and write its profile')
-    b.add_argument('--steam-exe', action='store_true', help="use Steam's exe, not the unpacked one")
+    b.add_argument('--steam-exe', action='store_true', help="use Steam's exe, not the unpacked one (AE only)")
+    b.add_argument('--exe', choices=sorted(exe_builds.BUILDS), help='the build to run from now on: ae (1.6.1170, '
+                   'the default), se (1.5.97) or vr (1.4.15); the instance keeps its last choice')
+    b.add_argument('--skse-archive', help="a pre-AE build's SKSE release .7z, extracted on its first build")
+    b.add_argument('--esl-archive', action='append', default=[],
+                   help="each archive of a pre-AE build's ESL support (se: BEES; vr: SkyrimVRESL and the VR Address "
+                   'Library), which loads 1.71-header plugins; extracted on its first build')
     b.add_argument('--plugin', action='append', default=[], help='plugin to link and enable')
     b.add_argument('--mod', action='append', default=[],
-                   help='converted output/ folder to link, plugins enabled, with the runtime DLLs')
+                   help='converted output/ folder (or an absolute output folder) to link, plugins enabled, with the runtime DLLs')
     b.add_argument('--skse-plugin', action='append', default=[], metavar='DLL',
-                   help='third-party SKSE plugin DLL to link for this build only (e.g. a recording run)')
+                   help='third-party SKSE plugin DLL to link for this build only (the Face Discoloration Fix is always linked)')
+    b.add_argument('--menu-style', choices=STYLES, default=None, help="menu look for this build; the config's by default")
+    b.add_argument('--menu-icons', choices=ICON_SETS, default=None, help="icon set for this build; the config's by default")
     s = sub.add_parser('shot', help='screenshot the hidden game window')
     s.add_argument('--out', help="PNG path; the instance profile's shot.png by default")
     _launched_parsers(sub)
     c = sub.add_parser('close', help="post the engine's close message to a menu")
     c.add_argument('menu', help='registered menu name, e.g. MessageBoxMenu')
+    sub.add_parser('open', help="post the engine's show message to a menu").add_argument(
+        'target', help='registered menu name, e.g. StatsMenu')
+    sub.add_parser('press', help='press a key the runtime polls (the character sheet hotkey)').add_argument(
+        'target', help='the key letter, e.g. C')
     sub.add_parser('launch').add_argument('--hd', action='store_true',
                                           help='High preset at the 1440p recording size, for proof screenshots')
     for name in ('status', 'menus', 'stop'):
@@ -1242,6 +1620,8 @@ def main() -> int:
                 else instance_lock.print_leases(FIRST_INSTANCE) or 0)
     if args.cmd not in instance_lock.OPEN_COMMANDS:
         instance_lock.require(FIRST_INSTANCE, args.instance, args.token)
+    if getattr(args, 'exe', None):
+        exe_builds.choose(instance_folder(args.instance), args.exe)
     use_instance(args.instance)
     if args.cmd == 'checkin':
         stop()
@@ -1254,10 +1634,14 @@ def main() -> int:
 
 def run(args) -> int:
     """Runs the parsed subcommand; its exit code."""
-    actions = {'build': lambda: build(args.steam_exe, args.plugin, args.mod, args.skse_plugin),
+    actions = {'build': lambda: build(args.steam_exe, args.plugin, args.mod, args.skse_plugin,
+                                      (args.menu_style, args.menu_icons), args.skse_archive,
+                                      args.esl_archive),
                'launch': lambda: launch_hd() if args.hd else launch(),
                'shot': lambda: shot(args.out or os.path.join(PROFILE, 'shot.png')), 'menus': menus, 'stop': stop,
                'close': lambda: close_named(args.menu),
+               'open': lambda: open_or_press('open', args.target),
+               'press': lambda: open_or_press('press', args.target),
                'speed': lambda: speed(args.cell, args.settle, args.console, args.seconds)}
     if args.cmd == 'mwtest':
         return mwtest(args)

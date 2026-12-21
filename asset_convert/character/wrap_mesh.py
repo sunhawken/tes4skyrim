@@ -11,9 +11,7 @@ from scipy.spatial import cKDTree
 
 from asset_convert.character.skin_retarget import m44_to_np
 from asset_convert.nif import sse_nif
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
-apply_patches()
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 #: Coincident-vertex weld tolerance (UV seam twins).
 WELD_TOL = 1e-3
@@ -37,6 +35,19 @@ def closest_point_on_triangles(p, a, b, c):
     res = np.where(((d6 >= 0) & (d5 <= d6))[..., None], c, res)
     res = np.where(((d3 >= 0) & (d4 <= d3))[..., None], b, res)
     return np.where(((d1 <= 0) & (d2 <= 0))[..., None], a, res)
+
+
+def clamped_barycentric(p, a, b, c) -> np.ndarray:
+    """(..., 3) barycentric weights of points `p` on triangles (a, b, c), clipped to the triangle, summing to 1."""
+    ab, ac, ap = b - a, c - a, p - a
+    d00, d01, d11 = (np.einsum('...i,...i->...', x, y) for x, y in ((ab, ab), (ab, ac), (ac, ac)))
+    d20, d21 = np.einsum('...i,...i->...', ap, ab), np.einsum('...i,...i->...', ap, ac)
+    den = d00 * d11 - d01 * d01
+    den = np.where(np.abs(den) < 1e-12, 1.0, den)
+    v = np.clip((d11 * d20 - d01 * d21) / den, 0.0, 1.0)
+    w = np.clip((d00 * d21 - d01 * d20) / den, 0.0, 1.0)
+    bary = np.stack([np.clip(1.0 - v - w, 0.0, 1.0), v, w], axis=-1)
+    return bary / np.maximum(bary.sum(axis=-1, keepdims=True), 1e-12)
 
 
 def _edge(res, mask, start, direction, num, div):

@@ -59,7 +59,7 @@ Function Sync()
   If Selector == None
     Return
   EndIf
-  Selector.MigrateIds()
+  MigrateArrays(Selector.MigrateIds())
   EnsureArrays()
   If CurrentGame < 0 && Selector.HasRun && !Selector.Selecting
     Arrive(Selector.ChosenGame)
@@ -69,11 +69,57 @@ Function Sync()
   EndIf
 EndFunction
 
+; One slot per game. A save made before a game was added holds shorter arrays,
+; which are copied into full-size ones. `new` takes only a literal, so this
+; must equal TESGameSelectQuest.GAME_COUNT.
+Int Property GAME_SLOTS = 9 AutoReadOnly
+
 Function EnsureArrays()
-  If !arraysMade
-    started = new Bool[7]
-    returnPoints = new ObjectReference[7]
-    arraysMade = true
+  If arraysMade && started.Length >= GAME_SLOTS
+    Return
+  EndIf
+  Bool[] grownStarted = new Bool[9]
+  ObjectReference[] grownPoints = new ObjectReference[9]
+  If arraysMade
+    Int i = 0
+    While i < started.Length
+      grownStarted[i] = started[i]
+      grownPoints[i] = returnPoints[i]
+      i += 1
+    EndWhile
+  EndIf
+  started = grownStarted
+  returnPoints = grownPoints
+  arraysMade = true
+EndFunction
+
+; Move each slot written under numbering `from` to its game's id today. Two old
+; ids sharing a new one (the two Vvardenfells) merge: started if either was,
+; and the first return point kept.
+Function MigrateArrays(Int from)
+  If from == Selector.ID_VERSION || !arraysMade
+    Return
+  EndIf
+  Bool[] movedStarted = new Bool[9]
+  ObjectReference[] movedPoints = new ObjectReference[9]
+  Int i = 0
+  While i < started.Length
+    Int game = Selector.RenumberedId(i, from)
+    If game >= 0 && game < GAME_SLOTS
+      movedStarted[game] = movedStarted[game] || started[i]
+      If movedPoints[game] == None
+        movedPoints[game] = returnPoints[i]
+      ElseIf returnPoints[i] != None
+        returnPoints[i].Delete()
+      EndIf
+    EndIf
+    i += 1
+  EndWhile
+  started = movedStarted
+  returnPoints = movedPoints
+  CurrentGame = Selector.RenumberedId(CurrentGame, from)
+  If CurrentGameGlobal != None
+    CurrentGameGlobal.SetValue(CurrentGame)
   EndIf
 EndFunction
 

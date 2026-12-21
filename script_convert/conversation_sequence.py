@@ -11,6 +11,7 @@ See: docs/commentary/script_convert.md#sequenced-fragment-surgery
 """
 
 import itertools
+import operator
 import re
 import struct
 
@@ -28,6 +29,8 @@ _GET_QUEST_VARIABLE = 79
 _STAGE_FUNCS = (58, 59)
 #: Prefix of a `tested` entry that stands for a quest's stage rather than a variable.
 _STAGE_KEY = 'stage:'
+#: CTDA compare operator (type byte >> 5): ==, !=, >, >=, <, <=.
+_COMPARES = (operator.eq, operator.ne, operator.gt, operator.ge, operator.lt, operator.le)
 
 #: Statement opening a SetStage call (or its TES4SetStage wrapper), which runs that fragment INLINE.
 _SETSTAGE_RE = re.compile(r'^\s*\w[\w.]*\.(?:TES4)?SetStage\s*\(', re.IGNORECASE)
@@ -56,7 +59,7 @@ _HANDOFF_WRITE_RE = re.compile(
     r'(?:-?[\d.]+|[A-Za-z_]\w*)\s*(;.*)?$', re.IGNORECASE)
 
 
-def _equality_gate(raw: str):
+def equality_gate(raw: str):
     """(quest_fid24, var_index, int_value) for a `GetQuestVariable == N` CTDA.
 
     None unless the condition is that function, compares for EQUALITY, and
@@ -82,7 +85,7 @@ def _or_run(rec: dict, i: int, first) -> list:
     values = [first[2]]
     while int(rec.get(f'Condition[{i}].Raw')[:2], 16) & _OR_FLAG:
         i += 1
-        hit = _equality_gate(rec.get(f'Condition[{i}].Raw') or '')
+        hit = equality_gate(rec.get(f'Condition[{i}].Raw') or '')
         if hit is None or hit[:2] != first[:2]:
             break
         values.append(hit[2])
@@ -102,7 +105,7 @@ def seq_counter_condition(rec: dict, script_vars: dict, names: dict):
         raw = rec.get(f'Condition[{i}].Raw')
         if raw is None:
             return None
-        hit = _equality_gate(raw)
+        hit = equality_gate(raw)
         if hit is None:
             continue
         name = script_vars.get(hit[0], {}).get(hit[1])
@@ -156,9 +159,9 @@ def _quest_var_tests(rec: dict, script_vars: dict, names: dict) -> set:
 
 
 def choice_tested_vars(infos: list, script_vars: dict, names: dict) -> dict:
-    """INFO fid24 -> the quest variables and stages its choices' lines test, for each INFO with choices.
+    """INFO fid24 -> what the lines of the topics it offers test: its choices' variables and stages, its Add-Topics' variables.
 
-    A choice names a topic; what it tests is what any of that topic's INFOs test.
+    A choice or an added topic names a topic; what it tests is what any of that topic's INFOs test.
     See: docs/commentary/script_convert.md#choice-gate-writes-run-at-begin
     """
     tests = {}
@@ -168,11 +171,16 @@ def choice_tested_vars(infos: list, script_vars: dict, names: dict) -> dict:
             tests.setdefault(topic, set()).update(_quest_var_tests(rec, script_vars, names))
     out = {}
     for rec in infos:
-        choices = [rec[k] for k in rec if k.startswith('Choice[') and rec[k]]
-        tested = set().union(*(tests.get(int(c, 16) & 0xFFFFFF, set()) for c in choices)) if choices else set()
+        tested = _offered_tests(rec, 'Choice[', tests) | {
+            k for k in _offered_tests(rec, 'AddTopic[', tests) if not k.startswith(_STAGE_KEY)}
         if tested:
             out[int(rec['FormID'], 16) & 0xFFFFFF] = tested
     return out
+
+
+def _offered_tests(rec: dict, prefix: str, tests: dict) -> set:
+    """What the lines of the topics `rec` names under `prefix` (`Choice[` / `AddTopic[`) test."""
+    return set().union(*(tests.get(int(rec[k], 16) & 0xFFFFFF, set()) for k in rec if k.startswith(prefix) and rec[k]))
 
 
 def _written_name(line: str, tested) -> str:
@@ -210,6 +218,52 @@ def split_choice_writes(lines: list, tested) -> tuple:
         moves = moves and not (rest and _STAGE_ADVANCE_RE.match(line))
         (early if moves else rest).append(line)
     return early, rest
+
+
+def _written_value(line: str, key: str):
+    """The literal `line` writes to `key` (`stage:<quest>` or `<quest>.<var>`), else None."""
+    stage = _STAGE_ADVANCE_RE.match(line)
+    if stage:
+        quest = (stage.group('quest') or stage.group('wrapped')).lower()
+        return float(stage.group('stage')) if key == _STAGE_KEY + quest else None
+    found = _STATE_WRITE_RE.match(line)
+    if not found or found.group('base') is not None or found.group('lhs').lower() != key.lower():
+        return None
+    return float(line.split('=', 1)[1].split(';')[0])
+
+
+def _closes(raw: str, value: float) -> bool:
+    """Whether writing `value` makes condition `raw` false (GetStageDone: `value` is the stage set)."""
+    d = bytes.fromhex(raw)
+    if struct.unpack_from('<H', d, 8)[0] == _STAGE_FUNCS[1]:
+        value = float(value == struct.unpack_from('<I', d, 16)[0])
+    return not _COMPARES[d[0] >> 5](value, struct.unpack_from('<f', d, 4)[0])
+
+
+def _closed_gates(rec: dict, begun: list, script_vars: dict, names: dict) -> set:
+    """What the line tests that one of its Begin writes makes false."""
+    closed = set()
+    i = 0
+    while (raw := rec.get(f'Condition[{i}].Raw')) is not None:
+        i += 1
+        key = _condition_test(raw, script_vars, names)
+        values = [v for v in (_written_value(line, key) for line in begun) if v is not None] if key else []
+        if any(_closes(raw, v) for v in values):
+            closed.add(key)
+    return closed
+
+
+def order_writes(begun: list, body: list, tested, rec: dict, script_vars: dict, names: dict) -> tuple:
+    """(Begin lines, End lines) of a line's fragment: writes its choices test run at Begin; a Begin write that
+    makes the line's own conditions false waits for its End when it offers choices.
+
+    See: docs/commentary/script_convert.md#own-gate-writes-wait-for-the-end
+    """
+    offers = any(k.startswith('Choice[') and rec[k] for k in rec)
+    own = _closed_gates(rec, begun, script_vars, names) - set(tested) if offers else set()
+    late, begun = split_choice_writes(begun, own)
+    early, body = split_choice_writes(late + body, tested)
+    return begun + early, body
 
 
 def _is_state_write(line: str) -> bool:

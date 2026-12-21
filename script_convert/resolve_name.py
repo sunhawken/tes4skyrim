@@ -20,7 +20,7 @@ the graph.
 import re
 
 from script_convert.constants import (
-    FAME_GLOBALS, KNOWN_GLOBALS, TES4_MURDER_BOUNTY, _FORM_TYPE_TESTS,
+    FAME_GLOBALS, KNOWN_GLOBALS, SELF_NAMES, SLEEP_STATE_READS, TES4_MURDER_BOUNTY, _FORM_TYPE_TESTS,
     _canonical_global, record_type_to_papyrus, safe_property_name,
     script_type_may_override
 )
@@ -29,6 +29,7 @@ from script_convert.command_rows import (
     ACTOR_VALUE_MAP_LOW, BARE_NO_EQUIV_COMMANDS
 )
 from script_convert.resolve import digit_stripped_formid
+from tes5_import.generated.ctda_fnv_remap import FNV_FUNC_NAMES
 
 #: A raw FormID operand: TES4 scripts name a form by id as readily as by
 #: EditorID (`additem 0000000f 500` is how Morrowind_ob hands out gold).  The
@@ -62,7 +63,7 @@ BARE_READINGS = {
 BARE_INERT = frozenset({
     'getisalerted', 'israining', 'menumode', 'istimepassing',
     'getcurrentaiprocedure', 'getcurrentaipackage',
-    'getiscurrentpackage', 'isidleplaying', 'getbookread', 'gettalkedtopc',
+    'getiscurrentpackage', 'isidleplaying', 'getbookread',
     'getcrimeknown', 'getstartingpos', 'getisplayerbirthsign',
     'hasbeenpickedup', 'getgameloaded', 'hasvariable', 'getownership',
     'isonguard', 'isindangerouswater', 'getarmorrating', 'isspelltarget',
@@ -120,7 +121,7 @@ def resolve(conv, expr: str, extends: str) -> str:
         from script_convert.emit import dispatch as _dispatch
         return _dispatch.emit_command(conv, None, expr, extends)
 
-    record = _record(conv, expr, low)
+    record = _record(conv, expr)
     if record is not None:
         return record
 
@@ -146,7 +147,17 @@ def resolve(conv, expr: str, extends: str) -> str:
         return f'{canonical}.GetValue()'
     if low in ACTOR_VALUE_MAP_LOW:
         return ACTOR_VALUE_MAP_LOW[low]
-    return sc.var_renames.get(low, expr)
+    return _unresolved(conv, expr, low)
+
+
+def _unresolved(conv, expr: str, low: str) -> str:
+    """A name nothing else knows: its rename, an inert 0 for a FO3/FNV function Skyrim lacks, else itself.
+
+    See: docs/commentary/script_convert.md#unknown-commands-must-be-inert
+    """
+    if low not in conv.sc.var_renames and low in FNV_FUNC_NAMES:
+        return conv.note(f'{expr} has no Skyrim equivalent')
+    return conv.sc.var_renames.get(low, expr)
 
 
 def _fixed_reading(conv, low: str, extends: str):
@@ -179,7 +190,7 @@ def _fixed_reading(conv, low: str, extends: str):
         # (and Oblivion's BellTowerScript) ring on a continuous loop.
         conv.sc.property_refs['GameHour'] = 'GlobalVariable'
         return 'GameHour.GetValue()'
-    if low in ('getpcissleeping', 'ispcsleeping', 'isplayersleeping'):
+    if low in SLEEP_STATE_READS:
         # Inside a sleep-idiom MenuMode body the read means "is this a sleep
         # frame" -- the script-managed flag.  Elsewhere Oblivion never ran
         # while sleeping, so a raw GetSleepState() read keeps the same truth.
@@ -232,6 +243,12 @@ def _fixed_reading(conv, low: str, extends: str):
     return None
 
 
+def names_self(sc, ref_name: str) -> bool:
+    """Is `ref_name` TES4's Self? A variable the script (context `sc`) declared as `Self` itself is that variable."""
+    low = (ref_name or '').lower()
+    return low in SELF_NAMES and not (low == 'self' and low in sc.local_vars)
+
+
 def _self_ref(extends: str, topic: str = 'Self') -> str:
     """The reference a bare self-read acts on, by script type."""
     if extends == 'ActiveMagicEffect':
@@ -280,7 +297,7 @@ def _quoted(conv, inner: str, extends: str) -> str:
         return conv.sc.var_renames.get(low, inner)
     if low in ('player', 'playerref'):
         return 'Game.GetPlayer()'
-    resolved = _record(conv, inner, low)
+    resolved = _record(conv, inner)
     return resolved if resolved is not None else '"%s"' % inner
 
 
@@ -309,29 +326,34 @@ def script_type_binds(xref, ptype: str, fid: str) -> bool:
             and bool(xref.unique_placed_ref(fid)))
 
 
-def _record(conv, expr: str, low: str):
-    """A record the plugin defines, as a typed property.  None if unknown."""
+def record_formid(conv, expr: str) -> tuple:
+    """(FormID, the record's own EditorID) for `expr` as a FormID, an EditorID, a digit-stripped spelling or a
+    stale one the SCRO table recovers; ('', expr) when it names no record."""
     xref = conv.xref
     if xref is None:
-        return None
-
-    if _FORMID_RE.fullmatch(expr) and (not expr.isdigit()
-                                       or expr.startswith('0')):
-        edid = xref.formid_to_edid.get(expr.upper().zfill(8), '')
-        if edid:
-            expr, low = edid, edid.lower()
-
-    fid = xref.edid_to_formid.get(low, '')
+        return '', expr
+    if _FORMID_RE.fullmatch(expr) and (not expr.isdigit() or expr.startswith('0')):
+        expr = xref.formid_to_edid.get(expr.upper().zfill(8), '') or expr
+    low = expr.lower()
+    fid = xref.edid_to_formid.get(low, '') or digit_stripped_formid(xref, low)
     if not fid:
-        fid = digit_stripped_formid(xref, low)
-    if not fid:
-        # Stale source spelling -- recover it from this record's SCRO table.
         alias = conv._scro_alias_for(expr)
-        if alias:
-            expr, low = alias, alias.lower()
-            fid = xref.edid_to_formid.get(low, '')
+        fid = alias and xref.edid_to_formid.get(alias.lower(), '')
+    return (fid, xref.formid_to_edid.get(fid, expr)) if fid else ('', expr)
+
+
+def record_property_name(conv, expr: str) -> str:
+    """The property name of the record `expr` spells, keyed on the record's own EditorID; `expr`'s when none."""
+    return safe_property_name(record_formid(conv, expr)[1])
+
+
+def _record(conv, expr: str):
+    """A record the plugin defines, as a typed property.  None if unknown."""
+    xref = conv.xref
+    fid, canon = record_formid(conv, expr)
     if not fid:
         return None
+    expr = canon
 
     rtype = xref.record_type.get(fid, '')
     ptype = papyrus_type_for(xref, fid, rtype)
@@ -345,7 +367,6 @@ def _record(conv, expr: str, low: str):
     # local spelling created a SECOND entry differing only in case -- and since
     # Papyrus is also case-insensitive the two declarations collided, the
     # caller's type lost, and the call became "undefined function".
-    canon = xref.formid_to_edid.get(fid, expr)
     safe = safe_property_name(canon)
     conv.sc.property_refs[safe] = ptype
     return conv._global_read(safe) if ptype == 'GlobalVariable' else safe

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 
 #include "addresses.h"
@@ -31,20 +32,39 @@ constexpr std::size_t kActorValueOwner = 0xb8;
 constexpr std::size_t kVtGet3D = 0x70;             // Get3D(): the 3D of the current camera
 constexpr std::size_t kVtGet3DFirstPerson = 0x6f;  // Get3D(bool firstPerson)
 constexpr std::size_t kVtGetObjectByName = 0x2a;
+constexpr std::size_t kVtGetObjectByNameVr = 0x2b;  // VR inserts a slot before it
 constexpr int kActorValueHealth = 0x18;
 
-// NiAVObject / NiNode layout.
+// NiAVObject / NiNode layout. The world translate is +0xa0 on every build.
 constexpr std::size_t kVtAsNode = 3;
 constexpr std::size_t kVtAsGeometry = 9;
-constexpr std::size_t kNodeChildren = 0x118;
-constexpr std::size_t kNodeChildCount = 0x122;
 constexpr std::size_t kWorldTranslate = 0xa0;
+
+// A NiNode's children array and their count (+0x118/+0x122 on SE/AE, +0x140/+0x14a on VR).
+void** NodeChildren(void* node);
+std::uint16_t NodeChildCount(void* node);
+
+// Calls `visit` on each child of `object` when it is a node.
+template <class Visit>
+void ForEachChild(void* object, Visit visit) {
+    using AsNodeFn = void* (*)(void*);
+    void* node = object ? VCall<AsNodeFn>(object, kVtAsNode)(object) : nullptr;
+    void** children = node ? NodeChildren(node) : nullptr;
+    const std::uint16_t count = node ? NodeChildCount(node) : 0;
+    for (std::uint16_t i = 0; children && i < count; ++i) {
+        if (children[i]) visit(children[i]);
+    }
+}
 
 using FixedStringCtorFn = void* (*)(void* self, const char* text);
 using FixedStringDtorFn = void (*)(void* self);
 using GetFormFromFileFn = void* (*)(void* vm, std::uint32_t stack, void* tag,
                                     std::int32_t formID, void* fileName);
 using LookupFormFn = void* (*)(std::uint32_t formID);
+using LookupModFn = void* (*)(void* dataHandler, const char* name);
+// Sound.Play (a member: the SNDR is `self`) and the global Sound.StopInstance.
+using SoundPlayFn = std::int32_t (*)(void* vm, std::uint32_t stack, void* sound, void* source);
+using SoundStopFn = void (*)(void* vm, std::uint32_t stack, void* tag, std::int32_t instance);
 
 // A BSFixedString built and torn down by the engine's own constructor and
 // destructor, so the interned pool is never touched by hand.
@@ -61,6 +81,10 @@ struct EngineApi {
     FixedStringDtorFn fixedStringDtor = nullptr;
     GetFormFromFileFn getFormFromFile = nullptr;
     LookupFormFn      lookupForm = nullptr;
+    void**            dataHandler = nullptr;
+    LookupModFn       lookupMod = nullptr;
+    SoundPlayFn       soundPlay = nullptr;
+    SoundStopFn       soundStop = nullptr;
     void*             vm = nullptr;
     SKSETaskInterface* task = nullptr;
 };
@@ -71,30 +95,45 @@ extern EngineApi g_api;
 // form lookup is missing, in which case nothing that needs forms installs.
 bool ResolveEngine();
 
-// The form (`local`, `file`) names in the running load order, or null.
+// Whether plugin `file` is in the running load order, asked the engine's way
+// without the Papyrus error a miss costs; true while the engine cannot be asked.
+bool PluginLoaded(const std::string& file);
+
+// The form (`local`, `file`) names in the running load order, or null; a
+// plugin that is not loaded is never asked about.
 void* FormFromFile(std::uint32_t local, const std::string& file);
+
+// Plays SNDR `sound` from `source`: the playback instance, 0 when it did not
+// start. Main thread.
+std::int32_t PlaySoundForm(void* sound, void* source);
+
+// Stops a playback instance PlaySoundForm returned; 0 is ignored.
+void StopSoundInstance(std::int32_t instance);
 
 // A ref's world translate as three floats (false when it has no 3D).
 bool RefPosition(void* ref, float* out);
 
-// Every *.<suffix> sidecar under SidecarDir(), parsed (unreadable ones are
-// logged and skipped). `suffix` is e.g. "guns.json".
+// Seconds since `*last` (a QueryPerformanceCounter tick, 0 = never), at most
+// `cap`; `*last` becomes now. 0 on the first call.
+float SecondsSince(long long* last, float cap);
+
+// A NiAVObject's hidden bit (flags at +0xf4 on SE/AE, +0x10c on VR's larger NiAVObject).
+bool NodeHidden(void* node);
+void SetNodeHidden(void* node, bool hidden);
+
+// Every *.<suffix> sidecar under SidecarDir(), then (DEPRECATED) each one
+// only an old runtime's folder holds, parsed (unreadable ones are logged and
+// skipped). `suffix` is e.g. "guns.json".
+// See: docs/reference/tes_runtime_fragments.md#legacy-sidecar-paths
 void ForEachSidecar(const char* suffix,
                     void (*visit)(const std::string& name, const class Json& doc));
 
-// The same, for any folder (trailing separator required). With `unlessIn`, a
-// file that folder also holds is skipped and each one read is logged as
-// deprecated.
+// The same, for one folder (trailing separator required). A name `seen`
+// holds is skipped, and every one read is added to it; with `movedTo`, each
+// one read is logged as deprecated.
 void ForEachSidecarIn(const std::string& dir, const char* suffix,
                       void (*visit)(const std::string& name, const class Json& doc),
-                      const std::string& unlessIn = "");
-
-// DEPRECATED, to be removed: the same, under Data\SKSE\Plugins\<folder>\, where
-// a build from before the runtime split put it. A file the current folder
-// also holds is skipped; each one read is logged as deprecated.
-// See: docs/reference/tes_runtime_fragments.md#legacy-sidecar-paths
-void ForEachLegacySidecar(const char* folder, const char* suffix,
-                          void (*visit)(const std::string& name, const class Json& doc));
+                      std::set<std::string>* seen = nullptr, const std::string& movedTo = "");
 
 // Drops a heap TaskDelegate onto the game's main-thread task queue.
 void RunOnMainThread(TaskDelegate* task);

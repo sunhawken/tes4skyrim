@@ -9,12 +9,53 @@ bit keeps them off and the geometry prep carries it through.
 See: docs/commentary/asset_convert_falloutnv.md#dismemberment-gore-caps
 """
 
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
+from asset_convert.character.skyrim_overrides import SBP_34_FOREARMS
+from asset_convert.collision.collision_falloutnv import is_fallout_source
 from asset_convert.nif.nif_flags import NIF_FLAG_HIDDEN
 
 #: BSDismemberBodyPartType values FO3/FNV hide until that limb is severed.
 _CAP_RANGE = range(100, 1000)
+
+#: Shape-name prefixes of the cut sleeve FO3/FNV show under a Pip-Boy and the full sleeve it shows without one.
+_PIPBOY_ON, _PIPBOY_OFF = b'pipboyon', b'pipboyoff'
+
+
+def hide_pipboy_sleeves(data) -> int:
+    """Set the hidden bit on every `PipBoyOn*` shape of a FO3/FNV model; the number hidden.
+
+    See: docs/commentary/asset_convert_falloutnv.md#pipboy-sleeves
+    """
+    if not is_fallout_source():
+        return 0
+    hidden = 0
+    for root in filter(None, data.roots):
+        for block in root.tree():
+            if isinstance(block, NifFormat.NiGeometry) and bytes(block.name).lower().startswith(_PIPBOY_ON):
+                block.flags = int(block.flags) | NIF_FLAG_HIDDEN
+                hidden += 1
+    return hidden
+
+
+def forearm_pipboy_sleeves(data) -> int:
+    """Put every `PipBoyOff*` shape of a FO3/FNV model in the forearm partition (34); the number moved.
+
+    Anything that wins slot 34 over the outfit (the Pip-Boy, a gauntlet) then hides the full sleeve.
+    See: docs/commentary/asset_convert_falloutnv.md#pipboy-sleeves
+    """
+    if not is_fallout_source():
+        return 0
+    moved = 0
+    for root in filter(None, data.roots):
+        for block in root.tree():
+            skin = getattr(block, 'skin_instance', None)
+            if (isinstance(skin, NifFormat.BSDismemberSkinInstance)
+                    and bytes(block.name).lower().startswith(_PIPBOY_OFF)):
+                for part in skin.partitions:
+                    part.body_part = SBP_34_FOREARMS
+                moved += 1
+    return moved
 
 
 def _cap_triangle_share(skin) -> float:
@@ -28,6 +69,18 @@ def _cap_triangle_share(skin) -> float:
     caps = sum(int(b.num_triangles) for bp, b in zip(parts, blocks)
                if bp in _CAP_RANGE)
     return caps / total if total else 0.0
+
+
+def authored_cap_partitions(skin):
+    """A FO3/FNV gore-cap shape's authored (triangles, body parts), kept through a partition rebuild; else None.
+
+    The runtime reveals one cap partition by its FO3 number when that limb comes off.
+    See: docs/commentary/asset_convert_falloutnv.md#dismemberment-gore-caps
+    """
+    if (not is_fallout_source() or not isinstance(skin, NifFormat.BSDismemberSkinInstance)
+            or skin.skin_partition is None or _cap_triangle_share(skin) < 0.5):
+        return None
+    return skin.get_dismember_partitions()
 
 
 def hide_dismember_caps(data) -> int:

@@ -35,12 +35,13 @@ from tes5_import.base.conditions import (
     needs_origin_gate,
     order_condition_groups,
     read_getisid_fids,
+    required_speaker_ids,
     set_whole_day_global,
 )
 from tes5_import.base.owned_records import _source_counts_whole_days
-from tes5_import.dialogue.converter import DIAL_TYPE_COMBAT, DIAL_TYPE_CONVERSATION, DIAL_TYPE_DETECTION, DIAL_TYPE_MISC, DIAL_TYPE_PERSUASION, DIAL_TYPE_SERVICE, DIAL_TYPE_TOPIC, _EDID_SUBTYPE, classify_topic, convert_DIAL, convert_INFO, make_dlbr, make_dlvw, should_skip_dial
+from tes5_import.dialogue.converter import DIAL_TYPE_COMBAT, DIAL_TYPE_CONVERSATION, DIAL_TYPE_DETECTION, DIAL_TYPE_MISC, DIAL_TYPE_PERSUASION, DIAL_TYPE_SERVICE, DIAL_TYPE_TOPIC, _EDID_SUBTYPE, classify_topic, convert_DIAL, convert_INFO, make_dlbr, make_dlvw, set_unemitted_topics, should_skip_dial
 from tes5_import.dialogue.groups import build_dialog_groups
-from tes5_import.dialogue.say_topics import ENGINE_TARGET, build_say_topic_dispositions
+from tes5_import.dialogue.say_topics import ENGINE_TARGET, PACKAGE_TARGET, build_say_topic_dispositions
 from tes5_import.dialogue.quest import (convert_QUST,
                                         set_assigned_var_names)
 from tes5_import.base.tes5_reader import records
@@ -593,6 +594,13 @@ class TestCTDAConversion:
         assert out is not None
         assert struct.unpack_from('<H', out, 8)[0] == 50
 
+    def test_gettalkedtopc_reads_the_talked_to_faction(self, monkeypatch):
+        """With the plugin's TES4TalkedToPC faction, GetTalkedToPC == 0 becomes GetInFaction on it, comparison kept."""
+        from tes5_import.base import owned_records
+        monkeypatch.setitem(owned_records.WELL_KNOWN_PROPERTIES, 'TES4TalkedToPC', 0x01000C01)
+        out = convert_ctda(_tes4_ctda(type_byte=0x00, comp=0, func=50), offset=1)
+        assert (out[0], struct.unpack_from('<IHxxI', out, 4)) == (0x00, (0, 71, 0x01000C01))
+
     def test_or_chain_repaired_after_drop(self):
         """Dropping the last member of an OR chain must clear the dangling
         OR flag on the new last condition."""
@@ -778,6 +786,30 @@ class TestINFO:
         tclts = _find_all_subrecords(out, b'TCLT')
         assert [struct.unpack('<I', t)[0] for t in tclts] \
             == [0x01001111, 0x01002222]
+
+    def test_tclt_drops_choices_into_topics_the_master_never_emitted(self):
+        """A choice into a master topic missing from the master's output dangles; the engine loops on it.
+
+        Better Cities Resources.esm linked 445 choices to Oblivion's TRANSITION/AnswerNegative family.
+        """
+        class _Master:
+            """A converted master in slot 01 that emitted only topic 01001111."""
+            def owns(self, fid):
+                return fid >> 24 == 1
+
+            def __contains__(self, fid):
+                return fid == 0x01001111
+
+        rec = self._rec(ChoiceCount='2', **{'Choice[0]': '00001111', 'Choice[1]': '00002222'})
+        set_formid_index_offset(1)
+        try:
+            assert set_unemitted_topics({'INFO': [rec]}, _Master()) == 1
+            out = convert_INFO(rec)
+        finally:
+            set_unemitted_topics({}, None)
+            set_formid_index_offset(0)
+        tclts = _find_all_subrecords(out, b'TCLT')
+        assert [struct.unpack('<I', t)[0] for t in tclts] == [0x01001111]
 
     def test_injected_ctdas_precede_converted(self):
         """Injected gates come BEFORE translated TES4 conditions so their OR
@@ -1307,6 +1339,27 @@ class TestFalloutConditions:
         """Without a Fallout source a 24-byte CTDA is TES4's: 43 is no actor value there."""
         assert convert_ctda(_tes4_ctda(func=14, p1=43), offset=1) is None
 
+    def test_run_on_field_marks_a_speaker_test_as_the_targets(self):
+        """CG02 'Here we are!': GetIsID Dad on the subject, GetIsID player with Run On 1 on the target.
+
+        See: docs/commentary/tes5_import_dialogue.md#fallout-run-on-target
+        """
+        rec = {'Condition[0].Raw': '000000000000803f48000000cffd0200000000000000000000000000',
+               'Condition[1].Raw': '000000000000803f4800000007000000000000000100000000000000'}
+        assert required_speaker_ids(rec) == {0x2FDCF}
+        assert required_speaker_ids(rec, on_target=True) == {0x7}
+
+    def test_topic_only_a_dialogue_package_speaks_keeps_its_target(self):
+        """A Dialogue package's topic keeps its target tests; a script's SayTo still decides.
+
+        See: docs/commentary/tes5_import_dialogue.md#package-spoken-topics-keep-their-target
+        """
+        by_type = {'DIAL': [{'FormID': '000304E5', 'EditorID': 'CG02ButchTalk'}],
+                   'PACK': [{'PKDT.Type': '15', 'PKDD.Topic': '000304E5', 'PTDT.Target': '00000014'}]}
+        assert build_say_topic_dispositions(by_type) == {0x304E5: PACKAGE_TARGET}
+        by_type['SCPT'] = [{'SCTX': 'begin GameMode\n\tSay CG02ButchTalk\nend'}]
+        assert build_say_topic_dispositions(by_type) == {0x304E5: ('drop', None)}
+
 
 # ---------------------------------------------------------------------------
 # DLBR / DLVW
@@ -1715,6 +1768,29 @@ class TestAddTopicUnlocks:
         finally:
             set_formid_index_offset(0)
 
+    def test_fallout_top_level_topic_is_listed_and_never_gated(self):
+        """A Fallout topic flagged Top-level (DIAL DATA.Flags 2) is in the menu by its own conditions:
+        a choice-only target becomes a top-level branch, an AddTopic target gets no gate (Jericho's
+        "I'm looking for my father", fo3 MQ01)."""
+        from tes5_import.dialogue.unlocks import build_unlock_plan, create_unlock_globals
+        set_formid_index_offset(1)
+        try:
+            bt = self._by_type()
+            for dial in bt['DIAL']:
+                if dial['EditorID'] in ('choiceTopic', 'ratsTOPIC'):
+                    dial.update({'DATA.Type': '0', 'DATA.Flags': '2'})
+            plan = build_unlock_plan(bt)
+            assert 0x0B0002 not in plan['gated'] and {0x0B0002, 0x0B0003} <= plan['listed']
+            writer = _FakeWriter()
+            build_dialog_groups(bt, writer, npc_to_vtyp={}, unlock_plan=plan,
+                                unlock_globals=create_unlock_globals(writer, plan))
+            dnam = {struct.unpack('<I', _find_subrecord(rb, b'SNAM'))[0]:
+                    struct.unpack('<I', _find_subrecord(rb, b'DNAM'))[0]
+                    for _sig, _fid, rb in _walk_records(writer.groups['DLBR'])}
+            assert dnam[0x010B0003] == 1, "an authored Top-level choice target is a top-level branch"
+        finally:
+            set_formid_index_offset(0)
+
     def test_never_added_topic_is_unreachable(self):
         """A regular topic nothing adds, links to or names never lists in
         Oblivion (Nehrim's SayTo-only NQ00Soldat01); a master's topic is
@@ -1790,7 +1866,7 @@ class TestAddTopicUnlocks:
             set_formid_index_offset(0)
 
     def test_a_greeting_line_plays_only_when_talked_to(self):
-        """A TES4 GREETING line (activation only in Oblivion) tests IsInDialogueWithPlayer == 1; a HELLO line does not.
+        """A TES4 GREETING line (activation only) tests IsInDialogueWithPlayer == 1; a HELLO bark tests == 0.
 
         See: docs/commentary/tes5_import_dialogue.md#problem-1-greeting-lines-are
         """
@@ -1810,10 +1886,10 @@ class TestAddTopicUnlocks:
                            dict(info, FormID='000C0002', ParentDIAL='000B0002')]}
             writer = _FakeWriter()
             build_dialog_groups(bt, writer, npc_to_vtyp={})
-            funcs = {fid: {struct.unpack_from('<H', c, 8)[0] for c in _find_all_subrecords(rb, b'CTDA')}
+            gates = {fid: [struct.unpack_from('<f', c, 4)[0] for c in _find_all_subrecords(rb, b'CTDA')
+                           if struct.unpack_from('<H', c, 8)[0] == FUNC_IS_IN_DIALOGUE_WITH_PLAYER]
                      for sig, fid, rb in _walk_records(writer.groups['DIAL']) if sig == 'INFO'}
-            assert FUNC_IS_IN_DIALOGUE_WITH_PLAYER in funcs[0x010C0001]
-            assert FUNC_IS_IN_DIALOGUE_WITH_PLAYER not in funcs[0x010C0002]
+            assert gates == {0x010C0001: [1.0], 0x010C0002: [0.0]}
         finally:
             set_formid_index_offset(0)
 
@@ -2249,6 +2325,22 @@ class TestQuestFragmentPropertiesAllBind:
     def test_no_declared_properties_yields_nothing(self):
         assert self._resolve(set()) == {}
         assert self._resolve(None) == {}
+
+    def test_a_declared_name_no_scro_names_binds_by_editor_id(self):
+        """`pme Z003` plays effectEnchantConjuration, which no SCRO lists; a SCRO-bound name keeps its value.
+
+        See: docs/commentary/tes5_import_quest.md#vmad-property-binding
+        """
+        from script_convert.cross_ref import CrossRefGraph
+        from tes5_import.dialogue.quest import _bind_unnamed
+        xref = CrossRefGraph()
+        xref.edid_to_formid['effectenchantconjuration'] = '0001AAAA'
+        xref.record_type['0001AAAA'] = 'EFSH'
+        props = {'SE13Obelisk2Ref': 0x01015645}
+        _bind_unnamed(props, {'effectEnchantConjuration': 'EffectShader', 'se13obelisk2ref': 'ObjectReference'},
+                      xref, {})
+        assert props['SE13Obelisk2Ref'] == 0x01015645 and 'se13obelisk2ref' not in props
+        assert props['effectEnchantConjuration'] & 0xFFFFFF == 0x01AAAA
 
 
 # ---------------------------------------------------------------------------
@@ -2769,6 +2861,18 @@ class TestSpeakAsScenes:
         finally:
             set_formid_index_offset(0)
 
+    def test_topic_whose_lines_all_name_another_quest_is_owned_by_it(self):
+        """SE04XedilianChoice lists SE04, its only line is SE04Shell's: SE04Shell owns it, SE04 never starts in time."""
+        from tes5_import.dialogue import groups
+        set_formid_index_offset(1)
+        try:
+            dial = {'FormID': '00044F50', 'Quest[0]': '00012105', 'QuestCount': '1'}
+            lines = [{'FormID': '00044F52', 'QSTI.Quest': '0004A755'}]
+            assert groups._topic_owner(dial, 0x01F0FFFF, False, lines) == (0x0104A755, 0x0104A755)
+            assert groups._topic_owner(dial, 0x01F0FFFF, False)[1] == 0x01012105
+        finally:
+            set_formid_index_offset(0)
+
     def test_info_names_its_speaker_and_2d_output(self):
         """A speak-as INFO gets ANAM = the spoken-as NPC and ONAM = SOMDialogue2D."""
         set_formid_index_offset(1)
@@ -2887,3 +2991,23 @@ def test_said_once_greeting_retires_only_at_the_end_of_its_chain():
     out = _said_once_reveals(infos, dials, lambda d: False, lambda edid, kind: (None, None, None, False))
     gname = said_once_global(0x03C93C)
     assert {f for f, gs in out.items() if gname in gs} == {0x03C93C, 0x03E8F7, 0x03E8F9}
+
+
+def test_fallout_prompt_is_the_info_rnam():
+    """A FO3/FNV INFO's Prompt becomes the Skyrim INFO's RNAM; an INFO with none writes nothing."""
+    from tes5_import.dialogue import converter
+    assert converter._info_prompt({'RNAM': 'Sure, I can help.'}) == b'RNAM' + struct.pack('<H', 18) + b'Sure, I can help.\x00'
+    assert converter._info_prompt({}) == b''
+
+
+def test_fallout_stage_log_text_is_not_journal_text(monkeypatch):
+    """A FO3/FNV stage log note (CG03Test's) lists no quest, writes no CNAM, mints no objective."""
+    from tes5_import.dialogue import quest
+    rec = {'FormID': '00038AEF', 'EditorID': 'CG03Test', 'FULL': 'G.O.A.T. script quest',
+           'StageCount': '1', 'Stage[0].Index': '1', 'Stage[0].LogCount': '1',
+           'Stage[0].Log[0].Flags': '0', 'Stage[0].Log[0].Text': 'Check if barter skill'}
+    assert struct.unpack_from('<I', quest._quest_dnam(rec), 8)[0] == 8
+    monkeypatch.setattr(world_falloutnv, '_IS_FALLOUT_SOURCE', [True])
+    assert struct.unpack_from('<I', quest._quest_dnam(rec), 8)[0] == 0
+    assert b'CNAM' not in quest._quest_stages(rec, 1)
+    assert quest.quest_objectives(rec, []) == b''

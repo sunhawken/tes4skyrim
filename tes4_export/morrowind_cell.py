@@ -34,6 +34,8 @@ class CellRef:
     owner: str = ''
     faction: str = ''
     faction_rank: int = -1
+    #: BNAM: the global that, while nonzero, lifts this reference's ownership (OpenMW `mGlobalVariable`).
+    owner_global: str = ''
     key: str = ''
     trap: str = ''
     soul: str = ''
@@ -67,7 +69,14 @@ class Cell:
 
 
 def parse_cell(rec: Tes3Record) -> Cell:
-    """A CELL record split into its header fields and its references."""
+    """A CELL record split into its header fields and its references, parsed once per record."""
+    if rec.parsed is None:
+        rec.parsed = _split_cell(rec)
+    return rec.parsed
+
+
+def _split_cell(rec: Tes3Record) -> Cell:
+    """Walk a CELL record's subrecords into a new `Cell`."""
     cell = Cell()
     ref = None
     seen_data = False
@@ -204,6 +213,7 @@ _REF_HANDLERS = {
     'TNAM': lambda r, s: setattr(r, 'trap', get_string(s)),
     'ANAM': lambda r, s: setattr(r, 'owner', get_string(s)),
     'CNAM': lambda r, s: setattr(r, 'faction', get_string(s)),
+    'BNAM': lambda r, s: setattr(r, 'owner_global', get_string(s)),
     'XSOL': lambda r, s: setattr(r, 'soul', get_string(s)),
     'INDX': _ref_rank,
     'NAM9': _ref_count,

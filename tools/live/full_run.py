@@ -22,14 +22,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from tools.live.test_instance import my_games
+from tools.live.test_instance import RUNTIME_LOG, my_games
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT_DIR = os.path.join(REPO, 'temp', 'full_run')
 MW = os.path.join(REPO, 'tes_runtime', 'morrowind', 'testdata')
 TES = os.path.join(REPO, 'tes_runtime', 'tes', 'testdata', 'quests')
 FAST = ['--fast', '--checkpoints', '--stop-on-fail']
-RUNTIME_LOGS = {'mwtest': 'MorrowindRuntime.log', 'questtest': 'TESRuntime.log'}
 
 MW_BASE = ['Morrowind.esm', 'TESGameSelect']
 MW_BM = ['Morrowind.esm', 'Bloodmoon.esm', 'TESGameSelect']
@@ -68,22 +67,23 @@ STAGES = [
         ('mwtest', os.path.join(MW, 'quests', 'morrowind_daedric'), ['--load', 'mwtest_tt_ebonymail_done'],
          FAST, 14400),
     ]),
-    ('arktwend', ['Arktwend', 'TESGameSelect'], [
-        ('mwtest', os.path.join(MW, 'quests', 'arktwend_main'), ['--new-game', '5'], FAST, 21600),
+    ('arktwend', ['Arktwend_English.esm', 'TESGameSelect'], [
+        ('mwtest', os.path.join(MW, 'quests', 'arktwend_main'), ['--new-game', '4'], FAST, 21600),
         ('mwtest', os.path.join(MW, 'quests', 'arktwend_side'), ['--load', 'mwtest_storm_markus_reward'],
          FAST, 3600),
     ]),
     ('morroblivion', MORROBLIVION, [
-        ('questtest', os.path.join(TES, 'morroblivion_main'), ['--new-game', '3'], FAST, 3600),
+        ('questtest', os.path.join(TES, 'morroblivion_main'), ['--new-game', '2'], FAST, 3600),
         ('questtest', os.path.join(TES, 'morroblivion_quiz'), ['--load', 'mwtest_mb_chargen_dock'], FAST, 3600),
         ('mwtest', os.path.join(MW, 'quests', 'tr_telvanni'), ['--load', 'mwtest_mb_chargen_exit'], FAST, 21600),
         ('mwtest', os.path.join(MW, 'quests', 'tr_necrom'), ['--load', 'mwtest_ht_nu1_done'], FAST, 14400),
     ]),
     ('oblivion', ['Oblivion.esm', 'TESGameSelect'], [
         ('questtest', os.path.join(TES, 'oblivion_main'), ['--new-game', '1'], FAST, 7200),
+        ('questtest', os.path.join(TES, 'oblivion_si'), ['--load', 'mwtest_sewers_tutorial_ends'], FAST, 7200),
     ]),
     ('nehrim', ['Nehrim.esm', 'Translation.esp', 'TESGameSelect'], [
-        ('questtest', os.path.join(TES, 'nehrim_main'), ['--new-game', '4'], FAST, 10800),
+        ('questtest', os.path.join(TES, 'nehrim_main'), ['--new-game', '3'], FAST, 10800),
     ]),
 ]
 
@@ -120,9 +120,8 @@ def instance(args: list, out_name: str) -> tuple:
 
 def keep_runtime_log(slot: int, tool: str, out_name: str) -> None:
     """Copies the instance's runtime log beside the run's output (`<out_name>.log`), for case runs."""
-    name = RUNTIME_LOGS.get(tool)
-    path = os.path.join(my_games(slot), 'SKSE', name or '')
-    if name and os.path.isfile(path):
+    path = os.path.join(my_games(slot), 'SKSE', RUNTIME_LOG)
+    if tool in ('mwtest', 'questtest') and os.path.isfile(path):
         shutil.copyfile(path, os.path.join(OUT_DIR, os.path.splitext(out_name)[0] + '.log'))
 
 
@@ -230,6 +229,7 @@ def main() -> None:
     resume = os.environ.get('RESUME', '')
     wanted = set(sys.argv[1:])
     lanes = [lane for lane in LANES if not wanted or wanted & set(lane)]
+    lanes += [(stage,) for stage in sorted(wanted - {s for lane in LANES for s in lane})]
     free = queue.Queue()
     slots = os.environ.get('INSTANCES', '1,2').split(',')
     tokens = os.environ.get('TOKENS', '').split(',')

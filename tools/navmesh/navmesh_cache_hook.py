@@ -59,6 +59,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import version as version_info
 from tools.navmesh import navmesh_cache as nc
 
 #: Sources whose bytes feed the cache tag; a test asserts they match pool.
@@ -274,7 +275,7 @@ def check(verbose: bool = True) -> tuple[bool, list[str], list[str]]:
     # was simply never rebuilt.  A cache that is already correct passes here,
     # so the only cost of checking always is the read itself.
     drifted = [p for p in nc.discover_plugins()
-               if not cache_matches_tag(p, nc.source_tag(p))]
+               if not nc.cache_matches_tag(p, nc.source_tag(p))]
 
     if not touched and not drifted:
         if verbose:
@@ -302,38 +303,27 @@ def check(verbose: bool = True) -> tuple[bool, list[str], list[str]]:
         if not info['ok']:
             stale.append(plugin)
             continue
-        if not cache_matches_tag(plugin, info['tag']):
+        if not nc.cache_matches_tag(plugin, info['tag']):
             stale.append(plugin)
     return True, touched, stale
 
 
-def cache_matches_tag(plugin: str, tag: str | None) -> bool:
-    """Was the cache built by the CURRENT navmesh code?
+def code_tag_at(sha: str) -> str | None:
+    """The release tag already on `sha` (a release whose push failed after tagging), if any."""
+    return next((t for t in git('tag', '--points-at', sha).split() if version_info.version_key(t)), None)
 
-    Exact, not heuristic: the import stamps the tag it used into
-    `navmesh_geom_cache/CACHE_TAG` (import_main._navmesh_geom_cache), and the
-    tag is a hash of the navmesh sources.  Equal stamp means the entries were
-    produced by exactly this code, whatever their mtimes say.
 
-    This is deliberately NOT an mtime comparison.  mtimes are rewritten by a
-    checkout, a branch switch or an unzip, so an mtime rule rejects caches that
-    are perfectly valid -- and the gate is only useful if it never cries wolf
-    on a correct cache.  An unstamped cache (built before this existed, or
-    hand-copied) is treated as stale, which is the safe direction: the cost is
-    one regeneration, not wrong geometry.
+def push_tag() -> str:
+    """The code tag this push ships as: the one already on HEAD (a retried push), else next_tag().
+
+    See: docs/commentary/tes5_import_navmesh.md#a-retried-push-keeps-its-tag
     """
-    if tag is None:
-        return False
-    stamp = os.path.join(nc.cache_dir(plugin), 'CACHE_TAG')
-    try:
-        with open(stamp) as fh:
-            return fh.read().strip() == tag
-    except OSError:
-        return False
+    return code_tag_at('HEAD') or next_tag()
 
 
 def run_publish(tag: str | None = None, dry_run: bool = False) -> int:
-    tag = tag or next_tag()
+    """Publish every publishable cache for `tag` (default: push_tag())."""
+    tag = tag or push_tag()
     plugins = nc.discover_plugins()
     if not plugins:
         print('navmesh-cache: no caches to publish.')
@@ -376,7 +366,7 @@ def _try_adopt(stale: list) -> list:
 
     A pure refactor moves the tag without changing a single vertex, and
     regenerating then costs ~95 minutes to rebuild bytes already on disk.
-    Adoption proves a sample reproduces and re-keys instead.  A cache that does
+    Adoption proves a sample reproduces and marks the cache adopted instead.  A cache that does
     NOT reproduce is left stale, so a real behaviour change still blocks.
     """
     try:
@@ -568,7 +558,7 @@ def main(argv=None) -> int:
               % ', '.join(stale))
         return 1
     print('\nnavmesh-cache: caches current; push would publish for tag %s.'
-          % next_tag())
+          % push_tag())
     return 0
 
 

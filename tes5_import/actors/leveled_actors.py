@@ -35,7 +35,7 @@ from .creature_races import get_creature_race
 from ..base.equivalents import resolve_creature_race
 from ..base.race_lookup import tes4_race_edid
 from ..base.text_reader import get_formid, get_int, get_str
-from ..base.writer import (pack_formid_subrecord, pack_obnd, pack_record,
+from ..base.writer import (pack_formid_subrecord, pack_obnd, pack_record, pack_snam,
                      pack_string_subrecord, pack_subrecord)
 
 # ACBS Template Flags: inherit every category (Traits, Stats, Factions, Spell
@@ -49,6 +49,9 @@ _TEMPLATE_FLAGS = 0x1FFF
 # engine inherits the script list from the template.  A shell that carries the
 # LVLC's own script must therefore CLEAR it -- see _shell_acbs(own_script).
 _USE_SCRIPT = 1 << 9
+
+#: Template Flags bits: Factions, AI Data and Base Data (name, flags), which a named stand-in may keep as its own.
+_USE_FACTIONS, _USE_AI_DATA, _USE_BASE_DATA = 1 << 2, 1 << 4, 1 << 7
 
 _CLAS_DEFAULT = 0x00017008      # CLAS EncClassDremoraMelee (vanilla shell class)
 _NAM8_SOUND_LEVEL = 1           # Normal
@@ -87,7 +90,7 @@ def _shell_dnam() -> bytes:
             + bytes(10))
 
 
-def _shell_acbs(own_script: bool = False) -> bytes:
+def _shell_acbs(own_script: bool = False, flags: int = _TEMPLATE_FLAGS) -> bytes:
     """NPC_ ACBS (24 bytes) for a template shell.
 
     `own_script` clears the Use Script template bit (bit 9) so a script this
@@ -109,7 +112,7 @@ def _shell_acbs(own_script: bool = False) -> bytes:
                        0, 0,               # Calc min / max
                        100,                # Speed multiplier
                        0,                  # Disposition (unused)
-                       _TEMPLATE_FLAGS & ~(_USE_SCRIPT if own_script else 0),
+                       flags & ~(_USE_SCRIPT if own_script else 0),
                        0,                  # Health offset
                        0)                  # Bleedout override
 
@@ -156,7 +159,7 @@ def _shell_race(lvlc_rec: dict, crea_by_fid: dict, npc_by_fid: dict,
 
 
 def _build_shell(shell_fid: int, lvln_fid: int, race_fid: int,
-                 edid: str, own_script: bool = False) -> bytes:
+                 edid: str, own_script: bool = False, own: tuple = ('', _TEMPLATE_FLAGS, ())) -> bytes:
     """Pack one shell NPC_.
 
     Subrecord order follows the TES5 NPC_ definition (EDID OBND ACBS ... TPLT
@@ -172,11 +175,13 @@ def _build_shell(shell_fid: int, lvln_fid: int, race_fid: int,
         from ..base.object_scripts import get_object_vmad
         subs += get_object_vmad(shell_fid)
     subs += pack_obnd(-12, -12, 0, 12, 12, 60)
-    subs += pack_subrecord('ACBS', _shell_acbs(own_script))
+    subs += pack_subrecord('ACBS', _shell_acbs(own_script, own[1]))
+    subs += b''.join(pack_snam(fid) for fid in own[2])
     subs += pack_formid_subrecord('TPLT', lvln_fid)
     subs += pack_formid_subrecord('RNAM', race_fid)
     subs += pack_subrecord('AIDT', _SHELL_AIDT)
     subs += pack_formid_subrecord('CNAM', _CLAS_DEFAULT)
+    subs += pack_string_subrecord('FULL', own[0]) if own[0] else b''
     subs += pack_subrecord('DATA', b'')
     subs += pack_subrecord('DNAM', _shell_dnam())
     subs += pack_subrecord('NAM5', struct.pack('<H', 0xFF))
@@ -185,6 +190,40 @@ def _build_shell(shell_fid: int, lvln_fid: int, race_fid: int,
     subs += pack_subrecord('NAM8', struct.pack('<I', _NAM8_SOUND_LEVEL))
     subs += pack_subrecord('QNAM', struct.pack('<fff', 0.0, 0.0, 0.0))
     return pack_record('NPC_', shell_fid, 0, subs)
+
+
+def template_npc(rec: dict) -> bytes:
+    """An exported NPC_ standing on another actor (`Template`): a shell inheriting all but its name and flags (Base
+    Data), its own factions when it lists any, and, with `TemplatePeaceful=1`, its AI data (the shell's own is
+    unaggressive).
+
+    See: docs/commentary/tes4_export_redguard.md#creatures
+    """
+    factions = tuple(get_formid(rec, f'Faction[{i}].FormID') for i in range(get_int(rec, 'FactionCount')))
+    flags = (_TEMPLATE_FLAGS & ~_USE_BASE_DATA & ~(_USE_AI_DATA if get_int(rec, 'TemplatePeaceful') else 0)
+             & ~(_USE_FACTIONS if factions else 0))
+    from ..base.constants import DEFAULT_RACE
+    return _build_shell(get_formid(rec, 'FormID'), get_formid(rec, 'Template'), DEFAULT_RACE,
+                        get_str(rec, 'EditorID'), own=(get_str(rec, 'FULL'), flags, factions))
+
+
+def pack_voice_npc(fid: int, edid: str, name: str, vtyp_fid: int, race_fid: int) -> bytes:
+    """An unplaced unique NPC_ that only lends its voice type, as vanilla's MG04Augur does for the Augur.
+
+    The shell's required fields with no template: a Speaker (ANAM) names it.
+    See: docs/commentary/tes5_import_dialogue.md#fallout-talking-activators
+    """
+    subs = pack_string_subrecord('EDID', edid) + pack_obnd(-12, -12, 0, 12, 12, 60)
+    subs += pack_subrecord('ACBS', struct.pack('<IhhhHHHhHhH', 0x20, 0, 0, 1, 0, 0, 100, 0, 0, 0, 0))
+    subs += pack_formid_subrecord('VTCK', vtyp_fid) + pack_formid_subrecord('RNAM', race_fid)
+    subs += pack_subrecord('AIDT', _SHELL_AIDT) + pack_formid_subrecord('CNAM', _CLAS_DEFAULT)
+    subs += pack_string_subrecord('FULL', name) if name else b''
+    subs += pack_subrecord('DATA', b'') + pack_subrecord('DNAM', _shell_dnam())
+    subs += pack_subrecord('NAM5', struct.pack('<H', 0xFF)) + pack_subrecord('NAM6', struct.pack('<f', 1.0))
+    subs += pack_subrecord('NAM7', struct.pack('<f', 1.0))
+    subs += pack_subrecord('NAM8', struct.pack('<I', _NAM8_SOUND_LEVEL))
+    subs += pack_subrecord('QNAM', struct.pack('<fff', 0.0, 0.0, 0.0))
+    return pack_record('NPC_', fid, 0, subs)
 
 
 def build_leveled_actor_shells(by_type: dict, writer) -> int:
@@ -196,7 +235,7 @@ def build_leveled_actor_shells(by_type: dict, writer) -> int:
     """
     lvlcs = by_type.get('LVLC', [])
     refrs = by_type.get('REFR', [])
-    if not lvlcs or not refrs:
+    if not lvlcs:
         return 0
 
     lvlc_by_fid = {get_formid(r, 'FormID'): r for r in lvlcs}
@@ -205,9 +244,12 @@ def build_leveled_actor_shells(by_type: dict, writer) -> int:
 
     offset = _index_offset()
     shell_by_lvlc = {}
+    for lvlc in lvlcs:
+        lvln_fid = get_formid(lvlc, 'FormID')
+        if lvln_fid in _SPAWNED:
+            _add_shell(lvlc, _SPAWNED[lvln_fid], writer, shell_by_lvlc, crea_by_fid, npc_by_fid, lvlc_by_fid)
     keep_refrs = []
     new_achrs = []
-    n_scripted = 0
 
     for refr in refrs:
         lvlc = lvlc_by_fid.get(get_formid(refr, 'NAME'))
@@ -218,16 +260,8 @@ def build_leveled_actor_shells(by_type: dict, writer) -> int:
         lvln_fid = get_formid(lvlc, 'FormID')
         shell_fid = shell_by_lvlc.get(lvln_fid)
         if shell_fid is None:
-            shell_fid = writer.derive_formid('LVLN_SHELL', lvln_fid)
-            race = _shell_race(lvlc, crea_by_fid, npc_by_fid, lvlc_by_fid)
-            edid = (get_str(lvlc, 'EditorID') or f'LVLN{lvln_fid:08X}') + '_Lvl'
-            scripted = _attach_lvlc_script(lvlc, shell_fid,
-                                           crea_by_fid, npc_by_fid)
-            writer.add_record('NPC_', _build_shell(shell_fid, lvln_fid, race,
-                                                   edid, scripted))
-            shell_by_lvlc[lvln_fid] = shell_fid
-            if scripted:
-                n_scripted += 1
+            shell_fid = _add_shell(lvlc, writer.derive_formid('LVLN_SHELL', lvln_fid), writer,
+                                   shell_by_lvlc, crea_by_fid, npc_by_fid, lvlc_by_fid)
 
         # convert_ACHR reads NAME through get_formid(), which re-applies the
         # load-order index offset, so store the pre-offset form here.
@@ -236,15 +270,22 @@ def build_leveled_actor_shells(by_type: dict, writer) -> int:
         refr['Signature'] = 'ACHR'
         new_achrs.append(refr)
 
-    if not new_achrs:
-        return 0
-
-    by_type['REFR'] = keep_refrs
-    by_type.setdefault('ACHR', []).extend(new_achrs)
-    if n_scripted:
-        print(f"  Leveled-actor shells carrying the list's own script: "
-              f"{n_scripted}")
+    if new_achrs:
+        by_type['REFR'] = keep_refrs
+        by_type.setdefault('ACHR', []).extend(new_achrs)
     return len(new_achrs)
+
+
+def _add_shell(lvlc: dict, shell_fid: int, writer, shell_by_lvlc: dict, crea_by_fid: dict,
+               npc_by_fid: dict, lvlc_by_fid: dict) -> int:
+    """Write `shell_fid`, the shell NPC_ for `lvlc` (TPLT the list, carrying its scripts); its FormID."""
+    lvln_fid = get_formid(lvlc, 'FormID')
+    race = _shell_race(lvlc, crea_by_fid, npc_by_fid, lvlc_by_fid)
+    edid = (get_str(lvlc, 'EditorID') or f'LVLN{lvln_fid:08X}') + '_Lvl'
+    scripted = _attach_lvlc_script(lvlc, shell_fid, crea_by_fid, npc_by_fid)
+    writer.add_record('NPC_', _build_shell(shell_fid, lvln_fid, race, edid, scripted))
+    shell_by_lvlc[lvln_fid] = shell_fid
+    return shell_fid
 
 
 def _attach_lvlc_script(lvlc: dict, shell_fid: int, crea_by_fid: dict,
@@ -340,3 +381,30 @@ def is_leveled_creature_base(refr: dict) -> bool:
         return int(raw, 16) in _LEVELED_BASES
     except (TypeError, ValueError):
         return False
+
+
+#: Output LVLN FormID -> shell NPC_ FormID, for each leveled list a script of this plugin names.
+_SPAWNED: dict = {}
+
+
+def plan_spawned_shells(by_type: dict, writer) -> int:
+    """Derive a shell for each LVLC a compiled script names (SCRO); how many.
+
+    A script's PlaceAtMe of the list spawns through it, as a placed list does.
+    See: docs/commentary/tes5_import_actors.md#a-script-spawned-leveled-list
+    """
+    _SPAWNED.clear()
+    named = {int(v, 16) & 0x00FFFFFF for rec in by_type.get('SCPT', [])
+             for k, v in rec.items() if k.startswith('SCRO[') and v}
+    placed = {get_formid(refr, 'NAME') for refr in by_type.get('REFR', [])}
+    for lvlc in by_type.get('LVLC', []):
+        if int(lvlc['FormID'], 16) & 0x00FFFFFF in named:
+            lvln_fid = get_formid(lvlc, 'FormID')
+            site = 'LVLN_SHELL' if lvln_fid in placed else 'LVLN_SPAWN_SHELL'
+            _SPAWNED[lvln_fid] = writer.derive_formid(site, lvln_fid)
+    return len(_SPAWNED)
+
+
+def spawned_shell(lvln_fid: int) -> 'int | None':
+    """The shell NPC_ a script property naming this list binds to, or None."""
+    return _SPAWNED.get(lvln_fid)

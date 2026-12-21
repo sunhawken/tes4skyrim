@@ -33,14 +33,16 @@ import argparse
 import os
 import sys
 import time
+from pathlib import Path
 
 from core.plugin_masters import (master_dir, master_dirs,
                                  masters_from_export_header)
 from core.worldspace_names import set_worldspace_plugins
-from asset_convert.game_paths import namespace_for, set_namespace
-from .registry import IMPORT_DISPATCH, RUNTIME_ONLY_TYPES, SKIP_TYPES
+from asset_convert.game_paths import namespace_for, set_borrowed, set_namespace
+from asset_convert.sources import hybrid_assets, output_files
+from .registry import IMPORT_DISPATCH, RUNTIME_ONLY_TYPES, SKIP_TYPES, SPECIAL_TYPES
 from .navmesh.pool import collision_cache_chain
-from .base.master_export import values_of
+from .base.master_export import records_of, values_of
 from .overrides.adoption import MasterAdoption
 from .overrides.nested import (DELETED_FLAG as OVERRIDE_DELETED_FLAG,
                         detect_injected_records, open_masters)
@@ -52,27 +54,47 @@ from .record_types.spell_tomes_morrowind import chain_tables
 from .record_types.npc_morrowind import load_tes3_tables
 from .record_types.weather_morrowind import set_weather_masters, with_weather_masters
 from .record_types.world_falloutnv import is_fallout_export
+from .base.objectives_falloutnv import create_objective_globals, objective_mirrors
+from script_convert.commands_falloutnv import set_objective_mirrors
 from .actors.combat_approach import create_combat_approach
 from .actors.combat_style import create_combat_styles
 from .actors.confidence import create_confidence_records
+from .actors.leveled_actors import plan_spawned_shells
+from .packages.own_copies import plan_own_copies
 from .actors.misc_stats import create_misc_stat_globals
 from .actors import npc_face_morrowind
+from .actors.karma_falloutnv import create_karma_records
+from .actors.radiation_falloutnv import create_radiation_records
+from .actors.water_source_falloutnv import attach_water_sources
 from .actors.stat_factions import create_stat_factions
+from .actors.special_falloutnv import index_constant_globals
+from .record_types.recipe_falloutnv import create_recipe_benches, create_recipes
+from .record_types.note_falloutnv import create_note_records
 from .actors.brawl import create_brawl_ability
 from .actors.disease_contact import load_contact_settings
 from .actors.vampirism_morrowind import create_vampirism
 from .actors.disposition import create_disposition_factions
-from script_convert.constants import FORCE_FLEE_QUEST, FORCE_GREET_QUEST
+from script_convert.constants import FORCE_FLEE_QUEST, FORCE_GREET_QUEST, USE_WEAPON_QUEST
+from script_convert.chargen_plan import chargen_menu_plan
 from script_convert.context_setup import topic_reveals
 from .packages.force_flee import write_force_flee_quest
+from .packages.use_weapon_calls import build_use_weapon_slots
+from .packages.use_weapon_command import write_use_weapon_quest
 from .packages.actor_wiring import set_stand_still_list
 from .packages.stand_still import create_stand_still
 from .packages.hosts import PackageHosts, forced_lists
-from .packages.aliases import initially_disabled
+from .packages.continue_in_combat_falloutnv import load_continue_in_combat
+from .packages.aliases import initially_disabled, masters_then_own
+from script_convert.evp_window import held_picks
 from script_convert.cross_ref import hosted_script_type, index_record_details
+from script_convert.constants import TALKING_LISTS_PROPERTY
+from .dialogue.talking_as_falloutnv import TALKING_LIST
+from .dialogue.scripted_greetings import GreetingIndex, plan_scripted_greetings
+from .dialogue.talking_lists_falloutnv import build_talking_lists
+from .dialogue.conversation_scenes_falloutnv import plan_conversations
 from .dialogue.converter import build_npc_to_vtyp_map
 from .dialogue.force_greets import dial_index, write_force_greet_quest
-from .dialogue.morrowind_sidecar import is_tes3_export
+from core.plugin_masters import is_redguard_export, is_tes3_export
 from .dialogue.say_topics import (FORCE_GREET_SLOTS, build_force_flee_slots,
                                    build_force_greet_slots)
 from .runtime_sidecars import begin_sidecar_run
@@ -87,6 +109,7 @@ from .base.owned_records import (
     create_destroyed_formlist,
     create_runtime_formlists,
     create_dialogue_open_global,
+    create_talked_to_pc_faction,
     create_fall_damage_spell,
     create_force_combat_factions,
     create_message_menu_records,
@@ -94,7 +117,8 @@ from .base.owned_records import (
     create_tes4_special_records,
     create_vtyp_records,
 )
-from .base.equivalents import VTYP_EDID_BY_FID
+from .base.equivalents import (VTYP_EDID_BY_FID, morrowind_lockpick_substitutions,
+                               set_run_item_substitutions)
 from .base.race_factions import build_race_factions
 from .base.race_lookup import register_races
 from .record_types.world import (
@@ -234,11 +258,6 @@ def master_export_dirs(ctx) -> list:
     return master_dirs(export_dir) if export_dir else []
 
 
-#: Types converted outside IMPORT_DISPATCH, reported as CONVERT.
-_SPECIAL_TYPES = frozenset({'LTEX', 'SOUN', 'WTHR', 'CELL', 'WRLD', 'REFR',
-                            'ACHR', 'ACRE', 'LAND', 'DIAL', 'INFO'})
-
-
 def _read_export(export_dir: str, ctx, all_skip) -> tuple:
     """(records, records by type) of the plugin's export, each type reported."""
     print(f"Reading exports from: {export_dir}")
@@ -250,7 +269,7 @@ def _read_export(export_dir: str, ctx, all_skip) -> tuple:
           f"({time.time() - started:.2f}s)")
     for sig in sorted(by_type):
         status = ("SKIP" if sig in all_skip else "CONVERT"
-                  if sig in IMPORT_DISPATCH or sig in _SPECIAL_TYPES else "UNKNOWN")
+                  if sig in IMPORT_DISPATCH or sig in SPECIAL_TYPES else "UNKNOWN")
         print(f"  {sig}: {len(by_type[sig])} records [{status}]")
     return all_records, by_type
 
@@ -279,8 +298,13 @@ def _bind_formid_space(all_records: list, by_type: dict, masters: list,
 
 
 def _register_run_tables(by_type: dict, ctx, writer) -> None:
-    """Register the tables record conversion reads: races, cell families, adoptable master records."""
-    master_races = values_of(getattr(ctx, 'master_export', None), 'RACE')
+    """Register the tables record conversion reads: races, cell families,
+    adoptable master records, and the lockpicks Skyrim's one Lockpick replaces."""
+    master_export = getattr(ctx, 'master_export', None)
+    set_run_item_substitutions(morrowind_lockpick_substitutions(
+        records_of(master_export, 'MISC')
+        + [(rec.get('FormID', '0'), rec) for rec in by_type.get('MISC', ())]))
+    master_races = values_of(master_export, 'RACE')
     register_races(master_races + list(by_type.get('RACE', ())))
     if ctx:
         writer.adoption = MasterAdoption(ctx.master_index)
@@ -316,12 +340,25 @@ def _prescan_special_records(by_type: dict, ctx, writer, export_dir: str, _step_
     tes4_source = not is_tes3_export(export_dir) and not is_fallout_export(by_type)
     WELL_KNOWN_PROPERTIES.update(create_confidence_records(
         writer, by_type, getattr(ctx, 'master_export', None),
-        getattr(ctx, 'master_index', None), wanted=tes4_source))
+        getattr(ctx, 'master_index', None), wanted=tes4_source and not is_redguard_export(export_dir)))
     WELL_KNOWN_PROPERTIES.update(create_stat_factions(
-        writer, getattr(ctx, 'master_index', None), wanted=tes4_source))
+        writer, getattr(ctx, 'master_index', None), wanted=tes4_source,
+        fallout=is_fallout_export(by_type)))
+    index_constant_globals(by_type, getattr(ctx, 'master_export', None))
+    WELL_KNOWN_PROPERTIES.update(create_karma_records(
+        writer, getattr(ctx, 'master_index', None), by_type, getattr(ctx, 'master_export', None),
+        fallout=is_fallout_export(by_type)))
+    WELL_KNOWN_PROPERTIES.update(create_radiation_records(
+        writer, getattr(ctx, 'master_index', None), by_type, getattr(ctx, 'master_export', None),
+        fallout=is_fallout_export(by_type)))
+    WELL_KNOWN_PROPERTIES.update(create_recipe_benches(
+        writer, getattr(ctx, 'master_index', None), by_type, getattr(ctx, 'master_export', None)))
+    WELL_KNOWN_PROPERTIES.update(create_note_records(
+        writer, getattr(ctx, 'master_index', None), by_type, getattr(ctx, 'master_export', None)))
     WELL_KNOWN_PROPERTIES.update(create_disposition_factions(
         writer, getattr(ctx, 'master_index', None),
-        wanted=tes4_source or is_tes3_export(export_dir), tes3=is_tes3_export(export_dir)))
+        wanted=(tes4_source and not is_redguard_export(export_dir)) or is_tes3_export(export_dir),
+        tes3=is_tes3_export(export_dir)))
     WELL_KNOWN_PROPERTIES.update(create_brawl_ability(
         writer, getattr(ctx, 'master_index', None), wanted=is_tes3_export(export_dir)))
     WELL_KNOWN_PROPERTIES.update(create_vampirism(writer, by_type, getattr(ctx, 'master_export', None),
@@ -341,7 +378,8 @@ def _prescan_special_records(by_type: dict, ctx, writer, export_dir: str, _step_
 def _prescan_npc_voice_map(by_type: dict, ctx, writer, num_new_masters: int, _step_done):
     """Build and register {NPC FormID -> VTYP FormID}; returns the map.
 
-    Also scans speak-as topics and builds their voiced TACT+REFR
+    Also voices FO3/FNV talking activators with their talking-as lists, and
+    scans speak-as topics and builds their voiced TACT+REFR
     stand-ins.  The MASTERS' races and actors are fed in: a dependent
     plugin's actors overwhelmingly use them, and without them voice
     routing resolves to a folder that does not exist.
@@ -357,6 +395,10 @@ def _prescan_npc_voice_map(by_type: dict, ctx, writer, num_new_masters: int, _st
                                         ctx.master_export if ctx else None)
     from .record_types.actor_common import set_npc_voice_map
     set_npc_voice_map(npc_to_vtyp)
+    talking_lists = build_talking_lists(by_type, writer, npc_to_vtyp)
+    if talking_lists:
+        WELL_KNOWN_PROPERTIES[TALKING_LISTS_PROPERTY] = talking_lists
+    print(f"  Talking activators speaking as actors: {len(TALKING_LIST)} actor list(s)")
 
     from .dialogue.speak_as import scan_speak_as_topics
     from .base.conditions import set_speak_as_topics
@@ -407,7 +449,7 @@ def _prescan_unlock_plan(by_type: dict, writer, num_tes4_masters: int,
 
 
 def _prescan_force_greets(by_type: dict, ctx, writer, _SC) -> None:
-    """Mint the StartConversation force-greet and ForceFlee quests and share their alias pools.
+    """Mint the StartConversation force-greet, ForceFlee and UseWeapon quests and share their alias pools.
 
     Before any script VMAD, so the converted call's Quest property binds.
     """
@@ -429,6 +471,11 @@ def _prescan_force_greets(by_type: dict, ctx, writer, _SC) -> None:
         WELL_KNOWN_PROPERTIES[FORCE_FLEE_QUEST] = flee_fid
     print(f"  ForceFlee pools: {len(flee_slots)} destinations, "
           f"{sum(n for _f, n in flee_slots.values())} alias slots")
+    weapon_slots = build_use_weapon_slots(by_type)
+    _SC.use_weapon_slots = weapon_slots
+    weapon_fid = write_use_weapon_quest(writer, weapon_slots, by_type, ctx.master_export if ctx else None)
+    if weapon_fid:
+        WELL_KNOWN_PROPERTIES[USE_WEAPON_QUEST] = weapon_fid
 
 
 def _prescan_menu_records(by_type: dict, writer, _SC, _step_done, export_dir: str,
@@ -453,29 +500,31 @@ def _prescan_menu_records(by_type: dict, writer, _SC, _step_done, export_dir: st
           f"{len(message_plan)} scripts")
     _step_done('button menu MESGs')
 
-    chargen_plan = _chargen_menu_records(writer, _SC, export_dir)
+    chargen_plan = _chargen_menu_records(writer, _SC, export_dir, is_fallout_export(by_type))
     WELL_KNOWN_PROPERTIES.update(create_force_combat_factions(writer, master_index))
     WELL_KNOWN_PROPERTIES.update(create_destroyed_formlist(writer, master_index))
     WELL_KNOWN_PROPERTIES.update(create_runtime_formlists(writer, master_index))
     WELL_KNOWN_PROPERTIES.update(create_dialogue_open_global(writer, master_index))
+    if not is_tes3_export(export_dir):
+        WELL_KNOWN_PROPERTIES.update(create_talked_to_pc_faction(writer, master_index))
     _step_done('chargen menu MESGs')
     return chargen_plan
 
 
-def _chargen_menu_records(writer, _SC, export_dir: str) -> dict:
-    """The chargen plan (script_convert.context_setup), its MESG pages and
-    globals, and the conditions routed through its choice globals.
+def _chargen_menu_records(writer, _SC, export_dir: str, fallout: bool) -> dict:
+    """The chargen plan (script_convert.chargen_plan), its MESG pages and
+    globals (a `fallout` source's request global too), and the conditions
+    routed through its choice globals.
 
     A TES3 source asks for no menu from Papyrus, so it writes no birthsign
     pages: they would come first and move its class pages' fixed ids.
     See: docs/commentary/morrowind_runtime.md#chargen-menus
     """
-    from script_convert.context_setup import chargen_menu_plan
     chargen_plan = chargen_menu_plan(export_dir)
     mesg_plan = {key: menu for key, menu in chargen_plan.items()
                  if not (key == 'birthsign' and is_tes3_export(export_dir))}
     _SC.chargen_menus = mesg_plan
-    chargen_mesgs = create_chargen_menu_records(writer, mesg_plan)
+    chargen_mesgs = create_chargen_menu_records(writer, mesg_plan, request=fallout)
     if chargen_mesgs:
         WELL_KNOWN_PROPERTIES.update(chargen_mesgs)
         print(f"  Chargen menus: {len(chargen_mesgs)} MESG pages+globals "
@@ -670,6 +719,25 @@ def _prescan_cross_ref_graph(all_records: list, ctx, export_dir: str, _step_done
     return xref
 
 
+def _attach_pack_xref(st, by_type: dict, ctx) -> None:
+    """Give the package context the cross-ref graph and the packages written Must Complete."""
+    if st.pack_ctx:
+        st.pack_ctx.xref = st.xref
+        st.pack_ctx.held_picks = _held_picks(by_type, ctx, st.xref)
+
+
+def _held_picks(by_type: dict, ctx, xref) -> set:
+    """Low-24 PACK FormIDs an evp picks just before its block flips a variable they test, masters included.
+
+    See: docs/commentary/script_convert.md#evp-picks-before-the-script-goes-on
+    """
+    masters = getattr(ctx, 'master_export', None)
+    held = held_picks(list(masters_then_own(by_type, masters, 'PACK')),
+                      list(masters_then_own(by_type, masters, 'SCPT')), xref)
+    print(f"  Packages an evp picks before a flip (Must Complete): {len(held)}")
+    return held
+
+
 def _prescan_script_plans(by_type: dict, ctx, xref, fid_to_edid: dict,
                           export_dir: str, _step_done):
     """Plan object + quest script VMADs; returns the master export or None.
@@ -707,6 +775,20 @@ def _prescan_effect_families(by_type: dict, ctx, writer) -> None:
     n_fam = settle_family_keywords(by_type.get('MGEF', []), writer,
                                    getattr(ctx, 'master_index', None))
     print(f"  Magic effect families: {n_fam} keywords written")
+
+
+def _prescan_item_ui(st, export_dir: str) -> None:
+    """Item type and icon keywords for SkyUI, and a Fallout plugin's Pip-Boy icon movie.
+
+    See: docs/commentary/asset_convert_ui_item_icons.md#keywords
+    """
+    from .record_types import item_ui_keywords as ui
+
+    plugin = os.path.basename(st.output_path)
+    frames = ui.icon_frames(st.by_type, export_dir, plugin, st.writer.masters)
+    n = ui.prepare(st.by_type, st.writer, getattr(st.ctx, 'master_index', None), plugin, frames)
+    movie = ui.write_icon_movie(frames, plugin, st.plugin_out_dir)
+    print(f"  Item UI keywords: {n}" + (f"; icon movie -> {movie}" if movie else ''))
 
 
 def _prescan_magic_effects(by_type: dict, ctx, writer, xref, fid_to_edid: dict,
@@ -752,7 +834,7 @@ def _prescan_magic_effects(by_type: dict, ctx, writer, xref, fid_to_edid: dict,
 
 
 def _prescan_vendor_trainer(by_type: dict, ctx, writer, export_dir: str,
-                            plugin: str, _step_done):
+                            plugin: str, own_index: int, _step_done):
     """Create the vendor factions, the trainer faction + CLAS clones, and the spell tomes.
 
     The TES3 chain's tables are read only when this plugin has actors: they
@@ -762,12 +844,12 @@ def _prescan_vendor_trainer(by_type: dict, ctx, writer, export_dir: str,
     has_actors = by_type.get('NPC_') or by_type.get('CREA')
     tes3_tables = chain_tables(export_dir, plugin) if has_actors else None
     load_tes3_tables(tes3_tables)
-    create_service_records(by_type, writer, ctx, export_dir, tes3_tables)
+    create_service_records(by_type, writer, ctx, export_dir, tes3_tables, own_index)
     create_spell_tomes(by_type, writer, ctx, export_dir, tes3_tables)
     _step_done('vendor/trainer records')
 
 
-def rescan_mesh_caches(export_dir, mesh_dir: str, force: bool = False) -> bool:
+def rescan_mesh_caches(export_dir, mesh_dir: str, force: bool = False, assets_dir=None) -> bool:
     """Rebuild one export's bounds+collision caches if stale or behind the mesh stage.
 
     True when either cache was rewritten.  A stale cache (older entry schema)
@@ -782,10 +864,10 @@ def rescan_mesh_caches(export_dir, mesh_dir: str, force: bool = False) -> bool:
         collision_cache_is_current)
     from asset_convert.collision.mesh_scan_fragments import (clear_fragments,
                                                              merge_fragments)
-    assets_dir = assets_for(export_dir)
+    assets_dir = Path(assets_dir) if assets_dir else assets_for(export_dir)
     cache_path = str(assets_dir / 'mesh_bounds_cache.json')
     col_path = str(assets_dir / 'collision_cache.bin')
-    if not os.path.isdir(mesh_dir):
+    if not output_files.is_dir(mesh_dir):
         return False
     seed_b, seed_c = merge_fragments(assets_dir)
     current = (not force and bounds_cache_is_current(cache_path)
@@ -805,7 +887,7 @@ def rescan_mesh_caches(export_dir, mesh_dir: str, force: bool = False) -> bool:
     return True
 
 
-def _refresh_master_mesh_caches(export_dir: str) -> None:
+def _refresh_master_mesh_caches(export_dir: str, out_root: str) -> None:
     """Rescan every MASTER whose bounds/collision cache is stale.
 
     A cache-format bump strands each master not re-run since: the chain loads
@@ -819,7 +901,17 @@ def _refresh_master_mesh_caches(export_dir: str) -> None:
         mdir = master_dir(export_dir, name)
         if os.path.isdir(mdir):
             rescan_mesh_caches(
-                mdir, os.path.join(str(plugin_paths(name).out), 'meshes'))
+                mdir, os.path.join(str(plugin_paths(name, out_root=out_root).out), 'meshes'))
+
+
+def _refresh_hybrid_caches(export_dir: str, out_root: str) -> None:
+    """Rescan the shared Morroblivion Hybrid Assets caches when this plugin's chain borrows from it.
+
+    See: docs/commentary/tes4_export_morrowind.md#hybrid-shared-assets
+    """
+    if hybrid_assets.chain_dirs(export_dir):
+        rescan_mesh_caches(export_dir, str(Path(out_root) / hybrid_assets.MOD_NAME / 'meshes'),
+                           assets_dir=hybrid_assets.cache_dir(export_dir))
 
 
 def _prescan_mesh_caches(export_dir: str, plugin_out_dir: str, _step_done):
@@ -834,7 +926,8 @@ def _prescan_mesh_caches(export_dir: str, plugin_out_dir: str, _step_done):
     from asset_convert.collision.collision_extract import (
         load_collision, door_axis_cache_is_current, scan_door_axes)
     axis_path = str(assets_for(export_dir) / 'door_panel_axis_cache.json')
-    _refresh_master_mesh_caches(export_dir)
+    _refresh_master_mesh_caches(export_dir, os.path.dirname(plugin_out_dir))
+    _refresh_hybrid_caches(export_dir, os.path.dirname(plugin_out_dir))
     rescan_mesh_caches(export_dir, os.path.join(plugin_out_dir, 'meshes'))
     if not door_axis_cache_is_current(axis_path, export_dir):
         print("  Door threshold cache missing or stale, measuring door "
@@ -846,7 +939,8 @@ def _prescan_mesh_caches(export_dir: str, plugin_out_dir: str, _step_done):
     _step_done('mesh bounds + collision caches')
 
 
-def _prescan_furniture_and_actors(by_type: dict, ctx, writer, export_dir: str, _step_done):
+def _prescan_furniture_and_actors(by_type: dict, ctx, writer, export_dir: str, _step_done,
+                                  out_root: str = None):
     """Load furniture seat lists, objective text and the actor indexes.
 
     FURN MNAM/FNPR must index the converted NIF's clustered seat
@@ -864,7 +958,7 @@ def _prescan_furniture_and_actors(by_type: dict, ctx, writer, export_dir: str, _
     _step_done('objective text')
 
     from .actors.indexes import build_actor_indexes
-    build_actor_indexes(by_type, writer, export_dir, ctx, _step_done)
+    build_actor_indexes(by_type, writer, export_dir, ctx, _step_done, out_root)
 
 
 def _prescan_forced_lists(ctx, writer) -> tuple:
@@ -938,12 +1032,13 @@ def _prescan_package_plan(by_type: dict, ctx, writer, fid_to_edid: dict, _step_d
     pack_ctx.hunt_chains = _chains
     pack_plan.expand_packages({k: [c for c, _ in v]
                                for k, v in _chains.items()})
-    from .packages.actor_wiring import set_quest_packages, set_package_chains
+    from .packages.actor_wiring import set_package_chains
     set_package_chains({k: [c for c, _ in v] for k, v in _chains.items()})
     if _chains:
         print(f"  Hunt chains: {len(_chains)} Find-at-actor-base packages -> "
               f"{sum(len(v) for v in _chains.values())} Follow links")
-    set_quest_packages(pack_plan.owner_quest.keys())
+    plan_own_copies(by_type, writer, pack_plan.owner_quest.keys())
+    print(f"  Conversation scenes planned: {plan_conversations(by_type, writer, pack_plan)}")
     _step_done('package plan')
     return (pack_plan, pack_ctx, _script_vars)
 
@@ -1186,6 +1281,7 @@ def _open_import_run(masters, skip_types, output_path: str,
     See: docs/commentary/asset_convert_texture.md#per-game-asset-namespace
     """
     set_namespace(namespace_for(export_dir))
+    set_borrowed(export_dir)
     if masters is None:
         masters = ['Skyrim.esm']
     all_skip = SKIP_TYPES | (skip_types or set())
@@ -1242,6 +1338,9 @@ def _run_prescans(st: ImportState, all_records: list, num_new_masters: int,
     by_type, ctx, writer = st.by_type, st.ctx, st.writer
     _register_run_tables(by_type, ctx, writer)
     _prescan_special_records(by_type, ctx, writer, export_dir, _step_done)
+    if is_fallout_export(by_type):
+        create_objective_globals(writer, by_type)
+        set_objective_mirrors(objective_mirrors(by_type))
     st.npc_to_vtyp = _prescan_npc_voice_map(by_type, ctx, writer,
                                             num_new_masters, _step_done)
     st.unlock_plan, st.unlock_globals, _SC = _prescan_unlock_plan(
@@ -1250,26 +1349,36 @@ def _run_prescans(st: ImportState, all_records: list, num_new_masters: int,
     st.chargen_plan = _prescan_menu_records(by_type, writer, _SC, _step_done, export_dir,
                                             getattr(ctx, 'master_index', None))
     st.fid_to_edid = _prescan_fid_to_edid(all_records, ctx, _step_done)
-    st.xref = _prescan_cross_ref_graph(all_records, ctx, export_dir,
-                                       _step_done)
+    st.xref = _prescan_cross_ref_graph(all_records, ctx, export_dir, _step_done)
+    st.xref.greetings = GreetingIndex(by_type)
+    WELL_KNOWN_PROPERTIES.update(plan_scripted_greetings(writer, by_type, st.xref,
+                                                         getattr(ctx, 'master_index', None)))
     _prescan_effect_families(by_type, ctx, writer)
+    _prescan_item_ui(st, export_dir)
     plan_crime(by_type, ctx, writer, export_dir, st.plugin_out_dir,
                st.output_path, st.output_root)
     place_npc_markers(by_type, writer, st.num_tes4_masters)
     write_idle_table(st.output_path)
     lists = _prescan_forced_lists(ctx, writer) if any(by_type.get(sig) for sig in _PACKAGE_READERS) else ({}, False)
+    print(f"  Packages that continue during combat: " + str(load_continue_in_combat(
+        writer, masters_then_own(by_type, getattr(ctx, 'master_export', None), 'PACK'),
+        frozenset(get_formid(r, 'FormID') for r in by_type.get('PACK', [])), getattr(ctx, 'master_index', None))))
+    plan_spawned_shells(by_type, writer)
     _scpt_master_export = _prescan_script_plans(by_type, ctx, st.xref,
                                                 st.fid_to_edid, export_dir,
                                                 _step_done)
+    if is_fallout_export(by_type):
+        attach_water_sources(by_type, getattr(ctx, 'master_export', None))
     _prescan_magic_effects(by_type, ctx, writer, st.xref, st.fid_to_edid,
                            _scpt_master_export, _step_done, export_dir)
     _prescan_vendor_trainer(by_type, ctx, writer, export_dir,
-                            os.path.basename(st.output_path), _step_done)
+                            os.path.basename(st.output_path), st.num_tes4_masters, _step_done)
     _prescan_mesh_caches(export_dir, st.plugin_out_dir, _step_done)
-    _prescan_furniture_and_actors(by_type, ctx, writer, export_dir,
-                                  _step_done)
+    create_recipes(writer, by_type, getattr(ctx, 'master_export', None))
+    _prescan_furniture_and_actors(by_type, ctx, writer, export_dir, _step_done, os.path.dirname(st.plugin_out_dir))
     st.pack_plan, st.pack_ctx, st._script_vars = _prescan_package_plan(
         by_type, ctx, writer, st.fid_to_edid, _step_done, lists)
+    _attach_pack_xref(st, by_type, ctx)
     _prescan_leveled_actors(by_type, ctx, writer, _step_done)
     _prescan_outfits_hair_skin(by_type, ctx, export_dir, writer)
 
@@ -1328,8 +1437,7 @@ def import_plugin(export_dir: str, output_path: str, masters: list = None,
     _prescan_music_records(by_type, writer, export_dir,
                            plugin_out_dir, output_path)
     run_record_phases(st, export_dir, _phase_done, skip_types)
-    return run_finalize_phases(st, export_dir, _phase_done, is_esm,
-                               masters)
+    return run_finalize_phases(st, export_dir, _phase_done, is_esm)
 
 
 def main():

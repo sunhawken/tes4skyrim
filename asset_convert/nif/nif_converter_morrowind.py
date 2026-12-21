@@ -18,7 +18,7 @@ See: docs/commentary/asset_convert_nif.md#morrowind-collision
 
 import os
 
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
 from asset_convert.collision.cms_builder import GAME_UNITS_PER_HAVOK, build_cms_collision
 from asset_convert.collision.collision_hulls import build_clutter_hull, set_box_inertia
@@ -26,19 +26,21 @@ from asset_convert.collision.clutter_plan import mesh_clutter_mass
 from asset_convert.collision.resting_items_plan import items_rest_inside
 from asset_convert.nif.door_anim_morrowind import (LOAD_DOOR_REACH,
                                                    animate_morrowind_door,
-                                                   give_door_reach,
+                                                   give_door_reach, keyframe_moved_body,
                                                    source_had_hinge,
                                                    strip_hingeless_swing,
                                                    widen_load_door)
 from asset_convert.nif.door_plan import door_needs_reach, mesh_is_door
-from asset_convert.nif.fixture_plan import mesh_is_fixture, mesh_uses_anim
+from asset_convert.nif.fixture_plan import latched_fixture, mesh_is_fixture, mesh_is_moved, mesh_uses_anim
 from asset_convert.havok.hkx_ragdoll_morrowind import attach_synthetic_bodies
 from asset_convert.nif.nif_materials_morrowind import (
     havok_material, sample_materials)
 from asset_convert.nif.nif_passes import add_bsx_flags
+from asset_convert.nif.shaders import MORROWIND_SOURCE
 from asset_convert.nif.object_anim_morrowind import (animate_timeline,
                                                      drop_unplayed_keyframes)
 from asset_convert.nif.particles_morrowind import upgrade_legacy_particles
+from asset_convert.sources import source_files
 
 #: Render units to Skyrim havok units; Morrowind authors collision in render units.
 _HAVOK_SCALE = 1.0 / GAME_UNITS_PER_HAVOK
@@ -79,6 +81,9 @@ _MARKER_EXTRA = 'mrk'
 
 #: Shape name prefix of editor-only geometry when the root carries MRK.
 _MARKER_SHAPE_PREFIX = 'tri editormarker'
+
+#: Models whose RootCollisionNode hull seals a placed door's pick; they collide as rendered.
+_RENDER_COLLISION_MODELS = frozenset({'x/ex_vivec_pd_01.nif'})
 
 #: Skin partition limits; the values every vanilla Skyrim partition uses.
 _MAX_BONES_PER_PARTITION = 4
@@ -169,18 +174,21 @@ def collision_source(root) -> tuple:
     """(subtree, generated) naming the geometry Morrowind collides with.
 
     `subtree` is None when the mesh has no collision: an `NC`/`NCC` root
-    extra on a placed FIXTURE, or an EMPTY RootCollisionNode, which the
+    extra on a FIXTURE no item names, or an EMPTY RootCollisionNode, which the
     engine treats as camera-only. `generated` is True when the render mesh
-    itself is the collision: no RootCollisionNode exists, or it is one box
-    the plugin places items inside and the render mesh has collidable shapes.
+    itself is the collision: no RootCollisionNode, or a box holding items
+    or a listed hull, and the render mesh has collidable shapes.
     See: docs/commentary/asset_convert_nif.md#morrowind-collision
+    See: docs/commentary/asset_convert_collision.md#hull-seals-a-door
     """
     flags = source_root_flags() or root_flag_extras(root)
-    if mesh_is_fixture() and any(
+    if mesh_is_fixture() and mesh_clutter_mass() is None and any(
             s.startswith(_NO_COLLISION_PREFIX) for s in flags):
         return None, False
     node = find_collision_node(source_children_owner(root))
-    if node is None or (_box_holds_items(node, root)
+    latched = latched_fixture()
+    if node is None or ((_box_holds_items(node, root)
+                         or (latched and latched[0] in _RENDER_COLLISION_MODELS))
                         and any(_collision_shapes(root, flags))):
         return root, True
     return (node if getattr(node, 'num_children', 0) else None), False
@@ -404,14 +412,15 @@ def attach_morrowind_collision(root, stats=None) -> bool:
 
 
 def strip_spinning_doors(data, stats=None) -> int:
-    """Drop any authored swing whose panel has no hinge; how many.
+    """Drop any authored swing a Morrowind-placed door's panel has no hinge for; how many.
 
     Morroblivion baked a 92 degree rotation onto Morrowind's centred load
-    doors, which spins them through their own frame. A Morrowind-placed door
-    left without a swing gains the reach Skyrim's activation pick needs.
+    doors, which spins them through their own frame; such a door left without
+    a swing gains the reach Skyrim's activation pick needs. Other plugins'
+    door meshes keep their authored animation.
     See: docs/commentary/asset_convert_nif.md#a-door-turns-about-its-edge
     """
-    if not mesh_is_door():
+    if not door_needs_reach():
         return 0
     stripped = widened = 0
     for root in data.roots:
@@ -419,7 +428,7 @@ def strip_spinning_doors(data, stats=None) -> int:
             continue
         if strip_hingeless_swing(root):
             stripped += 1
-        if door_needs_reach() and widen_load_door(root):
+        if widen_load_door(root):
             widened += 1
     _count(stats, 'mw_doors_unspun', stripped)
     _count(stats, 'mw_load_doors_widened', widened)
@@ -445,11 +454,18 @@ def animate_doors(data, stats=None) -> int:
     return animated
 
 
-def _has_animation_kf(src_path: str) -> bool:
+def keyframe_moved(data, stats=None) -> bool:
+    """Key a script-moved static's body (any source format), so a TranslateTo glide carries its collision."""
+    moved = mesh_is_moved() and keyframe_moved_body(data)
+    _count(stats, 'moved_bodies_keyframed', int(moved))
+    return moved
+
+
+def has_animation_kf(src_path: str) -> bool:
     """Whether `x<model>.kf` sits beside the model: Morrowind plays groups then."""
     folder, name = os.path.split(src_path)
     stem = os.path.splitext(name)[0]
-    return os.path.isfile(os.path.join(folder, _ANIMATED_PREFIX + stem + '.kf'))
+    return source_files.exists(os.path.join(folder, _ANIMATED_PREFIX + stem + '.kf'))
 
 
 def animate_objects(data, stats=None) -> int:
@@ -462,7 +478,7 @@ def animate_objects(data, stats=None) -> int:
     """
     animated = 0
     if mesh_is_fixture() and not mesh_is_door():
-        keyed = mesh_uses_anim() and _has_animation_kf((stats or {}).get('_src_path', ''))
+        keyed = mesh_uses_anim() and has_animation_kf((stats or {}).get('_src_path', ''))
         animated = sum(1 for root in data.roots if hasattr(root, 'children')
                        and animate_timeline(data, root, keyed))
     _count(stats, 'mw_objects_animated', animated)
@@ -620,7 +636,7 @@ def build_skin_partitions(data, stats=None) -> int:
             block.update_skin_partition(
                 maxbonesperpartition=_MAX_BONES_PER_PARTITION,
                 maxbonespervertex=_MAX_WEIGHTS_PER_VERTEX,
-                stripify=False, padbones=False, verbose=0)
+                padbones=False)
         except Exception:
             _count(stats, 'mw_skin_failed')
             continue
@@ -679,7 +695,9 @@ def opaque_unblended_shapes(data, stats=None) -> int:
 
 
 def run_morrowind_fixups(data, stats=None) -> None:
-    """Apply the Morrowind-only repairs that must precede the version upgrade."""
+    """Apply the Morrowind-only repairs that must precede the version upgrade; marks `stats` MORROWIND_SOURCE."""
+    if stats is not None:
+        stats[MORROWIND_SOURCE] = True
     discard_root_transform(data)
     raise_triangle_flags(data, stats)
     sample_materials(data, stats)

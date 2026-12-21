@@ -23,6 +23,9 @@ Layout conventions (verified field-by-field against vanilla Skyrim meshes):
     (float verts, key = big-tri index)
   - welding u16 per triangle stored at the triangle's first index slot in
     the chunk welding array (indices_2), matching the key offset
+  - a two-sided mesh (two_sided_mesh) stores every triangle twice: each
+    chunk's (and the big-tri list's) first half authored, second reversed,
+    with welding type NONE (6) and a zero welding array
   - one chunk material per distinct material; a chunk and a big tri each
     carry an index into that list
 
@@ -34,20 +37,17 @@ engine's CMS/MOPP query path intermittently produces invalid shape keys
 when one is present (the AnvilCastleGreatHall CTDs — every Sentinel
 culprit was a rotated-root mesh converted to bhkRigidBodyT + CMS).
 """
-import json
-import math
-import os
-import subprocess
-import uuid
+import numpy as np
 
-from asset_convert.collision.cms import chunk_vertex, decode_cms, f32
+from asset_convert.collision.cms import ERROR_F32, WELD_NONE, decode_cms, f32
+from asset_convert.collision.collision_falloutnv import is_fallout_source
+from asset_convert.collision.collision_original import is_morroblivion_mesh
+from core.collision_options import two_sided_enabled
 from asset_convert.collision.collision_stairs import stairs_materials
 from asset_convert.collision.mopp import walk_mopp
+from asset_convert.collision.mopp_bridge import run_mopp_bridge
 
-from core.subprocess_flags import POPEN_FLAGS, windows_cmd
-from asset_convert import paths
 
-_MOPP_BRIDGE = str(paths.MOPP_BRIDGE)
 #: Skyrim: one Havok unit is this many game units.
 GAME_UNITS_PER_HAVOK = 69.9904
 
@@ -61,57 +61,12 @@ _MAX_CHUNK_EXTENT = 60.0
 _MAX_CHUNK_TRIS = 2000
 
 
-def run_mopp_bridge(vertices, triangles, shape_keys, timeout=300):
-    """Run the Havok MOPP bridge over an indexed triangle soup.
-
-    vertices: [(x, y, z), ...] havok units; triangles: [(a, b, c), ...];
-    shape_keys: engine shape key per triangle (unique).
-    Returns the report dict (mopp_origin/mopp_scale/mopp_data_hex/
-    welding_info), or None on any failure.
-    """
-    if not os.path.exists(_MOPP_BRIDGE):
-        return None
-    temp_dir = str(paths.REPO / 'temp')
-    os.makedirs(temp_dir, exist_ok=True)
-    uid = uuid.uuid4().hex
-    tmp_in = os.path.join(temp_dir, f'moppbridge_{uid}.json')
-    tmp_out = os.path.join(temp_dir, f'moppbridge_{uid}_report.json')
-    try:
-        with open(tmp_in, 'w', encoding='utf-8') as f:
-            json.dump({
-                'vertices': [c for v in vertices for c in v],
-                'triangles': [i for tri in triangles for i in tri],
-                'shape_keys': list(shape_keys),
-            }, f)
-        result = subprocess.run(
-            windows_cmd([_MOPP_BRIDGE, '--input', tmp_in, '--output', tmp_out,
-                        '--no-stdout']),
-            capture_output=True, timeout=timeout,
-            **POPEN_FLAGS,
-        )
-        if result.returncode != 0 or not os.path.exists(tmp_out):
-            return None
-        with open(tmp_out, 'r', encoding='utf-8') as f:
-            report = json.load(f)
-        if (report.get('status') != 'ok'
-                or not report.get('mopp_keys_match_shape_keys')):
-            return None
-        return report
-    except Exception:
-        return None
-    finally:
-        for p in (tmp_in, tmp_out):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-
-
-def _tri_extent(tri):
-    """Largest axis extent of a triangle's AABB."""
-    return max(
-        max(v[i] for v in tri) - min(v[i] for v in tri) for i in range(3)
-    )
+def _tri_extents(tris):
+    """Largest axis extent of each triangle's AABB (NaN for a non-finite one), as a float64 array."""
+    arr = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+    ext = (arr.max(axis=1) - arr.min(axis=1)).max(axis=1)
+    ext[~np.isfinite(arr).all(axis=(1, 2))] = np.nan
+    return ext
 
 
 def _split_buckets(tris):
@@ -122,25 +77,24 @@ def _split_buckets(tris):
     triangle count stays in the vanilla chunk range.  A split that leaves
     one side empty (all centroids equal) is forced at the bucket's middle.
     """
+    arr = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
     out = []
-    stack = [tris]
+    stack = [np.arange(len(tris))]
     while stack:
         bucket = stack.pop()
-        if not bucket:
+        if not len(bucket):
             continue
-        lo = [min(v[i] for t in bucket for v in t) for i in range(3)]
-        hi = [max(v[i] for t in bucket for v in t) for i in range(3)]
-        extents = [hi[i] - lo[i] for i in range(3)]
-        if max(extents) <= _MAX_CHUNK_EXTENT and len(bucket) <= _MAX_CHUNK_TRIS:
-            out.append(bucket)
+        pts = arr[bucket]
+        lo, hi = pts.min(axis=(0, 1)), pts.max(axis=(0, 1))
+        extents = hi - lo
+        if extents.max() <= _MAX_CHUNK_EXTENT and len(bucket) <= _MAX_CHUNK_TRIS:
+            out.append([tris[i] for i in bucket])
             continue
-        axis = extents.index(max(extents))
+        axis = int(extents.argmax())
         mid = (lo[axis] + hi[axis]) / 2.0
-        a = [t for t in bucket
-             if (t[0][axis] + t[1][axis] + t[2][axis]) / 3.0 <= mid]
-        b = [t for t in bucket
-             if (t[0][axis] + t[1][axis] + t[2][axis]) / 3.0 > mid]
-        if not a or not b:
+        centroid = (pts[:, 0, axis] + pts[:, 1, axis] + pts[:, 2, axis]) / 3.0
+        a, b = bucket[centroid <= mid], bucket[centroid > mid]
+        if not len(a) or not len(b):
             half = len(bucket) // 2
             a, b = bucket[:half], bucket[half:]
         stack.append(a)
@@ -222,12 +176,16 @@ def _dot_f32(u, v):
 
 
 def float32_collinear(tri):
-    """True when Havok's float32 triangle determinant |Q|^2|R|^2 - (Q.R)^2
-    is not positive at some corner, so the engine cannot tell `tri` from a
-    line.  `tri` holds the vertices as the engine decodes them.
+    """True when the engine cannot tell `tri` from a line: its float32 edge cross product is zero (a NaN
+    normal), or Havok's float32 determinant |Q|^2|R|^2 - (Q.R)^2 is not positive at some corner.
+    `tri` holds the vertices as the engine decodes them.
     See: docs/commentary/asset_convert_collision.md#float32-collinear-triangles
     """
     a, b, c = tri
+    q = [f32(f32(b[i]) - f32(a[i])) for i in range(3)]
+    r = [f32(f32(c[i]) - f32(a[i])) for i in range(3)]
+    if all(f32(q[j] * r[k]) == f32(q[k] * r[j]) for j, k in ((1, 2), (2, 0), (0, 1))):
+        return True
     for p, o, n in ((a, b, c), (b, c, a), (c, a, b)):
         q = [p[i] - o[i] for i in range(3)]
         r = [n[i] - o[i] for i in range(3)]
@@ -251,22 +209,25 @@ def _quantize_bucket(bucket):
 
     The base is rounded to float32 first, because that is the precision the
     NIF field holds: quantizing against the float64 minimum offsets every
-    decoded vertex by the rounding error once the file is read back.
+    decoded vertex by the rounding error once the file is read back. The
+    decoded vertices are `chunk_vertex` evaluated on whole arrays.
     See: docs/commentary/tes5_import_pipeline.md#producer-emitted-mesh-entries
     """
-    base = [f32(min(v[i] for t in bucket for v in t)) for i in range(3)]
+    arr = np.asarray(bucket, dtype=np.float64).reshape(-1, 3, 3)
+    base32 = arr.min(axis=(0, 1)).astype(np.float32)
+    base = [float(c) for c in base32]
+    quant = np.clip(np.rint((arr - base32.astype(np.float64)) * _QUANT), 0, 65535).astype(np.int64)
+    decoded = ((quant * ERROR_F32).astype(np.float32).astype(np.float64)
+               + base32.astype(np.float64)).astype(np.float32).astype(np.float64)
+    collapsed = ((quant[:, 0] == quant[:, 1]).all(axis=1) | (quant[:, 1] == quant[:, 2]).all(axis=1)
+                 | (quant[:, 2] == quant[:, 0]).all(axis=1))
     vert_index = {}
     offs = []
     indices = []
-    for t in bucket:
-        quant = [
-            tuple(max(0, min(65535, int(round((v[i] - base[i]) * _QUANT))))
-                  for i in range(3))
-            for v in t
-        ]
-        if len(set(quant)) < 3 or float32_collinear([chunk_vertex(base, q) for q in quant]):
+    for t, (q_tri, d_tri) in enumerate(zip(quant.tolist(), decoded.tolist())):
+        if collapsed[t] or float32_collinear(d_tri):
             continue
-        for q in quant:
+        for q in map(tuple, q_tri):
             i = vert_index.get(q)
             if i is None:
                 i = len(vert_index)
@@ -363,6 +324,37 @@ def _run_bridge_with_retry(vertices, triangles, shape_keys):
     return None
 
 
+def two_sided_mesh() -> bool:
+    """Whether the converting mesh collides two-sided: toggled on, FO3/FNV, or Morroblivion's own.
+
+    See: docs/commentary/asset_convert_collision.md#two-sided-collision
+    """
+    return two_sided_enabled() or is_fallout_source() or is_morroblivion_mesh()
+
+
+def _add_reverse_faces(data):
+    """Append each chunk's and the big-tri list's triples reversed, and mark welding NONE.
+
+    Each part's first half keeps the authored facing (decode_cms_authored).
+    See: docs/commentary/asset_convert_collision.md#two-sided-collision
+    """
+    rows = [(bt.triangle_1, bt.triangle_2, bt.triangle_3, bt.unknown_int_1) for bt in data.big_tris]
+    data.num_big_tris = 2 * len(rows)
+    data.big_tris.update_size()
+    for bt, (a, b, c, mi) in zip(data.big_tris, rows + [(a, c, b, mi) for a, b, c, mi in rows]):
+        bt.triangle_1, bt.triangle_2, bt.triangle_3 = a, b, c
+        bt.unknown_int_1, bt.unknown_short_1 = mi, 0
+    for ch in data.chunks:
+        idx = list(ch.indices)
+        idx += [idx[k + d] for k in range(0, len(idx), 3) for d in (0, 2, 1)]
+        ch.num_indices = ch.num_indices_2 = len(idx)
+        ch.indices.update_size()
+        ch.indices_2.update_size()
+        for i, ix in enumerate(idx):
+            ch.indices[i], ch.indices_2[i] = ix, 0
+    data.unknown_byte_1 = WELD_NONE
+
+
 def _apply_welding(data, shape_keys, welding):
     """Store the bridge's per-triangle welding at each key's slot."""
     if len(welding) != len(shape_keys):
@@ -407,32 +399,45 @@ def _wrap_shapes(NifFormat, data, report, code):
     return mopp
 
 
+def _classify(tris, materials):
+    """(palette, big, small) of the finite, non-degenerate triangles, stair materials applied; None when none is left.
+
+    big and small hold (triangle, palette index) pairs, split at the chunk extent.
+    """
+    extents = _tri_extents(tris) if tris else np.empty(0)
+    keep = np.flatnonzero(extents > 0.0)
+    if not len(keep):
+        return None
+    materials = [materials[i] for i in keep]
+    tris, extents = [tris[i] for i in keep], extents[keep]
+    materials = stairs_materials(tris, materials, GAME_UNITS_PER_HAVOK)
+    palette = list(dict.fromkeys(materials))
+    index = {m: i for i, m in enumerate(palette)}
+    big, small = [], []
+    for t, m, e in zip(tris, materials, extents.tolist()):
+        (big if e >= _MAX_CHUNK_EXTENT else small).append((t, index[m]))
+    return palette, big, small
+
+
 def build_cms_collision(tris, materials, NifFormat):
     """Build a complete bhkMoppBvTreeShape+CMS from a triangle soup.
 
     tris: [((x,y,z), (x,y,z), (x,y,z)), ...] in Skyrim havok units, final
-    shape frame (identity rigid body), walkable faces wound up.  materials:
-    Skyrim material CRC per triangle; stepped flights' treads take their
-    stairs variant.  Returns the bhkMoppBvTreeShape (caller sets the CMS
-    target node), or None on failure.  The MOPP is verified: a clean walk
-    whose terminal keys equal the CMS key set.
+    shape frame, authored facing.  materials: Skyrim material CRC per triangle.
+    A two_sided_mesh() is built with every face both ways and welding NONE.
+    Returns the bhkMoppBvTreeShape (caller sets the CMS target), or None.
+    See: docs/commentary/asset_convert_collision.md#two-sided-collision
     """
-    kept = [(t, m) for t, m in zip(tris, materials)
-            if all(math.isfinite(c) for v in t for c in v)
-            and _tri_extent(t) > 0.0]
-    if not kept:
+    parts = _classify(tris, materials)
+    if parts is None:
         return None
-    tris = [t for t, _m in kept]
-    materials = stairs_materials(tris, [m for _t, m in kept], GAME_UNITS_PER_HAVOK)
-    palette = list(dict.fromkeys(materials))
-    index = {m: i for i, m in enumerate(palette)}
-    big, small = [], []
-    for t, m in zip(tris, materials):
-        (big if _tri_extent(t) >= _MAX_CHUNK_EXTENT else small).append((t, index[m]))
-
+    palette, big, small = parts
     data = _new_data(NifFormat, palette)
     _add_big_tris(data, big)
     _add_chunks(data, small)
+    two_sided = two_sided_mesh()
+    if two_sided:
+        _add_reverse_faces(data)
     keyed = decode_cms(data)
     if not keyed:
         return None
@@ -448,5 +453,6 @@ def build_cms_collision(tris, materials, NifFormat):
     walked = walk_mopp(code, len(code))
     if walked['errors'] or walked['tris'] != set(shape_keys):
         return None
-    _apply_welding(data, shape_keys, report.get('welding_info') or [])
+    if not two_sided:
+        _apply_welding(data, shape_keys, report.get('welding_info') or [])
     return _wrap_shapes(NifFormat, data, report, code)

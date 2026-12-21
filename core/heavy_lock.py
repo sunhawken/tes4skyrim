@@ -27,6 +27,7 @@ from pathlib import Path
 
 from convert_cli import STEP_FLAGS
 from core.process_job import RC_CANCELLED, create_pool_job, run_process
+from output_layout import DATA_ROOT
 
 #: The mutex every heavy job takes; per logon session, as the agents share one.
 MUTEX_NAME = "Local\\TESConversionHeavyJob"
@@ -44,7 +45,7 @@ _RANK = {step: n for n, (step, _flag) in enumerate(STEP_FLAGS)}
 _REACHED = "[heavy-lock] reached"
 
 #: Who holds the lock, `{pid, label, work, queued, started}`; the holder deletes it on exit.
-HOLDER_FILE = Path(__file__).resolve().parent.parent / "logs" / "heavy_job.txt"
+HOLDER_FILE = DATA_ROOT / "logs" / "heavy_job.txt"
 
 #: The holder line the first lock version wrote, before the file became JSON.
 _TEXT_HOLDER = re.compile(r"^(.*) \(pid (\d+), since (\d\d:\d\d:\d\d)\)$")
@@ -67,6 +68,16 @@ _STILL_ACTIVE = 259
 
 #: The mutex handle, never closed: the kernel releases it when the process ends.
 _HANDLE = None
+
+
+def use_queue(mutex_name: str, holder_file: Path, held_env_var: str) -> None:
+    """Make this process's `hold_heavy_lock` and `snapshot` use another project's queue: its own mutex,
+    holder file (its ticket folder `heavy_queue` beside it) and held-lock environment variable, so its
+    jobs line up with each other and never wait on this project's. Call before either."""
+    global MUTEX_NAME, HOLDER_FILE, QUEUE_DIR, HELD_ENV_VAR
+    MUTEX_NAME, HELD_ENV_VAR = mutex_name, held_env_var
+    HOLDER_FILE = Path(holder_file)
+    QUEUE_DIR = HOLDER_FILE.parent / "heavy_queue"
 
 
 def _kernel32():

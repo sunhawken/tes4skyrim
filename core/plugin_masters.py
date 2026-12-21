@@ -130,6 +130,20 @@ def export_source(record_dir: str) -> str:
                  if key == 'Source'), '')
 
 
+def is_tes3_export(record_dir: str) -> bool:
+    """True when this export came from TES3, by its `_HEADER.txt` source."""
+    return export_source(record_dir) == 'TES3'
+
+
+#: `Source=` of a Redguard export (TES4 vocabulary, no Oblivion actor stats).
+REDGUARD_SOURCE = 'Redguard'
+
+
+def is_redguard_export(record_dir: str) -> bool:
+    """True when this export came from Redguard, by its `_HEADER.txt` source."""
+    return export_source(record_dir) == REDGUARD_SOURCE
+
+
 def _export_header(record_dir: str) -> list:
     """(key, value) for every line of an export's `_HEADER.txt`; [] if none."""
     header = os.path.join(record_dir, '_HEADER.txt')
@@ -164,12 +178,17 @@ def topological_order(files: list, resolve) -> list:
     module free of the pipeline's path resolution.
     """
     names = [f if isinstance(f, str) else f['name'] for f in files]
-    deps = {}
-    for name in names:
-        source = resolve(name)
-        deps[name] = (get_masters_from_binary(source)
-                      if source and os.path.isfile(source) else [])
 
+    def masters(name):
+        """`name`'s masters, read from its binary."""
+        source = resolve(name)
+        return get_masters_from_binary(source) if source and os.path.isfile(source) else []
+    return masters_first(names, masters)
+
+
+def masters_first(names: list, masters_of) -> list:
+    """`names` in their own order, except that each comes after every master of it in `names` (`masters_of(name)`)."""
+    deps = {name: masters_of(name) for name in names}
     order, visited = [], set()
     for name in names:
         _visit(name, deps, visited, order)

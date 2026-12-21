@@ -759,6 +759,11 @@ def pack_formid_subrecord(sig: str, form_id: int) -> bytes:
     return pack_subrecord(sig, struct.pack('<I', form_id))
 
 
+def pack_snam(fid: int, rank: int = 0) -> bytes:
+    """One NPC_ SNAM faction membership."""
+    return pack_subrecord('SNAM', struct.pack('<IbBBB', fid, rank, 0, 0, 0))
+
+
 def pack_float_subrecord(sig: str, value: float) -> bytes:
     """Pack a float32 subrecord."""
     return pack_subrecord(sig, struct.pack('<f', value))
@@ -992,6 +997,21 @@ class PluginWriter:
             self._top_groups[group_sig].append(record_bytes)
             self._record_count += 1
 
+    def patch_records(self, group_sig: str, patch) -> int:
+        """Replace each top-level `group_sig` record's bytes with `patch(bytes)`; returns how many changed."""
+        changed = 0
+        with self._lock:
+            blobs = self._top_groups.get(group_sig, [])
+            for i, blob in enumerate(blobs):
+                new = patch(blob) if blob[:4] != b'GRUP' else blob
+                changed += new != blob
+                blobs[i] = new
+        return changed
+
+    def records_of(self, group_sig: str) -> list:
+        """The packed top-level records added so far under `group_sig`."""
+        return [b for b in self._top_groups.get(group_sig, ()) if b[:4] != b'GRUP']
+
     def top_records(self):
         """Yield every top-level record's bytes, never a pre-built GRUP."""
         for blobs in self._top_groups.values():
@@ -1131,18 +1151,18 @@ class PluginWriter:
         See: docs/commentary/ck_reference_init_hang.md#group-slot-reasons
         """
         order = [
-            'GMST', 'KYWD', 'TXST', 'GLOB', 'CLAS', 'FACT', 'HDPT', 'EYES',
-            'RACE', 'SOUN', 'SOPM', 'SNDR', 'MGEF',
+            'GMST', 'KYWD', 'LCRT', 'AACT', 'TXST', 'GLOB', 'CLAS', 'FACT', 'HDPT', 'HAIR', 'EYES',
+            'RACE', 'SOUN', 'SOPM', 'SNDR', 'ASPC', 'MGEF', 'SCPT',
             'LTEX',
             'BPTD', 'MATT',
             'IPCT', 'IPDS', 'FSTP', 'FSTS',
-            'STAT', 'MSTT', 'ACTI', 'TACT', 'CONT', 'DOOR',
-            'FLOR', 'FURN', 'GRAS', 'TREE', 'LIGH', 'MISC', 'KEYM', 'ARMO',
-            'ARMA', 'BOOK', 'AMMO', 'ENCH', 'SPEL', 'ALCH', 'IDLM', 'INGR', 'SCRL',
-            'PROJ', 'EXPL', 'ADDN',
+            'STAT', 'SCOL', 'MSTT', 'PWAT', 'ACTI', 'TACT', 'CONT', 'DOOR',
+            'FLOR', 'FURN', 'GRAS', 'TREE', 'CLDC', 'LIGH', 'MISC', 'APPA', 'KEYM', 'ARMO',
+            'ARMA', 'BOOK', 'AMMO', 'ENCH', 'SPEL', 'ALCH', 'IDLM', 'COBJ', 'INGR', 'SCRL',
+            'PROJ', 'HAZD', 'EXPL', 'ADDN',
             'SLGM', 'VTYP', 'OTFT', 'NPC_', 'LVLN', 'LVLI', 'LVSP',
             'IMGS', 'WTHR',
-            'CLMT', 'REGN', 'IDLE', 'PACK', 'EFSH', 'LSCR', 'ANIO',
+            'CLMT', 'SPGD', 'RFCT', 'REGN', 'IDLE', 'PACK', 'EFSH', 'LSCR', 'ANIO',
             'WEAP', 'NAVI',
             'CELL', 'WRLD',
             'DIAL',

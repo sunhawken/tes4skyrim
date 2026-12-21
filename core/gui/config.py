@@ -1,8 +1,8 @@
 """What the window reads before it can draw: tables, settings, disk, children.
 
-Four leaf concerns with one thing in common -- none of them touch tkinter, so
+Four leaf concerns with one thing in common -- none of them touch the window, so
 this module imports no GUI toolkit and `gui.py` can re-export from it without
-dragging Tk into a headless import (tests/test_version_upgrade.py depends on
+dragging Slint into a headless import (tests/test_version_upgrade.py depends on
 that).
 
 The pipeline STEPS/GLOBAL_ACTIONS tables live here because the runner, the
@@ -28,54 +28,20 @@ See: docs/reference/pipeline.md#game-data-path-detection
 
 import json
 import os
-import sys
 from pathlib import Path
 
+from asset_convert.sources import source_files
 from core import process_job
-from core.collision_options import default_for_plugin as _winding_default
+from core.collision_options import default_for_plugin as _two_sided_default
 from core.run_log import DEFAULT_RUNS_KEPT
 from core.subprocess_flags import configure_multiprocessing
-from output_layout import asset_root
+from output_layout import DATA_ROOT, MANIFEST_SUFFIX, asset_root, ledger_files
 
 #: The repo root: this file is `<root>/core/gui/config.py`.
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
-CONFIG_FILE = REPO_ROOT / "conversion_config.json"
-EXPORT_DIR = REPO_ROOT / "export"
-
-
-#: Every color the window uses; the teal `global_btn` marks non-pipeline
-CLR = {
-    "bg":           "#1e1e2e",
-    "panel":        "#2a2a3d",
-    "border":       "#44475a",
-    "accent":       "#7c6af7",
-    "accent_hover": "#9a8cf8",
-    "btn":          "#313244",
-    "btn_hover":    "#45475a",
-    "green":        "#a6e3a1",
-    "red":          "#f38ba8",
-    "yellow":       "#f9e2af",
-    "blue":         "#89dceb",
-    "text":         "#cdd6f4",
-    "subtext":      "#6c7086",
-    "log_bg":       "#141420",
-    "log_fg":       "#cdd6f4",
-    "log_info":     "#89b4fa",
-    "log_ok":       "#a6e3a1",
-    "log_err":      "#f38ba8",
-    "log_warn":     "#f9e2af",
-    "check_on":     "#7c6af7",
-    "check_off":    "#44475a",
-    "gold":         "#c9a35c",
-    "gold_hover":   "#ddb96f",
-    "global_btn":   "#26404a",
-    "global_hover": "#325764",
-}
-
-
-#: Loaded HICONs; freeing one blanks the taskbar button.
-ICON_HANDLES = []
+CONFIG_FILE = DATA_ROOT / "conversion_config.json"
+EXPORT_DIR = DATA_ROOT / "export"
 
 
 # ---------------------------------------------------------------------------
@@ -86,24 +52,18 @@ ICON_HANDLES = []
 STEPS = [
     ("export",             "--export-only",        "1. Export",
      "Parse source binary into a text cache",        True,  True),
-    ("extract",            "--extract-only",       "2. Extract",
-     "Pull assets from source BSA archives",          True,  True),
-    ("meshes",             "--meshes-only",        "3. Meshes",
+    ("meshes",             "--meshes-only",        "2. Meshes",
      "Convert standard NIFs and copy textures",                 True,  True),
-    ("speedtrees",         "--speedtrees-only",    "4. SpeedTrees",
+    ("speedtrees",         "--speedtrees-only",    "3. SpeedTrees",
      "Convert SPT files",           True,  True),
-    ("creatures",          "--creatures-only",     "5. Creatures",
+    ("creatures",          "--creatures-only",     "4. Creatures",
      "Convert creature models and animations",       True,  True),
-    ("import_",            "--import-only",        "6. Import",
+    ("import_",            "--import-only",        "5. Import",
      "Build TES5 ESM/ESP from text cache",       True,  True),
-    ("sounds",             "--sounds-only",        "7. Sounds",
+    ("sounds",             "--sounds-only",        "6. Sounds",
      "Convert voice files to XWM and copy sounds",               True,  True),
-    ("scripts",            "--scripts-only",       "8. Scripts",
+    ("scripts",            "--scripts-only",       "7. Scripts",
      "Convert source scripts to Papyrus",        True,  True),
-    ("pack",               "--pack-only",          "9. Pack BSAs",
-     "Pack assets into BSA archives",             False, True),
-    ("pack_zip",           "--pack-zip-only",      "10. Pack Mod Zip",
-     "Zip mod files for installation",   True,  True),
 ]
 
 def step_names(keys) -> str:
@@ -112,19 +72,17 @@ def step_names(keys) -> str:
     return ', '.join(labels.get(k, k) for k in keys)
 
 
-#: The packing pair, whose default tick state is a user setting, not a constant.
-PACKING_STEPS = ("pack", "pack_zip")
-
-#: conversion_config.json key for that setting. Absent reads as ON.
-PACK_DEFAULT_CONFIG_KEY = "packStepsDefaultOn"
-
-#: conversion_config.json key for the inferred-collision-winding tri-state.
-WINDING_CONFIG_KEY = "collisionWindingFix"
-WINDING_AUTO, WINDING_ON, WINDING_OFF = "auto", "on", "off"
-WINDING_MODES = (WINDING_AUTO, WINDING_ON, WINDING_OFF)
+#: conversion_config.json key for the two-sided collision tri-state.
+TWO_SIDED_CONFIG_KEY = "twoSidedCollision"
+TWO_SIDED_AUTO, TWO_SIDED_ON, TWO_SIDED_OFF = "auto", "on", "off"
+TWO_SIDED_MODES = (TWO_SIDED_AUTO, TWO_SIDED_ON, TWO_SIDED_OFF)
 
 #: conversion_config.json key for the object-LOD detail preset index.
 LOD_DETAIL_CONFIG_KEY = "lodDetail"
+#: conversion_config.json key for the LOD plugin choice: {"order": [...], "off": [...], "force": bool}.
+LOD_CHOICE_CONFIG_KEY = "lodChoice"
+#: conversion_config.json key for the quest marker plugin choice: {"order": [...], "off": [...]}.
+MARKER_CHOICE_CONFIG_KEY = "markerChoice"
 
 #: conversion_config.json key for the navmesh generator (core.navmesh_options.GENERATORS).
 NAVMESH_GENERATOR_CONFIG_KEY = "navmeshGenerator"
@@ -133,7 +91,7 @@ NAVMESH_GENERATOR_CONFIG_KEY = "navmeshGenerator"
 NAVMESH_PINS_CONFIG_KEY = "navmeshPinsDir"
 
 #: That folder until the user picks another: beside the app, so an update never replaces it.
-DEFAULT_NAVMESH_PINS_DIR = REPO_ROOT / "my_navmesh_pins"
+DEFAULT_NAVMESH_PINS_DIR = DATA_ROOT / "my_navmesh_pins"
 
 
 def navmesh_pins_dir(cfg=None) -> str:
@@ -181,8 +139,8 @@ GLOBAL_ACTIONS = [
      "no crash and no log. Applies to a whole master chain at once",
      "To Master", 1),
     ("package_start_mod", "Package Start Mod",
-     "Build the TESGameSelect starter mod (the new-game world selector) and "
-     "zip it into output/Finished Mods, ready to install like any "
+     "Build the TESGameSelect starter mod (the new-game world selector) into "
+     "output/TESGameSelect, ready to install like any "
      "converted plugin. Needs Skyrim installed: the MQ101 override is "
      "spliced from its Skyrim.esm",
      "Pack Start Mod", 1),
@@ -190,10 +148,14 @@ GLOBAL_ACTIONS = [
      "Build the ARMA slot-44 body patch for your Skyrim load order",
      "Body Slot Patch", 2),
     ("package_runtime_dll", "Package SKSE Mod",
-     "Zip the built runtime DLLs (TESRuntime, CreatureRuntime, FalloutRuntime, "
-     "HavokWorldSize and MorrowindRuntime, from tes_runtime/dist) into "
-     "output/Finished Mods, ready to install like any converted plugin",
+     "Write the built runtime DLLs (LegacyRuntime, ArchiveLoader, CreatureRuntime and "
+     "HavokWorldSize, from tes_runtime/dist) as the mod folder "
+     "output/TESRuntime, ready to install like any converted plugin",
      "Pack SKSE Mod", 2),
+    ("build_quest_markers", "Build Quest Markers",
+     "Build output/Quest Markers: one optional plugin per converted Morrowind-format plugin, putting a "
+     "compass marker on the NPC each journal objective sends you to",
+     "Quest Markers", None),
     ("convert_ui", "Convert Oblivion UI",
      "Build the standalone Oblivion UI mod: Skyrim's message boxes and menu "
      "cursor reskinned with Oblivion's own art, read from your Oblivion "
@@ -203,68 +165,18 @@ GLOBAL_ACTIONS = [
 ]
 
 
-def winding_enabled_for(mode: str, plugin: str) -> bool:
-    """Whether the winding repair runs, given the setting and the plugin."""
-    if mode == WINDING_ON:
+def two_sided_enabled_for(mode: str, plugin: str) -> bool:
+    """Whether two-sided collision is built, given the setting and the plugin."""
+    if mode == TWO_SIDED_ON:
         return True
-    if mode == WINDING_OFF:
+    if mode == TWO_SIDED_OFF:
         return False
-    return _winding_default(plugin)
-
-
-def default_on_steps(pack_default: bool = True) -> set:
-    """Step keys that start ticked, given the Pack-by-default setting.
-
-    Deliberately ignores the `default_on` column of STEPS: that column answers
-    "did the user keep the default selection?" for the runner, which is a
-    different question from what the checkboxes start at.
-    """
-    keys = {k for k, *_ in STEPS}
-    if not pack_default:
-        keys -= set(PACKING_STEPS)
-    return keys
+    return _two_sided_default(plugin)
 
 
 # ---------------------------------------------------------------------------
 #  Saved settings
 # ---------------------------------------------------------------------------
-
-#: Game -> registry locations holding its install path, most specific first.
-_GAME_REGISTRY_KEYS = {
-    "oblivion": (
-        r"SOFTWARE\WOW6432Node\Bethesda Softworks\Oblivion",
-        r"SOFTWARE\Bethesda Softworks\Oblivion",
-    ),
-    "skyrimse": (
-        r"SOFTWARE\WOW6432Node\Bethesda Softworks\Skyrim Special Edition",
-        r"SOFTWARE\Bethesda Softworks\Skyrim Special Edition",
-    ),
-}
-
-
-def _installed_data_dir(subkey: str) -> str:
-    """The `Data` folder under one registry key's Installed Path, or ""."""
-    import winreg
-
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as key:
-            path, _ = winreg.QueryValueEx(key, "Installed Path")
-    except (FileNotFoundError, OSError):
-        return ""
-    data = os.path.join(path, "Data")
-    return data if os.path.isdir(data) else ""
-
-
-def find_game_path(game: str) -> str:
-    """Auto-detect a game's Data folder from the Windows registry, or ""."""
-    if sys.platform != "win32":
-        return ""
-    for subkey in _GAME_REGISTRY_KEYS.get(game, ()):
-        found = _installed_data_dir(subkey)
-        if found:
-            return found
-    return ""
-
 
 def load_config() -> dict:
     """The saved config, or {} when nothing has been saved yet."""
@@ -350,16 +262,11 @@ def _manifest_sources(folder: str) -> set:
     field is authoritative; its filename is the fallback, because a truncated
     manifest still proves the folder is ours.
     """
-    try:
-        names = sorted(f for f in os.listdir(folder)
-                       if f.endswith(".manifest.json"))
-    except OSError:
-        return set()
     found = set()
-    for manifest_name in names:
-        source = manifest_name[:-len(".manifest.json")]
+    for path in ledger_files(folder, MANIFEST_SUFFIX):
+        source = path.name[:-len(MANIFEST_SUFFIX)]
         try:
-            with open(os.path.join(folder, manifest_name), encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 got = json.load(fh).get("source")
             if isinstance(got, str) and got.strip():
                 source = got.strip()
@@ -491,40 +398,8 @@ def scan_mesh_subdirs(file_name: str) -> list:
     if not file_name:
         return []
     mesh_dir = asset_root(EXPORT_DIR, file_name) / "meshes"
-    if not mesh_dir.is_dir():
-        return []
-    return sorted(d.name for d in mesh_dir.iterdir() if d.is_dir())
-
-
-def parse_dropped_paths(data: str) -> list:
-    """Split a tkdnd <Drop> payload into real filesystem paths.
-
-    tkdnd hands over a Tcl list: paths with spaces are wrapped in braces
-    ("{C:/My Mods/a.zip} C:/b.zip"), and a single unbraced path may still
-    contain spaces. Tk's own splitlist applies the quoting rules correctly but
-    needs a widget to call through, so this is the manual fallback.
-    """
-    if not data:
-        return []
-    out, buf, depth = [], '', 0
-    for ch in data:
-        if ch == '{':
-            depth += 1
-            if depth == 1:
-                continue
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                out.append(buf)
-                buf = ''
-                continue
-        elif ch == ' ' and depth == 0:
-            out.append(buf)
-            buf = ''
-            continue
-        buf += ch
-    out.append(buf)
-    return [p for p in (s.strip() for s in out) if p]
+    return sorted(name for name in source_files.listdir(mesh_dir)
+                  if not source_files.exists(mesh_dir / name) and source_files.is_dir(mesh_dir / name))
 
 
 # ---------------------------------------------------------------------------

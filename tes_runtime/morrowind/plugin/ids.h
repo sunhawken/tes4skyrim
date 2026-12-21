@@ -14,41 +14,14 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "engine_ids.h"
+
+#include "menu_ids.h"
+
 namespace tesruntime::mw::ids {
 
-// The MenuManager singleton POINTER (0x20f6a00 on 1.6.1170), read, never
-// called.
-//
-// 🛑 0xfa32f0 next door is the CONSTRUCTOR, not a getter: it takes placement
-// memory in rcx. Calling it with no argument corrupts the manager and the
-// game dies reading [r9] at 0xfa40cc. A registration site tests the pointer
-// first and only constructs when it is null, which by our DataLoaded it never
-// is.
-// See: docs/commentary/morrowind_runtime.md#menu-registration
-constexpr std::uint64_t kMenuManagerSingleton = 400327;
-
-// MenuManager::numPauseGame: how many OPEN menus carry IMenu flag 0x1, so
-// nonzero is the engine's own "the game is paused". 75 sites read it as
-// `cmp dword ptr [rax+0x160], 0` and branch past their work.
-// See: docs/commentary/morrowind_runtime.md#the-tick-stops-while-the-game-is-paused
-constexpr std::size_t kOffMenuNumPauseGame = 0x160;
-
-// MenuManager::IsMenuOpen(this, BSFixedString* name) (0xfa37b0 on 1.6.1170,
-// SKSE's own address for it): looks the interned name up in the menu table at
-// +0x128 and tests flag 0x40, which the engine sets while a menu is on the stack.
-// SE 1.5.97 (0xebe150) and VR (0xf1a3b0) inline the lookup but test the same.
-// See: docs/reference/address_library_formats.md#hand-proven
-constexpr std::uint64_t kMenuManagerIsMenuOpen = 82074;
-
-// That menu table, walked to reach a menu's own object: capacity at +0x134,
-// entries at +0x150, each 0x20 bytes holding the interned name at +0, the
-// IMenu at +8 and the chain link at +0x18, null in an empty slot. The same on
-// all three builds' IsMenuOpen.
-constexpr std::size_t kOffMenuTableCapacity = 0x134;
-constexpr std::size_t kOffMenuTableEntries = 0x150;
-constexpr std::size_t kMenuTableEntrySize = 0x20;
-constexpr std::size_t kOffMenuEntryMenu = 0x8;
-constexpr std::size_t kOffMenuEntryNext = 0x18;
+// The menu ids every runtime shares (common/menu_ids.h).
+using namespace ::tesruntime::ids;
 
 // The perks menu's skills in label order: StatsMenu's array of actor values
 // at +0x50, its count at +0x60. Its fill (0x962450 on 1.6.1170, 0x8c20c0 on
@@ -57,11 +30,6 @@ constexpr std::size_t kOffMenuEntryNext = 0x18;
 // See: docs/commentary/morrowind_runtime.md#capped-skills
 constexpr std::size_t kOffPerksSkills = 0x50;
 constexpr std::size_t kOffPerksSkillCount = 0x60;
-
-// GFxValue's ObjectInterface::ReleaseManaged(iface, value, data) (0xfac750,
-// skse64's ReleaseManaged_Internal), what the engine calls on every value the
-// movie owns once it is done with it -- a string read back from a movie is one.
-constexpr std::uint64_t kGfxReleaseManaged = 82270;
 
 // Skyrim's perks menu as the manager names it. Its constructor (0x95ed58 on
 // 1.6.1170) leaves IMenu's default depth, 3, and sets flags 0x8189.
@@ -84,52 +52,6 @@ constexpr std::size_t kOffInputType = 0xC;
 constexpr std::uint32_t kDeviceMouse = 1;
 constexpr std::uint32_t kInputButton = 0;
 
-// MenuManager::Register(this, const char* name, IMenu* (*creator)())
-// (0xfa5480). Found as the jmp target shared by 10 distinct menu-name call
-// sites; identical to the RVA SKSE hardcodes.
-constexpr std::uint64_t kMenuManagerRegister = 82086;
-
-// GFxLoader::LoadMovie(this, IMenu* menu, GFxMovieView** viewOut,
-//                      const char* name, int scaleMode, float bgAlpha)
-// (0xfb0110). `name` carries NO extension: the callee formats it through
-// "Interface/%s.swf". 61 call sites, one per vanilla menu.
-constexpr std::uint64_t kGFxLoaderLoadMovie = 82325;
-
-// The GFxLoader singleton POINTER, not a getter (0x35f11c8): menu ctors load
-// it with a plain mov from .data.
-constexpr std::uint64_t kGFxLoaderSingleton = 402775;
-
-// bool MovieFileExists(const char* path) (0xfb49a0): LoadMovie's own check,
-// through the engine's resource locator, before it tries "Interface/%s.swf"
-// and then "Interface/Exported/%s.gfx".
-constexpr std::uint64_t kMovieFileExists = 82411;
-
-// Scaleform's state bag (the GFx loader proper), at +8 in that singleton.
-// Vtable slot 2 is SetState(type, state), slot 3 GetStateAddRef(type); type 4
-// is the log. Layout from skse64 ScaleformState.h, whose bEnableGFXLog logger
-// is installed the same way.
-constexpr std::size_t kOffLoaderStateBag = 0x8;
-constexpr std::size_t kStateBagSetStateSlot = 2;
-constexpr std::size_t kStateBagGetStateSlot = 3;
-constexpr std::uint32_t kGfxStateLog = 4;
-
-// The Scaleform allocator singleton POINTER (0x3292490). Menus are allocated
-// through it, at vtable slot 0x50: Alloc(this, size, 0).
-//
-// 🛑 The engine FREES a menu through this same allocator, so a menu from
-// HeapAlloc is a crash at close, not at open.
-constexpr std::uint64_t kScaleformAllocator = 412058;
-
-// The Alloc slot in that allocator's vtable.
-constexpr std::size_t kScaleformAllocSlot = 0x50;
-
-// GFxMovieView::ScaleModeType for LoadMovie. Vanilla menus pass kNoBorder
-// (3), which fills the viewport and CROPS whatever the aspect ratio does not
-// fit: on a 3440x1440 display the 1280x720 stage scaled by 2.69 to the width
-// and lost 247 px top and bottom -- measured as a 1580 px wide window running
-// off the bottom of the screen. kShowAll fits the whole stage, aspect kept.
-constexpr int kScaleModeShowAll = 1;
-
 // TESFullName inside TESNPC, read off TESNPC's destructor (0x385037 on
 // 1.6.659), which restores one base vtable per offset: 0x00, 0x30, 0x88,
 // 0xa0, 0xb0, 0xd8, 0xe8, 0xf0, 0x100, 0x110, 0x128, 0x138, 0x150, 0x160,
@@ -141,51 +63,6 @@ constexpr std::size_t kOffNpcFullName = 0xe0;
 constexpr std::uint32_t kPlayerBaseFormId = 0x7;
 constexpr const char* kSkyrimMaster = "Skyrim.esm";
 
-// UIMessage::type values, read off the base IMenu::ProcessMessage (0xf21bd0
-// on 1.6.659): it forwards ONLY type 6, whose data is a BSUIScaleformData
-// holding the GFxEvent* at +0x10, to the movie's HandleEvent. Type 7 is a
-// user event whose BSUIMessageData carries the event name ("Cancel") at
-// +0x18.
-constexpr std::uint32_t kMessageScaleformEvent = 6;
-constexpr std::uint32_t kMessageUserEvent = 7;
-constexpr std::size_t kMessageTypeOffset = 0x8;
-constexpr std::size_t kMessageDataOffset = 0x10;
-constexpr std::size_t kScaleformEventOffset = 0x10;
-constexpr std::size_t kUserEventNameOffset = 0x18;
-
-// What ProcessMessage returns: 0 consumed the message, 2 passes it on. The
-// base returns 0 after HandleEvent and 2 for everything else.
-constexpr std::uint32_t kResultHandled = 0;
-constexpr std::uint32_t kResultPassOn = 2;
-
-// GFxEvent::type, at +0. A GFxMouseEvent continues with x and y as floats at
-// +4 and +8, then the button at +0x10. Types 1, 2, 3, 5 and 6 (move, down,
-// up, key down, key up) were seen in game.
-constexpr std::uint32_t kEventMouseMove = 1;
-constexpr std::uint32_t kEventMouseDown = 2;
-constexpr std::uint32_t kEventMouseUp = 3;
-constexpr std::size_t kMouseEventXOffset = 0x4;
-constexpr std::size_t kMouseEventButtonOffset = 0x10;
-// A GFxKeyEvent (type 5 down) holds the key code (Windows' virtual key) at
-// +4, the ASCII character at +8 and the modifier bits at +0x10 (CommonLibSSE
-// GFxKeyEvent, sizeof 0x14).
-constexpr std::uint32_t kEventKeyDown = 5;
-constexpr std::size_t kKeyEventCodeOffset = 0x4;
-constexpr std::size_t kKeyEventAsciiOffset = 0x8;
-constexpr std::size_t kKeyEventModsOffset = 0x10;
-// A GFxCharEvent (type 13, Scaleform's numbering, which types 1-6 above
-// follow) holds the typed character, case and all, as a UTF-32 code at +4.
-// Skyrim sends it only while text input is allowed.
-constexpr std::uint32_t kEventChar = 13;
-constexpr std::size_t kCharEventCodeOffset = 0x4;
-
-// The ControlMap (SKSE's InputManager) singleton POINTER (0x30fda10 on
-// 1.6.1170), and ControlMap::AllowTextInput(this, bool) (0xcd5910): a counter
-// byte at +0x128 that it raises or lowers; while it is above 0 the game sends
-// menus character events. Read off the function on 1.6.1170, where a menu
-// closing calls it with false.
-constexpr std::uint64_t kControlMapSingleton = 400863;
-constexpr std::uint64_t kControlMapAllowTextInput = 68552;
 // The ControlMap's gameplay context (SKSE GameInput.h, whose +0x128 text-input
 // byte matches the one above): an InputContext* at +0x60, holding the keyboard
 // then the mouse mappings as BSTArrays of 0x18 bytes (data at +0, count at
@@ -218,7 +95,7 @@ constexpr std::size_t kOffQuestCurrentStage = 0x228;
 // the game on 2026-08-14. A vtable swap steals no bytes, so the hazard does
 // not arise.
 // See: docs/commentary/morrowind_runtime.md#activation
-constexpr std::uint64_t kNpcVtable = 195816;
+// TESNPC's row in kActivateTargets below.
 
 // The hello evaluator (0x6f16d0 on 1.6.1170, run every AI update): when an
 // actor whose package allows "Hellos to player" notices the player within
@@ -233,9 +110,8 @@ constexpr std::size_t kHelloEvaluatorScan = 0x400;
 // `mov rcx,[ref+0x40] / mov rax,[rcx] / call [rax+0x1b8]`.
 constexpr std::size_t kActivateSlot = 0x1b8;
 
-// TESNPC::Activate (0x3b9500 on 1.6.1170), the value that slot holds. Checked
+// TESNPC::Activate (0x3b9500 on 1.6.1170) is the value that slot holds, checked
 // against the running build's image so a wrong swap is caught before install.
-constexpr std::uint64_t kNpcActivate = 24715;
 
 // 🛑 Activate is OVERRIDDEN per form type, so the NPC swap above reaches only
 // actors. Read at vtable byte 0x1b8 out of the 1.6.659 image: nine DISTINCT
@@ -377,23 +253,10 @@ constexpr std::uint64_t kRefIsDisabled = 56639;
 //   void  Actor.RestoreActorValue(BSFixedString* name, float amount)          0x98ae80
 //   void  Actor.DamageActorValue(BSFixedString* name, float amount)           0x989050
 //   void  Actor.EquipItem(Form item, bool preventRemoval, bool silent)        0x989160
-// The Sound script's four natives, all registered against the class string
-// 'Sound' in one function at 0x9eaeb0 on 1.6.659. Each id was inverted from
-// the r9 pointer beside its name string and exists in all 12 shipped
-// versionlibs:
-//   int  Sound.Play(ObjectReference source)              0x9eaad0  member
-//   bool Sound.PlayAndWait(ObjectReference source)       0x9eabf0  member
-//   void Sound.StopInstance(int instance)                0x9ead70  global
-//   void Sound.SetInstanceVolume(int instance, float v)  0x9eadc0  global
-//
-// Play RETURNS the playback instance id, which is the only handle StopSound
-// and GetSoundPlaying have; without keeping it a sound can be started and
-// never stopped.
-// See: docs/commentary/morrowind_runtime.md#sound-opcodes
-constexpr std::uint64_t kSoundPlay = 56740;
-constexpr std::uint64_t kSoundPlayAndWait = 56741;
-constexpr std::uint64_t kSoundStopInstance = 56742;
-constexpr std::uint64_t kSoundSetInstanceVolume = 56743;
+// The Sound script's natives (shared: common/engine_ids.h).
+using tesruntime::ids::kSoundPlay;
+using tesruntime::ids::kSoundStopInstance;
+using tesruntime::ids::kSoundSetInstanceVolume;
 
 // ObjectReference.Say(Topic topic, Actor speakAs, bool inPlayersHead), member.
 // Found at its registration the same way as the Sound natives: the callback is
@@ -415,6 +278,17 @@ constexpr std::uint64_t kRefActivate = 56139;
 // See: docs/commentary/morrowind_runtime.md#show-rest-menu
 constexpr std::uint64_t kPlayerCanSleepHere = 40443;
 constexpr std::uint64_t kToggleSleepWaitMenu = 52490;
+// ObjectReference.SetActorOwner(ActorBase) (0x9d12a0 on 1.6.659) and
+// .SetFactionOwner(Faction) (0x9d1710), found at their registrations beside
+// the name strings like SetLockLevel, whose same-shaped site gives 0x9d1740 ->
+// 56229. Both take the reference in r8 and the owner in r9.
+// See: docs/commentary/morrowind_runtime.md#ownership-globals
+constexpr std::uint64_t kRefSetActorOwner = 56223;
+constexpr std::uint64_t kRefSetFactionOwner = 56228;
+// TESFaction's form type (skse64 GameForms.h kFormType_Faction).
+constexpr std::uint8_t kFormTypeFaction = 0x0B;
+// The player's ActorBase in Skyrim.esm.
+constexpr std::uint32_t kPlayerBase = 0x00000007;
 constexpr std::uint64_t kRefLock = 56198;
 constexpr std::uint64_t kRefIsLocked = 56196;
 constexpr std::uint64_t kRefSetLockLevel = 56229;
@@ -464,22 +338,6 @@ constexpr std::uint64_t kActorEquipItem = 54661;
 // `Equip` of a potion drinks it (OpenMW ActionEquip applies it).
 constexpr std::uint64_t kActorDrinkPotion = 38746;
 constexpr std::uint8_t kFormTypePotion = 0x2E;
-
-// ActorEquipManager::EquipObject (0x97a5e0) and UnequipObject (0x97a9e0) on
-// 1.6.1170: the chokepoint EVERY equip passes, menu and script alike, which
-// `Actor.EquipItem` itself reaches.
-//
-// 🛑 Hooked rather than POLLED because `PCSkipEquip` lets a script REFUSE an
-// equip, and 143 scripts in the corpus set it. A poll sees an equip that has
-// already happened and cannot veto one.
-//
-// 🛑 Both prologues were checked RELOCATABLE before choosing a detour: pushes
-// then an rsp-relative `sub`/`lea`, no `mov rax,rsp`, no rip-relative operand
-// and no relative jump in the stolen range. 52934 is NOT UnequipObject -- it
-// opens `cmp [rcx+0x30],1 / jnz rel8`, which a detour would have cut.
-// See: docs/commentary/morrowind_runtime.md#engine-written-locals
-constexpr std::uint64_t kEquipObject = 52933;
-constexpr std::uint64_t kUnequipObject = 52937;
 
 // The message box Debug.MessageBox is a one-button WRAPPER over
 // (0xa072f0 tail-calls it): it builds the MessageBoxData, so it takes the
@@ -647,7 +505,7 @@ constexpr std::uint64_t kActorEvaluatePackage = 54672;
 
 // The one-call world queries, each found at its registration and verified
 // present in all 12 shipped versionlibs INCLUDING 1.6.1170:
-//   bool    Actor.HasLOS(Actor other)                    0x989df0
+//   bool    Actor.HasLOS(Actor other)                    0x989e40
 //   bool    Actor.IsDetectedBy(Actor other)              0x98a010
 //   Actor   Actor.GetCombatTarget()                      0x989840
 //   bool    Actor.IsWeaponDrawn()                        0x996920
@@ -662,7 +520,8 @@ constexpr std::uint64_t kActorEvaluatePackage = 54672;
 // near-identical leaf functions -- the name locator matched one thunk for
 // both, so each was taken from its own registration site.
 // See: docs/commentary/morrowind_runtime.md#the-query-commands
-constexpr std::uint64_t kActorHasLos = 54697;
+// HasLOS is 54698; 54697, registered just before it, is Actor.HasFamilyRelationship.
+constexpr std::uint64_t kActorHasLos = 54698;
 constexpr std::uint64_t kActorIsDetectedBy = 54706;
 constexpr std::uint64_t kActorCombatTarget = 54680;
 // TEMP (follower-freeze diag): int Actor.GetCombatState() 0x9e84e0 on 1.6.1170.
@@ -712,7 +571,6 @@ constexpr std::uint64_t kActorBaseDeadCount = 55987;
 constexpr std::size_t kOffActorMoveFlags = 0xCC;
 constexpr std::uint32_t kActorFlagForceSneak = 4;
 constexpr std::uint64_t kActorIsEquipped = 54707;
-constexpr std::uint64_t kActorEquippedItemType = 54685;
 constexpr std::uint64_t kActorEquippedSpell = 54683;
 
 // The spell natives, each read off its registration site's `lea` beside the
@@ -780,6 +638,19 @@ constexpr std::size_t kOffFrameClockMs = 0x20;
 // update (0xcc9538) every frame, which adds it to the ms clock and sets the
 // frame's delta to step * 0.001.
 constexpr std::size_t kOffFrameStep = 0x10;
+
+// A spell's preload (1.6.1170): 11306 (0x14b860) releases a MagicItem's preload and, at its last holder,
+// cancels the queued load through 75637 (0xdfda30, IOManager cancel: manager, task, argument), which spins
+// while the task's state (+0xC) is 2, 3 or 4 = claimed, prepared or running on another thread, calling
+// 75686 on the manager's +0x40 each turn. 0, 1 = queued, 5 = finished, 6 = cancelled.
+constexpr std::uint64_t kMagicItemReleasePreload = 11306;
+constexpr std::size_t kReleasePreloadScan = 0x80;
+constexpr std::uint64_t kIoManagerCancel = 75637;
+constexpr std::uint64_t kIoManagerPump = 75686;
+constexpr std::size_t kOffIoManagerEvents = 0x40;
+constexpr std::size_t kOffIoTaskState = 0xc;
+constexpr std::int32_t kIoTaskClaimed = 2;
+constexpr std::int32_t kIoTaskRunning = 4;
 
 // The game-settings collection (a pointer; 0x30fd6f0 on 1.6.1170, as SKSE's
 // g_gameSettingCollection): its name -> Setting map sits at +0x118 (buckets
@@ -929,9 +800,6 @@ constexpr std::uint64_t kRefRemoveForm = 56647;
 constexpr std::uint64_t kRefGetItemCount = 56173;
 constexpr std::uint64_t kGameGetPlayer = 55469;
 
-// ~BSFixedString (0xc60c30), to release an interned name.
-constexpr std::uint64_t kBSFixedStringDtor = 69164;
-
 // UIMessage ids: kMessage_Open, and kMessage_Close (2 is a legacy alias).
 constexpr std::uint32_t kMessageOpen = 1;
 constexpr std::uint32_t kMessageClose = 3;
@@ -964,45 +832,6 @@ constexpr std::uint64_t kGetSpeaker = 35293;
 // is the OBJECT, which that tool finds by scanning for the vtable pair. This
 // is the pointer TO it, which is what a plugin can read directly.
 constexpr std::uint64_t kMenuTopicManagerSingleton = 401099;
-
-// GFxValue::SetString(this, const char*) (0x8c8830), which types a GFxValue as
-// a string before SetVariable copies it into the movie. A GFxValue is 0x18
-// bytes with its type at +8 and its data at +0x10.
-constexpr std::uint64_t kGfxSetString = 51740;
-
-// GFxMovieView vtable INDICES (skse64 ScaleformMovie.h), each confirmed
-// against a byte offset the engine's own menus use:
-//   SetVariable  0x10 -> [vt+0x80],  IMenu::NextFrame writes "CurrentTime"
-//   GetVariable  0x11 -> [vt+0x88]
-//   Invoke       0x16 -> [vt+0xb0]   (this, name, result, args, count)
-//   Advance      0x25 -> [vt+0x128], IMenu::NextFrame(this, dt, 2)
-//   Render       0x26 -> [vt+0x130], MessageBoxMenu::Render's tail-jump
-//   HandleEvent  0x2d -> [vt+0x168], IMenu::ProcessMessage's forward
-//
-// 🛑 These are INDICES. The first build added 0x10 to the vtable as a BYTE
-// offset, which is slot 2 -- an unrelated getter -- so SetVariable never ran
-// and every field stayed empty with nothing in the log to say so.
-constexpr std::size_t kMovieViewSetVariableSlot = 0x10;
-constexpr std::size_t kMovieViewGetVariableSlot = 0x11;
-constexpr std::size_t kMovieViewInvokeSlot = 0x16;
-constexpr std::size_t kMovieViewAdvanceSlot = 0x25;
-// GetVisibleFrameRect 0x1F (skse64 ScaleformMovie.h, after Get/SetViewScaleMode
-// and Get/SetViewAlignment at 0x1B-0x1E): the part of the stage on screen as
-// left, top, right, bottom floats, returned through a hidden pointer.
-constexpr std::size_t kMovieViewVisibleRectSlot = 0x1F;
-constexpr std::size_t kMovieViewRenderSlot = 0x26;
-constexpr std::size_t kMovieViewHandleEventSlot = 0x2d;
-
-// GFxValue: 0x18 bytes, type at +8 (3 number, 4 string; bit 6 marks a value
-// the movie owns), data at +0x10.
-constexpr std::size_t kGfxValueSize = 0x18;
-constexpr std::size_t kGfxValueTypeOffset = 0x8;
-constexpr std::size_t kGfxValueDataOffset = 0x10;
-constexpr std::uint32_t kGfxValueTypeMask = 0x8f;
-constexpr std::uint32_t kGfxValueNumber = 3;
-// A string's data is its `const char*`, or a pointer to one when managed.
-constexpr std::uint32_t kGfxValueString = 4;
-constexpr std::uint32_t kGfxValueManaged = 0x40;
 
 // Debug.Notification(string) (0xa07340), global, the callback stored beside
 // "Notification": the same shape as Debug.MessageBox one id before it. What
@@ -1063,14 +892,20 @@ constexpr std::uint64_t kFollowProcedureUpdate = 28644;
 constexpr std::size_t kFollowProcedureScan = 0x800;
 constexpr std::uint64_t kActorFollowUpdate = 39639;
 constexpr std::size_t kActorFollowScan = 0x700;
-// TEMP (follower-freeze diag): ExtraDataList's ExtraFollower (type 0x1D;
-// 0x15d770 on 1.6.1170): entries {handle, float} at +0x10, count at +0x20.
-constexpr std::uint64_t kExtraListFollower = 11651;
+// TEMP (follower-freeze diag): the player's ExtraFollower (type 0x1D; AE's getter 0x15d770 is
+// GetByType(list, 0x1D)): entries {handle, float} at +0x10, count at +0x20. The Follow procedure (0x4161f0)
+// spaces each follower behind the nearer ones by it.
+constexpr std::uint8_t kExtraFollower = 0x1D;
 // A door's lock. TESObjectREFR::GetLock (20223, 0x2fad60 on 1.6.1170) returns the ref's own ExtraLock
 // (type 0x2A, REFR_LOCK* at +0x10) and, when it has none, its LINKED door's (via ExtraTeleport 0x2B);
 // TESObjectDOOR::Activate (0x27da50) refuses the player while that lock's flags (+0x10) carry bit 0.
 // ExtraDataList::GetByType(list, type) (12329, 0x179250) finds the ref's own.
 constexpr std::uint64_t kExtraListGetByType = 12329;
+// SE and VR's GetByType leaves the list's read lock (+0x10) to its caller, as their typed lock getter takes
+// it with BSReadWriteLock::LockForRead (68233, 0xcc90c0) and UnlockRead (68239, 0xcc9380); AE's takes its own.
+constexpr std::uint64_t kLockForRead = 68233;
+constexpr std::uint64_t kUnlockRead = 68239;
+constexpr std::size_t kOffExtraListLockPreAe = 0x10;
 constexpr std::uint8_t kExtraLock = 0x2A;
 constexpr std::size_t kOffExtraLockData = 0x10;
 constexpr std::uint64_t kRefGetLock = 20223;
@@ -1174,6 +1009,41 @@ constexpr std::size_t kOffHighActorCount = 0x40;
 constexpr std::size_t kOffControllerFlags = 0x218;
 constexpr std::uint32_t kControllerNoSim = 1u << 17;
 
+// Whether an NPC's body touches any collision: the walk the engine's own
+// hkpCharacterRigidBody::getSupportInfo (0xb7c0d0, "TtgetSupportInfo",
+// vtable 0x1976e30 slot 4) makes over its contacts, without its test of which
+// way they push -- a support test reads a body sunk into a chair as
+// unsupported while it touches the chair (Arktwend's tavern).
+//   bhkCharRigidBodyController (an NPC's; measured on Tarhiel): vtable
+//        0x19ee668 (ID 240580; 1.7.104 0x1a89bf0); its slot 13 (0xed4a10)
+//        reads the hkpCharacterRigidBody at +0x350
+//   hkpCharacterRigidBody +0x20: the hkpRigidBody, whose linked collidable
+//        is at +0x20 and its collision entries at collidable +0x70
+//        (0xbe6ed0 returns that address): data, then an int count
+//   each entry is 0x10 bytes, the agent entry first; its contact manager is
+//        at +8, type at +0x10 (0: a constraint contact manager), its
+//        constraint atom at +0x68, whose uint16 at +4 is the contact count
+//   the walk holds the world's lock as slot 13 does: the bhkCharacterRigidBody
+//        at +0x340, its slot 39 (+0x138), [that +0x430], its slot 40
+//        (+0x140), then [that +0x430] is the bhkWorld, read-locked by 0xe8a370
+//        (ID 77926, the BSReadWriteLock at +0xc598) and unlocked by 0xe8a390
+//        (ID 77927), the lock the engine holds for this same walk
+constexpr std::uint64_t kRigidBodyControllerVtable = 240580;
+constexpr std::uint64_t kWorldLockRead = 77926;
+constexpr std::uint64_t kWorldUnlockRead = 77927;
+constexpr std::size_t kOffRigidBodyControllerBody = 0x340;
+constexpr std::size_t kBodyWorldSlot = 39;
+constexpr std::size_t kWorldLinkSlot = 40;
+constexpr std::size_t kOffWorldLink = 0x430;
+constexpr std::size_t kOffRigidBodyControllerCharacter = 0x350;
+constexpr std::size_t kOffCharacterBody = 0x20;
+constexpr std::size_t kOffBodyCollisionEntries = 0x20 + 0x70;
+constexpr std::size_t kCollisionEntrySize = 0x10;
+constexpr std::size_t kOffAgentContactManager = 0x8;
+constexpr std::size_t kOffContactManagerType = 0x10;
+constexpr std::size_t kOffContactManagerAtom = 0x68;
+constexpr std::size_t kOffAtomContactCount = 0x4;
+
 // PlayerControlsData.moveInputVec: strafe then forward, -1..1. The input sink
 // (0x79a970) zeroes it, then hands `this+0x24` to each handler, and
 // MovementHandler writes x at +0 and y at +4 -- on 1.7.104 too.
@@ -1200,6 +1070,12 @@ constexpr std::size_t kOffEffectItemBase = 0x10;
 constexpr std::size_t kOffActiveEffectMagnitude = 0x78;
 constexpr std::size_t kOffActiveEffectFlags = 0x7C;
 constexpr std::uint32_t kActiveEffectInactive = 0x8000;
+// VR's slot 7 returns a BSLocklessSimpleList<ActiveEffect*>, which other threads
+// change: MagicTarget::HasMagicEffect (AE 0x5c2b80; VR 0x557380) walks it with
+// the visitor it calls at +0x56 (VR 0x5440a0), which holds each node while its
+// std::function runs and skips unlinked nodes. AE and SE walk the list inline.
+constexpr std::uint64_t kMagicTargetHasMagicEffect = 34517;
+constexpr std::size_t kVrHasMagicEffectVisitCall = 0x56;
 
 // The spell an active effect came from, at effect+0x40 (SKSE64's `item`). The
 // engine's own GetDisease reads it: the condition handler (0x32a830) calls
@@ -1213,5 +1089,65 @@ constexpr std::uint32_t kActiveEffectDispelled = 0x40000;
 // Game units per havok unit: what InAir's simulate scales the controller's
 // height by before comparing it with the fall start.
 constexpr float kHavokToGame = 69.99125f;
+
+// Custom skills, read on 1.6.1170.
+//   ShowHUDMessage(type, text, quest, word)            0x9201c0, id 51646:
+//        PlayerSkills::AdvanceSkill (id 41561) +0x35c calls it with type 20
+//        (HUDData kType_SkillIncreased) and the sSkillIncreased text.
+//   GetWeaponDamage(avOwner, weapon, r8, x3, f5, b6)   0x417630, id 26410:
+//        the weapon's skill is WEAP +0x190; the value is read by the direct
+//        call to id 27284 (0x43fd00, (avOwner, av)) at +0x153. Its owner is
+//        the actor's ActorValueOwner, actor +0xB8 (ActorField).
+//   The hit's armor experience, id 38627 (0x6ba870), player target only:
+//        biped = [player vtable 0x3f0](0); id 15695 (0x216070) and id 15696
+//        (0x216120) of it give the skipped entry and the body entry; 42
+//        entries of 0x78 from biped +0x10, item first; an ARMO with weight
+//        class (+0x1BC) not 2 and rating (+0x200) above 0 counts 2 in the
+//        body entry, else 1, by skill (id 17797: 11 Heavy, 12 Light). Then
+//        id 68276 (0xcca350) on id 14774's generator, mod 6: below the light
+//        count Light, below the total Heavy, else nothing; a total of 0 skips
+//        the roll. The points are the frame's `movss xmm2,[rsp+disp32]`
+//        before AdvanceSkill.
+// See: docs/commentary/tes_runtime_custom_skills.md#engine-facts-161170
+constexpr std::uint64_t kShowHudMessage = 51646;
+constexpr std::uint32_t kHudSkillIncreased = 20;
+// VR's AdvanceSkill passes 23 (0x70d370 on VR).
+constexpr std::uint32_t kVrHudSkillIncreased = 23;
+constexpr std::uint64_t kWeaponDamage = 26410;
+constexpr std::uint64_t kWeaponSkillValue = 27284;
+constexpr std::size_t kWeaponDamageScan = 0x300;
+constexpr std::size_t kOffActorValueOwner = 0xB8;
+constexpr std::size_t kOffWeaponSkill = 0x190;
+constexpr std::uint8_t kFormTypeWeapon = 0x29;
+constexpr std::uint64_t kHitArmorXp = 38627;
+constexpr std::size_t kHitArmorScan = 0x560;
+// SE and VR keep the roll in a helper (SE 0x623fc0, VR 0x62cd70) that answers 12 Light, 11 Heavy or -1; the
+// hit's experience (SE 0x628c20, VR 0x631af0) calls it at +0x351, then hands AdvanceSkill
+// `movss xmm2,[rsp+0x94]`.
+constexpr std::size_t kHitArmorRollCallPreAe = 0x351;
+constexpr std::size_t kArmorRollScanPreAe = 0x80;
+constexpr std::uint64_t kBipedSkipEntry = 15695;
+constexpr std::uint64_t kBipedBodyEntry = 15696;
+constexpr std::uint64_t kArmorSkill = 17797;
+constexpr std::uint64_t kRandomInt = 68276;
+constexpr std::uint64_t kRandomSource = 14774;
+constexpr std::size_t kOffBipedFirst = 0x10;
+constexpr std::size_t kBipedStride = 0x78;
+constexpr int kBipedEntries = 42;
+constexpr std::size_t kOffArmorSlots = 0x1B8;
+constexpr std::size_t kOffArmorWeight = 0x1BC;
+constexpr std::size_t kOffArmorRating = 0x200;
+constexpr std::uint32_t kArmorClothing = 2;
+constexpr int kAvHeavyArmor = 11;
+constexpr int kAvLightArmor = 12;
+constexpr int kArmorRollSides = 6;
+
+// TESFaction::SetPlayerEnemy (0x3ada80 on 1.6.1170): the faction-wide flag that makes every member treat the
+// player as an Enemy. The alarm reaction (0x71ab20) calls it three times; the last (+0x4FE on AE, +0x50E on SE,
+// +0x4FA on VR) is on the reacting actor's crime faction when its target is NOT the player -- no crime, no gold.
+constexpr std::uint64_t kSetPlayerEnemy = 24505;
+constexpr std::uint64_t kAlarmReaction = 40076;
+constexpr std::size_t kAlarmScan = 0x600;
+constexpr int kAlarmPlayerEnemyCalls = 3;
 
 }  // namespace tesruntime::mw::ids

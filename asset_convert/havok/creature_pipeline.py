@@ -31,20 +31,33 @@ import re
 import shutil
 
 from asset_convert.havok.creature_sounds import sound_data_by_folder
-from asset_convert.havok.mount import add_saddle_node
+from asset_convert.havok.hkx_skeleton import add_skeleton_node
+from asset_convert.havok.mount import SADDLE_BONE
+from asset_convert.havok.weapon_node_falloutnv import HAND_BONE, WEAPON_BONE, embedded_gun_nodes
 from asset_convert.havok.creature_split_morrowind import (source_dirs,
                                                           split_creatures)
+from asset_convert.havok.behavior_patch import reset_patches
+from asset_convert.havok.gun_patch_falloutnv import build_gun_graphs
+from asset_convert.havok.gun_patch_falloutnv import vanilla_targets as gun_targets
 from asset_convert.havok.npc_anim_morrowind import convert_npc_anims
 from asset_convert.havok.npc_graph_morrowind import (build_npc_graphs,
                                                      remove_npc_graphs)
+from asset_convert.havok.npc_graph_morrowind import vanilla_targets as npc_targets
 from asset_convert.paths import EXPORT
+from asset_convert.sources import output_files, source_files
+from asset_convert.sources.source_files import largest_first
+from asset_convert.sources.hybrid_assets import read_creatures
+from asset_convert.sources.source_view import GENERATED
+from core.plugin_masters import export_root
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 
-from core.worker_budget import worker_count
-from output_layout import assets_for
+from core.worker_budget import memory_batches, worker_count
+from output_layout import asset_root, assets_for
 
 _WORKERS = worker_count()
+#: A creature worker's private (commit) MB at 29 workers, measured: 145-175 across Tribunal, Nehrim, FNV, Morrowind.
+CREATURE_WORKER_MB = 170
 
 # Not real creatures: 'boxtest' is a Bethesda test asset; 'endgame' is the
 # KFM-driven Mehrunes Dagon avatar cinematic (morph-controller NIFs PyFFI
@@ -107,7 +120,7 @@ def _convert_parts(creature_dir, proj_dir, parts_dir, tex_fallback,
     from asset_convert.nif.nif_converter import convert_nif
     from asset_convert.havok.creature_mesh import source_attachment_node
 
-    for fn in sorted(os.listdir(creature_dir)):
+    for fn in source_files.listdir(creature_dir):
         if not fn.lower().endswith('.nif'):
             continue
         src = os.path.join(creature_dir, fn)
@@ -133,7 +146,7 @@ def _convert_creature(creature_dir: str, name: str, out_meshes_dir: str,
                       sound_slots: dict = None,
                       sound_chances: dict = None,
                       attr_speed: int = 0,
-                      namespace: str = '') -> dict:
+                      namespace: str = '', gun_node: str = None) -> dict:
     """Full conversion of one creature folder. Returns its manifest
     (with added 'skeleton_nif'/'bodies' keys) or raises.
 
@@ -154,7 +167,7 @@ def _convert_creature(creature_dir: str, name: str, out_meshes_dir: str,
                                          fps=fps, sound_slots=sound_slots,
                                          sound_chances=sound_chances,
                                          attr_speed=attr_speed,
-                                         namespace=namespace)
+                                         namespace=namespace, gun_node=gun_node)
     proj_dir = os.path.join(out_meshes_dir, manifest['dir'])
     tex_fallback = master_texture_roots(creature_dir)
 
@@ -173,7 +186,7 @@ def _convert_creature(creature_dir: str, name: str, out_meshes_dir: str,
     # merge re-applies the bit to the shapes hanging off them.
     src_skel = next(
         (os.path.join(creature_dir, f)
-         for f in sorted(os.listdir(creature_dir))
+         for f in source_files.listdir(creature_dir)
          if f.lower().startswith('skeleton')
          and f.lower().endswith('.nif')), None)
     hidden_nodes = (source_hidden_attachment_nodes(src_skel)
@@ -455,21 +468,14 @@ def manifests_under(meshes_dir: str) -> dict:
 
     Keyed on the project file name, which carries the plugin namespace, so
     two plugins' manifests can never collide (hkx_behavior.project_layout).
+    A manifest only the plugin's archives hold counts (`output_files`).
     """
     out = {}
     root = os.path.join(meshes_dir, 'actors', current_namespace())
-    if not os.path.isdir(root):
-        return out
-    for ns in sorted(os.listdir(root)):
-        ns_dir = os.path.join(root, ns)
-        if not os.path.isdir(ns_dir):
-            continue
-        for d in sorted(os.listdir(ns_dir)):
-            mp = os.path.join(ns_dir, d, 'project_manifest.json')
-            if not os.path.exists(mp):
-                continue
-            with open(mp, encoding='utf-8') as f:
-                m = json.load(f)
+    found = output_files.files_under(root, '\\project_manifest.json')
+    for rel in sorted(found):
+        if rel.count('\\') == 2:
+            m = json.loads(output_files.read_source(found[rel]).decode('utf-8'))
             out[m['project_txt'].lower()] = m
     return out
 
@@ -483,13 +489,12 @@ def convert_guns(export_dir: str, out_meshes_dir: str, workers: int = None,
     """
     from asset_convert import paths
     from asset_convert.havok.gun_anim_falloutnv import convert_gun_clips
-    from asset_convert.havok.gun_patch_falloutnv import build_gun_graphs
 
     manifest = convert_gun_clips(export_dir, out_meshes_dir, workers=workers,
                                  log=log)
     if not manifest:
         return {}
-    work = os.path.join(str(paths.EXPORT), 'skyrim_assets', 'humanoid_graph')
+    work = os.path.join(str(paths.EXPORT), 'humanoid_graph')
     return build_gun_graphs(manifest, out_meshes_dir, work, log)
 
 
@@ -501,19 +506,38 @@ def humanoid_appends(export_dir: str, out_meshes_dir: str, workers: int = None,
                      log=print) -> dict:
     """The fragment appends of what a plugin adds to the humanoid project.
 
-    FO3/FNV guns, else (with `NPC_ANIMS`) the animation files a Morrowind
-    plugin's NPCs name; {} for a plugin with neither.
-    See: docs/commentary/asset_convert_animation.md#morrowind-npc-animation-files
+    FO3/FNV guns, else a Morrowind plugin's thrown weapons, else (with
+    `NPC_ANIMS`) the animation files its NPCs name; {} for none of them.
+    The plugin's behavior patches are rewritten from scratch. thrown_morrowind
+    is imported here: it reaches gun_anim_falloutnv, which imports this module.
+    See: docs/commentary/tes_runtime_guns.md#morrowind-thrown
     """
+    from asset_convert.havok.thrown_morrowind import convert_thrown_clips
+
+    reset_patches(out_meshes_dir, gun_targets() + npc_targets())
     guns = convert_guns(export_dir, out_meshes_dir, workers, log)
     if guns:
         return guns
+    work = os.path.join(str(EXPORT), 'humanoid_graph')
+    thrown = convert_thrown_clips(export_dir, out_meshes_dir, os.path.join(work, 'thrown_rig'), log)
+    if thrown:
+        return build_gun_graphs(thrown, out_meshes_dir, work, log)
     if not NPC_ANIMS:
         remove_npc_graphs(out_meshes_dir, log)
         return {}
-    work = os.path.join(str(EXPORT), 'skyrim_assets', 'humanoid_graph_tes3')
+    work = os.path.join(str(EXPORT), 'humanoid_graph_tes3')
     manifest = convert_npc_anims(export_dir, out_meshes_dir, work, workers, log)
     return build_npc_graphs(manifest, out_meshes_dir, work, log)
+
+
+def _folder_files(meshes_root: str) -> list:
+    """[(folder, {lowercase file names})] for every folder holding a file under `meshes_root`, real or archived."""
+    folders = {}
+    for rel in source_files.files_under(meshes_root):
+        rel_dir, _, fname = rel.rpartition('\\')
+        cdir = os.path.join(meshes_root, *rel_dir.split('\\')) if rel_dir else meshes_root
+        folders.setdefault(rel_dir.lower(), [cdir, set()])[1].add(fname.lower())
+    return [tuple(entry) for entry in folders.values()]
 
 
 def _creature_folders(export_dir: str, meshes_root: str, names, log) -> list:
@@ -529,8 +553,7 @@ def _creature_folders(export_dir: str, meshes_root: str, names, log) -> list:
     sources = source_dirs(export_dir) - referenced
     wanted = {n.lower() for n in names} if names else None
     candidates = []
-    for cdir, _subdirs, files in os.walk(meshes_root):
-        lower = {f.lower() for f in files}
+    for cdir, lower in _folder_files(meshes_root):
         if 'skeleton.nif' not in lower:
             continue
         name = os.path.basename(cdir)
@@ -547,6 +570,21 @@ def _creature_folders(export_dir: str, meshes_root: str, names, log) -> list:
             continue
         candidates.append((cdir, name, rel in referenced))
     return candidates
+
+
+def _borrowed_creatures(export_dir: str, names) -> list:
+    """(folder, leaf name, True) for each Morroblivion creature folder a hybrid export converts, in its owner's tree.
+
+    See: docs/commentary/tes4_export_morrowind.md#hybrid-creatures
+    """
+    wanted = {n.lower() for n in names} if names else None
+    root, out = export_root(export_dir), []
+    for rel, owner in sorted(read_creatures(export_dir).items()):
+        cdir = os.path.join(str(asset_root(root, owner)), 'meshes', rel)
+        name = os.path.basename(rel)
+        if source_files.is_dir(cdir) and (wanted is None or name.lower() in wanted):
+            out.append((cdir, name, True))
+    return out
 
 
 def _pick_creature_dirs(candidates, log) -> list:
@@ -572,20 +610,19 @@ def _pick_creature_dirs(candidates, log) -> list:
     return dirs
 
 
-def _seat_saddle(out_meshes_dir: str, manifest: dict) -> None:
-    """Give a mount's converted skeleton.nif the SaddleBone its skeleton.hkx carries.
+def _seat_nodes(out_meshes_dir: str, manifest: dict) -> None:
+    """Give a converted skeleton.nif the bones its skeleton.hkx adds: a mount's SaddleBone, an embedded gun's WEAPON.
 
     A failure is recorded in the manifest's nif_failures.
     See: docs/commentary/asset_convert_creature.md#rideable-mounts
     """
-    saddle = manifest.get('saddle_bone')
-    if not saddle:
-        return
     skeleton = os.path.join(out_meshes_dir, manifest['dir'], 'character assets',
                             'skeleton.nif')
-    if not add_saddle_node(skeleton, saddle):
-        manifest['nif_failures'].append(
-            ('skeleton.nif', f"no {saddle['parent']} node for SaddleBone"))
+    for key, name, renames in (('saddle_bone', SADDLE_BONE, None),
+                               ('weapon_bone', WEAPON_BONE, {WEAPON_BONE: HAND_BONE})):
+        entry = manifest.get(key)
+        if entry and not add_skeleton_node(skeleton, name, entry, renames):
+            manifest['nif_failures'].append(('skeleton.nif', f"no {entry['parent']} node for {name}"))
 
 
 def _convert_pool(dirs, export_dir, out_meshes_dir, workers, namespace,
@@ -603,30 +640,39 @@ def _convert_pool(dirs, export_dir, out_meshes_dir, workers, namespace,
     sound_chances = {f: {t: c for t, (_e, c) in s.items()}
                      for f, s in sound_data.items()}
     speed_attrs = _speed_attr_by_folder(export_dir)
-    projects, errors = {}, {}
-    with ProcessPoolExecutor(max_workers=workers or _WORKERS) as pool:
-        futs = {pool.submit(_convert_creature, cdir, name, out_meshes_dir,
-                            part_sets.get(name.lower()), 30.0,
-                            sound_slots.get(name.lower()),
-                            sound_chances.get(name.lower()),
-                            speed_attrs.get(name.lower(), 0),
-                            namespace):
-                name for cdir, name in dirs}
-        for fut in as_completed(futs):
-            name = futs[fut]
-            try:
-                manifest = fut.result()
-            except Exception as e:
-                errors[name] = f'{type(e).__name__}: {e}'
-                log(f'  [FAIL] {name}: {errors[name]}')
-                continue
-            projects[name] = manifest
-            _seat_saddle(out_meshes_dir, manifest)
-            n_fail = len(manifest['failures']) + len(manifest['nif_failures'])
-            log(f'  [ok] {name}: {len(manifest["clips"])} clips, '
-                f'{len(manifest["bodies"])} body nifs'
-                + (f', {n_fail} failures' if n_fail else ''))
+    gun_nodes = embedded_gun_nodes(export_dir)
+    projects, errors, done = {}, {}, 0
+    ordered = largest_first(dirs, key=lambda d: source_files.tree_size(d[0]))
+    for size, batch in memory_batches(ordered, workers or _WORKERS, CREATURE_WORKER_MB):
+        with ProcessPoolExecutor(max_workers=size) as pool:
+            futs = {pool.submit(_convert_creature, cdir, name, out_meshes_dir,
+                                part_sets.get(name.lower()), 30.0,
+                                sound_slots.get(name.lower()),
+                                sound_chances.get(name.lower()),
+                                speed_attrs.get(name.lower(), 0),
+                                namespace, gun_nodes.get(name.lower())):
+                    name for cdir, name in batch}
+            for fut in as_completed(futs):
+                done += 1
+                _record_creature(futs[fut], fut, (projects, errors), out_meshes_dir,
+                                 lambda msg, d=done: log(f'  {d}/{len(dirs)} {msg}'))
     return projects, errors
+
+
+def _record_creature(name, fut, results, out_meshes_dir, log) -> None:
+    """File one creature's manifest or error in `results` (projects, errors) and log it."""
+    projects, errors = results
+    try:
+        manifest = fut.result()
+    except Exception as e:
+        errors[name] = f'{type(e).__name__}: {e}'
+        log(f'[FAIL] {name}: {errors[name]}')
+        return
+    projects[name] = manifest
+    _seat_nodes(out_meshes_dir, manifest)
+    n_fail = len(manifest['failures']) + len(manifest['nif_failures'])
+    log(f'[ok] {name}: {len(manifest["clips"])} clips, {len(manifest["bodies"])} body nifs'
+        + (f', {n_fail} failures' if n_fail else ''))
 
 
 def _project_summary(all_manifests) -> dict:
@@ -652,6 +698,8 @@ def _project_summary(all_manifests) -> dict:
         'death_pile': m.get('death_pile'),
         'has_cast': m.get('has_cast', False),
         'has_block': m.get('has_block', False),
+        'has_bow': m.get('has_bow', False),
+        'has_gun': m.get('has_gun', False),
         'clips': [c['name'] for c in m.get('clips', [])],
         'bones': m.get('bones', []),
         'ragdoll_bones': m.get('ragdoll_bones', []),
@@ -687,6 +735,18 @@ def _remove_stale_fragment(plugin_out: str, log=print) -> None:
         log('  Removed stale pre-split creature fragment')
 
 
+#: The `--only` name that rebuilds the plugin's guns (clips and humanoid graph) and no creature.
+GUNS_SCOPE = 'guns'
+
+
+def _scope(names) -> tuple:
+    """(creature folders to convert, None for all; whether the guns rebuild) from an `--only` list."""
+    if not names:
+        return None, True
+    rest = [n for n in names if n.lower() != GUNS_SCOPE]
+    return rest, len(rest) < len(names)
+
+
 def convert_creatures(export_dir: str, out_meshes_dir: str,
                       names: list = None, workers: int = None,
                       log=print) -> dict:
@@ -694,21 +754,24 @@ def convert_creatures(export_dir: str, out_meshes_dir: str,
 
     Writes the projects, meshes, the animation cache fragment (from ALL
     projects on disk, so a subset run keeps the rest registered, and the
-    gun appends it already holds, which only a full run rebuilds) and
-    <export_dir>/creature_projects.json. Morrowind creatures are split first,
+    gun appends it already holds, which only a full run or `GUNS_SCOPE`
+    rebuilds) and <export_dir>/creature_projects.json. Morrowind creatures are split first,
     which creates the tree for a plugin that ships no meshes.
     See: docs/reference/tes_runtime_fragments.md#the-runtime-composer
     """
     from asset_convert.havok.animation_data import write_fragment
     from tes5_import.base.artifact_schema import write_artifact
 
+    names, guns = _scope(names)
     meshes_root = str(assets_for(export_dir) / 'meshes')
-    split_creatures(export_dir, meshes_root, log, workers, names=names)
-    if not os.path.isdir(meshes_root):
+    if names != []:
+        split_creatures(export_dir, meshes_root, assets_for(export_dir) / GENERATED / 'meshes', log, workers, names=names)
+        source_files.forget()
+    if not source_files.is_dir(meshes_root):
         log(f'  No meshes folder at {meshes_root}')
         return {'projects': {}, 'errors': {}}
-    dirs = _pick_creature_dirs(
-        _creature_folders(export_dir, meshes_root, names, log), log)
+    dirs = _pick_creature_dirs(_creature_folders(export_dir, meshes_root, names, log)
+                               + _borrowed_creatures(export_dir, names), log) if names != [] else []
     namespace = _namespace_for(out_meshes_dir)
     _remove_unnamespaced_projects(out_meshes_dir, log)
     log(f'  Converting {len(dirs)} creatures '
@@ -721,14 +784,14 @@ def convert_creatures(export_dir: str, out_meshes_dir: str,
         if m.get('namespace') == namespace:
             all_manifests.setdefault(m['name'], m)
     plugin_out = os.path.dirname(os.path.normpath(out_meshes_dir))
-    appends = (_kept_appends(plugin_out) if names
-               else humanoid_appends(export_dir, out_meshes_dir, workers, log))
+    appends = (humanoid_appends(export_dir, out_meshes_dir, workers, log) if guns
+               else _kept_appends(plugin_out))
     if all_manifests or appends:
         path = write_fragment(list(all_manifests.values()), out_meshes_dir,
                               os.path.basename(plugin_out), appends, plugin_out)
         log(f'  Registered {len(all_manifests)} projects in '
             f'{os.path.relpath(path, plugin_out)}')
-    elif not names:
+    elif names is None:
         _remove_stale_fragment(plugin_out, log)
     write_artifact(os.path.join(export_dir, 'creature_projects.json'),
                    os.path.basename(os.path.normpath(export_dir)),

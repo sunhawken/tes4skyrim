@@ -3,7 +3,7 @@
 **Code:** `tes_runtime/morrowind/`, `external/openmw/`, `tools/generators/vendor_openmw.py`
 
 MorrowindRuntime: its own source folder and its own DLL, beside the other
-runtimes under `tes_runtime/`, shipping in the same `TESRuntime.zip`. Journal
+runtimes under `tes_runtime/`, shipping in the same `TESRuntime` mod. Journal
 stage text, which used to live here, works on every quest and moved to
 TESRuntime: [tes_runtime_journal.md](tes_runtime_journal.md#journal-stage-text).
 
@@ -392,7 +392,7 @@ texture goes where, at what size — and never the art.
 
 That includes the built movie: it embeds the composed art, so it is never
 committed either. `tools/release/package_runtime_dll.py` composes it from the
-player's own install when `TESRuntime.zip` is packaged and writes it straight
+player's own install when the `TESRuntime` mod is packaged and writes it straight
 into the archive (no install, no menu); the generator's default output folder,
 `tes_runtime/morrowind/interface/`, is git-ignored.
 `tests/test_morrowind_menu_art.py` checks git tracks nothing there, because a
@@ -549,6 +549,23 @@ passed over. The check once read the actor index alone, so a folder without one
 as loaded. Its staged placements each then cost a failing `GetFormFromFile`,
 which the engine reports to the Papyrus log. A folder that names no record of
 its own still counts as loaded, since nothing can rule it out.
+
+### <a id="a-plugin-not-loaded-is-asked-silently"></a>A plugin that is not loaded is asked about silently
+
+**Code:** `PluginLoaded` and `FormFromFile` in `tes_runtime/common/engine.cpp`.
+
+Each per-site guard above covered one caller; the rest kept asking
+`Game.GetFormFromFile` about plugins that are not loaded. A Fallout 3 test game
+logged `File "FalloutNV.esm" does not exist or is not currently loaded.` 601
+times within one second of every load (Morrowind.esm 49, Oblivion.esm 25,
+TR_Mainland.esm 22, and more), all with an empty stack: native callers.
+
+The native itself (1.6.1170 `0xa0c7e0`) asks two engine functions first and
+writes that error only when one of them says no: `TESDataHandler::LookupModByName`
+(id 13731) on the handler singleton (id 400269), then `TESFile::IsLoaded`
+(id 13964, `compileIndex != 0xFF`). The shared `FormFromFile` now asks the same
+two first, remembering the answer per file name, so a missing plugin costs no
+log line. The Morrowind part's own wrapper calls the shared one.
 
 ### The actor index, and why import writes it
 
@@ -1074,8 +1091,8 @@ extended by another.
 
 ## <a id="the-conversation"></a>The window's behaviour lives in C++
 
-**Code:** `plugin/menu.cpp`, `plugin/conversation.cpp`,
-`tools/generators/gen_morrowind_menu_swf.py` (writes `plugin/menu_layout.h`)
+**Code:** `plugin/menu.cpp`, `legacy/conversation.cpp`,
+`tools/generators/gen_morrowind_menu_swf.py` (writes `legacy/menu_layout.h`)
 
 The movie carries **no ActionScript**. The generator writes every hit rect, the
 path of every field and sprite, the ini colors and the font's advances into
@@ -1085,7 +1102,7 @@ that possible, each read off the GOG build's `IMenu` vtable (`0x18a4e90`):
 
 | Fact | Evidence |
 |---|---|
-| `GFxMovieView` slots are INDICES: SetVariable `0x10`, GetVariable `0x11`, Invoke `0x16`, Advance `0x25`, Render `0x26`, HandleEvent `0x2d` | base `IMenu::NextFrame` writes `CurrentTime` through `[vt+0x80]` and advances through `[vt+0x128]`; base `ProcessMessage` forwards through `[vt+0x168]` |
+| `GFxMovieView` slots are INDICES: SetVariable `0x10`, GetVariable `0x11`, Invoke `0x17` (the argument-array overload; MSVC lays overloads out in reverse, so `0x16` is `fmt, ...`), Advance `0x25`, Render `0x26`, HandleEvent `0x2d` | base `IMenu::NextFrame` writes `CurrentTime` through `[vt+0x80]` and advances through `[vt+0x128]`; base `ProcessMessage` forwards through `[vt+0x168]` |
 | `ProcessMessage` must forward type **6** (`BSUIScaleformData`, event at `+0x10`) to `HandleEvent` | base returns 0 after forwarding, 2 otherwise |
 | `NextFrame(this, float dt, u32)` must call `Advance` | a menu that skips it never processes the events it was handed |
 | The wheel arrives as user events `Zoom In` / `Zoom Out` (type **7**, name at `+0x18`); `Cancel` is Tab/Escape | logged in game |
@@ -1129,6 +1146,13 @@ The lifecycle therefore comes from the two UIMessages the engine delivers to
 slot 4 — `kMessage_Open` (**1**) and `kMessage_Close` (**3**) — guarded by one
 `g_open` bool so each fires once. `MenuCreator` only CONSTRUCTS (the manager
 skips it whenever it still holds an instance), and slot 0 does nothing at all.
+
+**A force-hide (`kMessage_ForceHide`, 4) is a close too.** The engine and the
+test tools' `close` post it, and the menu leaves the stack without a 3. Before
+2026-11-29 only 3 closed the window, so after a force-hide the character sheet
+still read itself as open: its `Tick` returned early, and the custom skills'
+tick, the attribute globals and the level-up check all stopped until the next
+real open and close (measured: a Guns faction write sat unadopted at 100).
 
 Measured on the frozen process through the bridge: the menu was on the render
 stack at depth 1 with `flags=00000455` and its movie still advancing, which is
@@ -1385,7 +1409,8 @@ id 23933). A hook on `Quest.SetObjectiveDisplayed` (id 56682) recorded zero
 hits while that command changed the state. States, from the console
 handlers: 0 dormant, 1 displayed, 2/3 completed (3 = was displayed),
 4/5 failed. The previous step is COMPLETED, never hidden: a Morrowind journal
-is a running log the player reads back.
+is a running log the player reads back
+([objective-completion](#objective-completion)).
 
 **3. Stage and objective wait for the start to FINISH.** Both are filed under
 the quest's current instance (`TESQuest+0x50`), and so is the stage's log
@@ -1871,7 +1896,7 @@ Persisted in the cosave as the `N` record; guarded by
 
 ### <a id="messagebox-buttons"></a>`MessageBox` buttons and `GetButtonPressed`
 
-**Code:** `plugin/game_calls_message.cpp`, `plugin/script_ops_world.cpp:OpGetButtonPressed`
+**Code:** `tes_runtime/legacy/game_calls_message.cpp`, `plugin/script_ops_world.cpp:OpGetButtonPressed`
 
 `MessageBox` is a compiler BUILTIN (`opMessageBox`, `segment3(0, buttons)`),
 so it never appears in `extensions0.cpp` and the opcode audit cannot see it.
@@ -1943,7 +1968,7 @@ A and D move side to side".
 
 #### <a id="book-text-defines"></a>Book text fills in `%PCName`
 
-**Code:** `plugin/game_calls_message.cpp:OpenBookHook`
+**Code:** `tes_runtime/legacy/game_calls_message.cpp:OpenBookHook`
 
 10 Morrowind.esm books carry `%PCName`, `%PCRace` or `%PCClass` (33 tokens):
 the chargen papers, Caius's directions, the decoded package, the Nerevarine
@@ -2035,6 +2060,20 @@ of their converted GLOB each tick, beside `SyncClock`, which is why `GLOB.txt`
 now carries `name=type,value,plugin|formid`. Only globals a script READS as an
 input belong in `kMirrored`; a write-back would fight the object scripts, which
 own every other global's value.
+
+**A mirrored `CharGenState` of 1 also starts the start scripts.** TES3's New
+Game is both at once: OpenMW's `StateManager::newGame` runs
+`GlobalScripts::addStartup()` and then `World::startNewGame`, which writes 1,
+so a start script's first tick always sees 1. Under Skyrim the start scripts
+start when the new game reverts the state, long before the selector writes
+the global. Morrowind and Arktwend never noticed: their `Main` polls the
+global. Myar Aranath's `CharGen` IS the start script (`SSCR CharGen`, its `Main`
+all commented out), so its first tick saw 0, ran its last branch (every menu
+enabled, `RaceCheck`, `CharGenState` -1) and stopped itself, and the opening
+never began. `SyncMirror` now calls `StartStartupScripts()` when it carries a 1
+across, which starts only what is not running: `CharGen` again, now seeing 1
+(measured 2026-12-15: moved to "Fort Teras, Vault", state 2 then 3). What the
+early pass did is all redone by the real one's last branch.
 
 🛑 An earlier design had the runtime read the CHOICE from TESGameSelect.esp on
 `kMessage_NewGame` and set `CharGenState` itself. Two reasons it could not
@@ -2406,9 +2445,13 @@ on the stack and a mesh path where an object should be.
 🛑 **`papyrus_native_locate.py` finds a native by NAME, and names repeat across
 scripts** (`Clear`, `ForceActive`, `IsRunning`). It now prints the script each
 registration site names, and `stable_id_check.py --identity` checks every
-`Native<>("Script.Function", id)` against it: replaying the two ids above
-reports `Weather` and `LocationAlias` as the real owners, and the current
-source reports 0.
+`Native<>("Script.Function", id)` in every runtime source against the one
+callback that registration hands the VM (`pre_ae_map.registration`).
+
+🛑 **A neighbor's callback is not this native's.** The check once accepted any
+code address loaded near the name, so `kActorHasLos` (54697) passed while it
+was `Actor.HasFamilyRelationship`, registered just before HasLOS: `GetLOS`
+asked whether two actors were related. HasLOS is 54698 (1.6.1170 `0x9e8af0`).
 
 The quest is started by `StartQuest`, the same call the journal uses.
 
@@ -3000,6 +3043,18 @@ read out of that run's log:
   natives were called thirty times a second per script, 90,760 log lines in
   eight minutes, and the player saw the tavern's NPCs pop in slowly. That the
   native calls caused the slow loading is inferred from the timing, not proven.
+- **The requested state is forgotten once the engine call runs**
+  (`game_calls.cpp` `ForgetAskedEnabled`). `SetEnabled` notes the state asked
+  for, so `GetDisabled` answers it on the same frame, before the posted native
+  runs. That note used to be dropped only when someone next asked about the
+  reference. A reference that disables itself once is never asked about again,
+  so its note outlived a save load: Azura's ring (`ringAzuraScript`: `if (
+  CellChanged == 1 ) Disable`) was hidden on the first entry into "Dagoth Ur,
+  Facility Cavern". After a reload in the same session, the next `Disable` read
+  "already disabled" and was skipped. Measured on the headless instance: the
+  engine's `GetDisabled` stayed 0 for 20 s while the angle spun 1904° → 21735°,
+  and a fresh first entry read 1. The engine's flag is the answer from the
+  moment the native has run.
 
 Two things the sweep must carry that a click already had:
 
@@ -3095,6 +3150,91 @@ still a new page.
 masters' included, into the plugin being imported. Two TES3 plugins sharing a
 master would each mint that master's quests.
 
+### <a id="objective-completion"></a>A newer page completes every earlier objective; nothing in the data says otherwise
+
+**Code:** `game_calls.cpp` (`ShowObjective`), `session.cpp` (`JournalPages`).
+
+TES3 has no objectives. Ours are curated imperatives of each page, and when a
+page arrives the runtime COMPLETES every other objective of that journal still
+displayed. The states are read off the quest's own objectives, so a loaded save
+completes the same ones. The old runtime remembered the shown objective in
+memory only, so after a load it completed nothing and two objectives stayed
+displayed.
+
+This ticks some errands nobody did: `A1_10_MehraMilo` 30 ("Find a copy of
+'Progress of Truth'") is ticked when her `watched by Ordinators` topic writes
+40. Completing is kept because no generic signal in the data says an objective
+is NOT done. Two attempts were measured and dropped (one-off census:
+`temp/journal_readers/writer_proof.py`, `pending_census.py`; MW+Tribunal+
+Bloodmoon, 2,599 adjacent page transitions):
+
+- **Hide unless the step proves the page.** The step that writes page `m`
+  proves page `k` when the filter, asked again with the journal assumed below
+  `k`, would not have picked the same line. Only 13.9% of transitions are
+  proven by every writer (3.8% by some, 60.4% by none, 21.9% of pages have no
+  writer; scripts write 49 of 3,351 pages). Hiding the rest took done
+  objectives off the list: Mehra 10 ("meet her in the back") is done, but
+  the line after it checks her script variable `travelDone`, not the journal.
+  A proven page is completed anyway, so a proof changes nothing.
+- **Keep `k` open while its own next step is ahead.** That means a dialogue
+  writer of a later page, gated so it cannot fire below `k`, able to fire at
+  `k` and now, by another speaker in another topic than the step that wrote
+  `m`. This matched 39 transitions, and many were wrong: an alternative branch
+  ("Pay 5 gold" / "Pay 5000 gold", victory / defeat in `IL_Courtesy`), or a
+  done errand ("Recruit or kill Movis Darys" followed by "Tell Eno Hlaalu that
+  Movis Darys will join"). The order of authored steps does not tell done
+  from not done.
+
+Cross-journal steps prove even less: Mehra Milo's topics are gated only on
+`A1_V_VivecInformants >= 1`, which holds after the first of four informants.
+
+### <a id="quest-markers"></a>Quest markers point at the NPC whose line a page opens up and that moves the journal on
+
+**Code:** `tools/release/build_quest_markers.py`; GUI: Shared mods, optional extra "Quest markers".
+
+An optional shared mod, `output/Quest Markers/`, with one `Quest Markers.esp` that masters every converted
+plugin with TES3 dialogue (and their masters). A journal page's objective gets a target on each NPC with an INFO
+that
+- has an `Actor`;
+- has a journal condition on that journal that holds at the page and fails at the page before
+  (or at 0 for the first page), so the page opens the line up;
+- has a result script that writes a later page of the same journal (comments skipped).
+
+Every part is authored data, and the target is the NPC who takes the quest on. Measured over the
+whole build (MW, Tribunal, Bloodmoon, Arktwend, Sky_Main, TR, the Morroblivion patch): 3,450 of
+13,151 pages get a marker, 2,991 of them on one NPC. Two rules were measured and dropped:
+- **Any line the page opens up** marked 9,154 pages, up to 6+ NPCs each. These were mostly
+  reminders: "Speak with Sul-Matuul" pointed at Caius and Huleeya.
+- **Cross-journal steps** were not used, for the reason in
+  [objective-completion](#objective-completion).
+
+Pages that no step is gated on get no marker. That covers every Mehra Milo page: her lines are
+gated on `A1_V_VivecInformants` or on her script variable `travelDone`.
+
+**Layout.** The plugin overrides each marked journal QUST, copied from the last plugin that loads the
+journal's owner and writes it, as vanilla lays it out:
+- per objective, a `QSTA` (alias index, then 0) right after its `NNAM`;
+- `ANAM` set to the alias count;
+- one forced-reference alias per NPC: `ALST ALID FNAM ALFR VTCK(0) ALED`, vanilla's commonest
+  order (2,113 of Skyrim.esm's forced aliases).
+
+`FNAM` is Optional (0x2), so a reference that cannot fill never stops the journal quest starting.
+The reference is the one the runtime already commands by id (`refs_formid.txt`). Converted NPC
+references are persistent (flag 0x400), so the marker finds them in unloaded cells.
+
+A journal's markers are read over every plugin that loads its owner, so an expansion's lines count
+toward its master's journals. Being one shared plugin, it needs every plugin it masters installed, so it covers only the plugins
+ticked in its Plugins dialog (`--plugins`): Morrowind, Tribunal, Bloodmoon, Tamriel_Data, TR_Mainland
+and Sky_Main mark 1,312 quests with 7 masters, against 1,343 and 12 for every plugin in the output
+(Arktwend and the Morroblivion patch add Dragonborn, Oblivion.esm and Morrowind_ob.esm). The patch
+belongs to Morroblivion mode only: it carries Tribunal's journals under its own name, so building it
+beside the vanilla masters took all 59 of Tribunal's journals away from Tribunal. The GUI reads
+it as out of date when its built masters are not the ticked plugins, or when any plugin it reads, or its staged
+dialogue, is newer than the built mod.
+
+Aliases fill when a quest starts. A quest already running in a save before the mod was installed
+starts with no aliases, so its markers appear only once the quest restarts.
+
 ### <a id="quest-names"></a>A journal with no QSTN takes its name from UESP
 
 **Code:** `quest_morrowind.py:quest_name`, `tools/generators/gen_morrowind_quest_names.py`
@@ -3125,6 +3265,28 @@ it kept its German journal ids and authors QSTN names for only 31 of its 123
 journals, so 89 journals with pages showed raw ids like `A_I_TAVERNE`. Their
 names live in the authored file, taken from a title the first page carries
 where it has one ("The Patriarch Inn"), else composed from the pages.
+
+### <a id="objective-lines"></a>Objective lines come from Morroblivion's short-text table
+
+**Code:** `quest_morrowind.py:objective_line`, `objective_text.py`, `tes5_import/generated/objective_short_text_tes3.json`
+
+A page's NNAM (the HUD objective, 71-character cap) is looked up by page text
+in the short-objective tables before being derived. Morroblivion's
+Morrowind_ob.esm copies most TES3 journal pages verbatim, and the curated
+`objective_short_text.json` already holds a hand-written short line for each of
+its stages, so an exact text match covers most vanilla pages for free. There is
+no authored id link: Morroblivion renamed and regrouped the quests (`fbmw*`).
+
+For pages Morroblivion reworded (`%Name gave me...` → `I was given...`, `'no-name,'`
+→ `'no-name',`, spelling fixes), `objective_short_text_tes3.json` holds the line. It
+was built once and is edited in place, never regenerated. Of the 387 distinct
+Morrowind, Tribunal and Bloodmoon pages with no exact key, 184 took the nearest
+curated key at a difflib ratio of at least 0.85. A match was rejected when its short
+line named a capitalized word the page lacks, which catches sibling pages that
+differ only by a book or NPC name. The other 200 were written by hand. Only the 3
+pages that are nothing but a title (`VA_VampChild`, `Colony_update`, `CO_Estate`)
+have no entry; they show that title. TR and Arktwend pages that are not vanilla
+text keep the derived line: the first sentence, else a word-boundary cut with "...".
 
 ### <a id="game-calls"></a>Natives, found at their registrations
 
@@ -3158,7 +3320,7 @@ so a save never carries it.
 ## <a id="npc-stats"></a>The speaker's stats: `NPC_.txt` carries what OpenMW derives
 
 **Code:** `tes5_import/dialogue/morrowind_autocalc.py`,
-`morrowind_sidecar_source.py`, `plugin/script_tables.cpp`
+`morrowind_sidecar_source.py`, `tes_runtime/legacy/script_tables.cpp`
 
 Persuasion reads the speaker's Personality, Luck, Speechcraft, Mercantile,
 level, reputation and fatigue; barter needs its service flags. The 52-byte
@@ -3211,10 +3373,61 @@ SKIL use value, and Intimidate/Taunt shift the Fight and Flee settings. The
 reply is the `Admire Success` / `Bribe Fail` topic under the `s<Topic>` GMST
 title, delivered like any other topic so its result script runs.
 
+### <a id="persuasion-in-skyrims-dialogue"></a>Every converted game persuades this way (unconfirmed in game)
+
+**Code:** `plugin/skyrim_persuasion.cpp`, `plugin/conversation_modal.cpp`, `plugin/activation.cpp`
+(`NPC__persuade.txt`), `tes5_import/actors/attribute_tables.py` (`PERSUASION_GMSTS`, `persuade_lines`),
+the converter's "Persuasion" topic, `tools/generators/gen_morrowind_menu_swf.py` (`persuasion_window`).
+
+Oblivion's wheel minigame and its bribe are dropped (tes5_import_dialogue.md, persuasion topics); without
+a replacement a player cannot raise a disposition, and lines gated on one are unreachable: SE07A's Kithlan
+and Anya help only at disposition 60 (UESP) and stood at 32 and 40 (SI run si_13d). User 11-28: Morrowind's
+simpler persuasion replaces the wheel across the games, with Morrowind's own values.
+
+- **The window.** The list modal is its own menu, `MorrowindPersuasionMenu` (`morrowind_persuasion.swf`,
+  the same parts and stage position the dialogue movie used to embed), at depth 11 so it sits over the
+  Morrowind window and over Skyrim's Dialogue Menu alike and takes the input while up. Travel uses it too.
+- **The topic.** A converted actor's Skyrim dialogue offers "Persuasion"; its silent line's fragment sends
+  the mod event `TES4Persuade` from the speaker.
+- **The actor.** `NPC__persuade.txt` (`FormID=EditorID`, the NPC_.txt key) indexes the plugin's actors
+  WITHOUT setting the routing mask that `NPC__index.txt` sets, so their activation keeps Skyrim's dialogue.
+  The event's speaker is resolved through it to its id and layer, set as the speaker (`SetSpeakerRef`, so
+  gold and actor values reach the live reference), and a conversation begins from its rank in
+  `TES4DispositionFaction`, which is what converted conditions read.
+- **A choice** runs `Persuade` unchanged, shows its `s<Topic>` title as Skyrim's notice (a converted game
+  has no `Admire Success` lines), and writes the moved disposition to the rank; the conversation's end
+  (the dialogue gate releasing) folds the permanent part in, as Morrowind's goodbye.
+- **Settings.** A TES4 sidecar stages `GMST.txt` with Morrowind.esm's persuasion settings and window
+  text, copied verbatim from its GMST records.
+
+- **The rows.** The rank is read and written through `effects_formid.txt`'s `disposition` row
+  (`DispositionForm`); until 11-28 only a TES3 source staged that file, so for a TES4 plugin the persuasion
+  moved the runtime's number and never the rank (si_14d-14f).
+
+#### <a id="a-base-listed-faction-rank"></a>A rank the base record lists needs the reference's own entry
+
+Measured live (si_13e, si_14f): on Kithlan, `SetFactionRank` on `TES4DispositionFaction` left the rank at
+32 (set 33, 0, 50, 66, 100), while the same call worked on Arctus and the player; after `RemoveFromFaction`
+it took. The exe says why (1.6.1170):
+
+- `Actor::SetFactionRank` (0x68a930, under the native 0x9ea340): a **Unique** base (ACBS 0x20) is edited
+  in place (0x1d8040). Otherwise it merges the base's faction list with the reference's
+  `ExtraFactionChanges`; a faction found in that merge goes to 0x1803d0, which only edits an entry ALREADY
+  on the reference and ignores its own not-found result. A faction only the base lists is therefore never
+  changed. Only a faction in neither list is added (0x1802c0).
+- `Actor::GetFactionRank` (0x68a8a0) reads the reference's entry first, then the base.
+- The remove path (0x1801a0) sets the reference's entry to -1, ADDING one when there is none.
+
+So for a non-player actor every runtime rank write (`gamecalls::SetFactionRank`) removes first, then
+sets: the engine's own two steps, one frame. Kithlan and Anya are not Unique (ACBS 0x92 / 0x93). The
+same limit applies to every Papyrus `SetFactionRank` on a base-listed faction.
+
 ## <a id="barter"></a>Barter is Skyrim's own menu
 
 `Barter` is listed when the speaker's services include any item class, as
-`DialogueWindow::updateTopics` lists it. Choosing it first asks `Service
+`DialogueWindow::updateTopics` lists it. Only `Persuasion` is limited to
+NPCs; every service row reads the speaker's services, so a creature merchant
+(Creeper, the unique mudcrab) lists Barter too (GitHub #131). Choosing it first asks `Service
 Refusal` with the choice set to `Barter` (1) and the disposition test
 INVERTED, as `checkServiceRefused` does; a refusal is delivered as a reply and
 nothing opens. Otherwise the dialogue CLOSES and the `Actor.ShowBarterMenu`
@@ -3477,7 +3690,8 @@ back to the anchor and now LOGS when that does not resolve.
 
 Both are a title, the gold label, up to six rows and Cancel, so both drive
 the same SWF fields; rows past the ones in use are hidden. TES3 allows four
-destinations, which fits.
+destinations, which fits. The modal is its own menu over the window
+([persuasion-in-skyrims-dialogue](#persuasion-in-skyrims-dialogue)).
 
 ## <a id="sound-opcodes"></a>The sound commands
 
@@ -3551,8 +3765,15 @@ DIALOGUE. See [scripted Say](#scripted-say).
 * **A speaker with no mouth plays the file as a sound.** Doors, activators, a
   script no actor carries and `Player->Say` cannot lip-sync, so the export also
   mints a SOUN (`MWSaySound<id>`) for such a line and `SayLine` falls back to
-  `Sound.Play` at the reference. Measured in the exports: Morrowind.esm mints
-  92 Say topics and 3 Say sounds, TR_Mainland 144 and 3.
+  `Sound.Play` at the reference. **The player is mouthless by id**, whatever
+  record the plugin gives it: Morrowind.esm carries an NPC_ named `player`,
+  which made all 35 of its `Player->Say` lines (Tarhiel's fall screams, the
+  Daedric shrine voices, the Dagoth Ur taunts) topics gated on that record --
+  no Skyrim actor is it, so each played silence. `SayLine` also never hands
+  the player a topic, for a line it shares with a real actor; its log line
+  names the channel (`(topic)` or `(sound instance N)`). Measured in the
+  exports: Morrowind.esm mints 54 Say topics and 51 Say sounds (after the
+  player fix); TR_Mainland 144 and 3 before it.
 
 `say_formid.txt` carries the way back:
 `path=Plugin.esm|TOPIC FormID|seconds|SOUN id`, keyed by the path lowercased
@@ -3905,7 +4126,7 @@ runtime's apply sink. Adding one takes these steps, in this order:
 
 ### <a id="levitate-and-slowfall"></a>Levitate and SlowFall
 
-**Code:** `plugin/game_calls_flight.cpp`, `plugin/ids.h`, `OpSetLevitation` in `plugin/script_ops_control.cpp`
+**Code:** `legacy/game_calls_flight.cpp`, `plugin/ids.h`, `OpSetLevitation` in `plugin/script_ops_control.cpp`
 
 Levitate and SlowFall are confirmed in game. 🛑 **SwiftSwim is NOT: re-check
 it** (the open lead is at the end of this section).
@@ -3985,6 +4206,39 @@ and the player keeps Skyrim's falling animation while levitating.
 `DisableLevitation` / `EnableLevitation` set `State().levitation`, which is
 saved in the co-save as a `V` line. `TribunalMain` disables levitation in
 Mournhold and Sotha Sil.
+
+### <a id="jump-and-acrobatics"></a>Jump and Acrobatics
+
+**Code:** `plugin/game_calls_jump.cpp`; `MW_JUMP` and `MW_ACROBATICS_EFFECTS` in
+`tes5_import/record_types/magic_morrowind.py`
+
+Confirmed on the headless instance. Not yet confirmed in the user's game.
+
+Jump (9), and Fortify and Drain Skill on Acrobatics (83, 21), keep landing on
+`JumpingBonus`. Skyrim's own jump reads no actor value for its height: on
+1.6.1170 the JumpUp handler (`0x7ba6d0`) sets the controller's jump height
+(`+0x23c`, via `0xe9ea30`) to `fJumpHeightMin` times the actor's scale. The
+input JumpHandler only sends the graph event. Measured: one rise at
+JumpingBonus 0, 100, 500, 1000 and 2000, and with the scroll active.
+
+So `teleports_formid.txt` lists them too: Jump as `9`, and the Acrobatics
+variants and their clones as `83:s20` / `21:s20` (TES3 skill 20). Each tick,
+while any is active, `fJumpHeightMin` becomes its vanilla value times
+(OpenMW `Npc::getJump` speed with the effects ÷ without)². Both speeds use the
+player's own Acrobatics, load and fatigue, since height goes with speed
+squared. With none active, the vanilla value is back. Landing and fall
+damage stay Skyrim's, so a big jump kills on landing as in Morrowind.
+Damage Acrobatics is left out: OpenMW lowers the skill by it each second,
+and no runtime store carries that loss.
+
+Measured with `icarian_flight` (Fortify Acrobatics 500 for 5 s):
+`fJumpHeightMin` 76 → 9334 (×122.82), back to 76 after; take-off speed
+51.7 havok/s, about 9,500 units of apex. Outdoors near Seyda Neen the
+player rose 3,377 units before hitting something, and the landing killed
+them.
+
+The setting is global, so an NPC that jumps while the player's effect is
+active jumps as high.
 
 ### <a id="sanctuary"></a>Sanctuary
 
@@ -4218,6 +4472,60 @@ their own, a group's Loop Start/Loop Stop split, `Sound:` cues inside a group,
 and `SkipAnim` on an actor. An actor knocked into ragdoll while seated is pulled
 back by the next repeat.
 
+## <a id="a-hold-needs-a-floor"></a>A hold needs a floor
+
+**Code:** `plugin/npc_anim.cpp` (`StepHeld`), `plugin/game_calls_still.cpp`
+(`ControllerTouches`), `plugin/game_calls_anim.cpp` (`OnFloor`); layout in
+`plugin/ids.h`.
+
+An NPC with no AI package is held on its spot: a TranslateTo glide, plus the
+controller taken out of the physics simulation (`kControllerNoSim`). A held
+controller is never stepped, so gravity never reaches it. Morrowind's Tarhiel
+(`agronian guy`) is placed 3,132 units above the Bitter Coast, standing on the
+invisible `fallguy_collision_unique`; `fallingScript` disables it 2 seconds
+after the player comes within 2,000 units. He stayed in the sky (Z 3132.97
+after 600 ticks, headless instance).
+
+**The rule: a held NPC that touches no collision falls free.** Each
+evaluation, `StepHeld` asks whether the NPC's body has a contact point with
+anything. With none it ends the glide (`Release`), forgets its authored spot,
+and the next tick puts the controller back into the simulation; once it
+touches again it is held where it stands. Tarhiel now falls and dies, as in
+Morrowind (`chargen_tarhiel`, 3/3).
+
+**Contact, not support.** The NPC's controller is a
+`bhkCharRigidBodyController`, not the player's proxy controller. Its body's
+collision entries are live: Havok removes the agent the moment the other
+object leaves the world, so a frozen NPC still loses its floor's contacts. The
+count is read the way the engine's own `hkpCharacterRigidBody::getSupportInfo`
+walks them. Its support verdict is not used: it asks whether the contacts
+hold the body UP, and read a seated NPC sunk into its chair
+(`ANFTaverneNpc09`) as unsupported twice in 7 seconds while it touched the
+chair. Each drop handed it to physics, which pushed it out onto the table.
+
+**Things that did not work** (all measured on the headless instance):
+
+- Recording the controller's last InAir/OnGround step: a held controller is
+  never stepped, so it never saw its floor go; mid-glide, 3,000 units up, his
+  controller read OnGround.
+- Letting go of every packageless NPC on each `Disable` and reading them
+  again: it fired on any Disable in the cell (a pot, `Topf01`, let 15 NPCs go
+  in the tavern).
+- Only changing the physics hold: he fell for 22 steps and the glide slid him
+  back up to his authored spot.
+
+Measured on Arktwend's Fur Seal Tavern (`taverne_gate`): 2 NPCs
+(`ANFTaverneBote`, `ANFBurger09`) fall free once as the cell loads, before
+their bodies have any contact, and are held one step later; no NPC falls free
+afterwards. Six screenshots a second apart show every seated and standing NPC
+at the same height.
+
+The walk holds the bhkWorld's read lock, as the engine's own support check
+does for the same entries.
+
+Not covered: a packageless NPC that survives a fall and is reloaded is held
+at its authored spot again.
+
 ## <a id="object-animation"></a>`PlayGroup`, `LoopGroup` and `SkipAnim` on objects
 
 **Code:** `plugin/script_ops_anim.cpp`, `plugin/game_calls_anim.cpp`,
@@ -4264,7 +4572,7 @@ behavior graphs, not Morrowind animation groups.
 
 ## <a id="crime-is-the-engines"></a>Crime is the engine's: bounty, fines, jail, arrest
 
-**Code:** `plugin/game_calls_crime.cpp`, `plugin/script_runner.cpp`
+**Code:** `tes_runtime/legacy/game_calls_crime.cpp`, `plugin/script_runner.cpp`
 (`OpSetPCCrimeLevel`, `OpPayFine`, `OpGoToJail`), `plugin/object_tick.cpp`.
 Not yet confirmed in game.
 
@@ -4333,7 +4641,7 @@ MIT, everything under `external/` carries its own license.
 
 MorrowindRuntime is **its own DLL**, like every runtime under `tes_runtime/`:
 its own source folder, built by `tes_runtime/build.bat` into `tes_runtime/dist/`
-and shipped in the same `TESRuntime.zip`. That boundary is what keeps the
+and shipped in the same `TESRuntime` mod. That boundary is what keeps the
 license contained. `CreatureRuntime.dll`, `FalloutRuntime.dll`,
 `HavokWorldSize.dll` and `TESGameBridge.dll` never link OpenMW code, so they
 stay MIT; linking OpenMW into any of them would make that whole binary
@@ -4351,8 +4659,8 @@ files stay MIT in the source tree. What must never happen is the reverse, a
 ## <a id="character-sheet"></a>The character sheet: stats window and level-up dialog (2026-09-29, unconfirmed in game)
 
 **Code:** `plugin/stats_sheet.cpp`, `plugin/levelup_menu.cpp`,
-`plugin/leveling.cpp`, `plugin/menu.cpp` (`CustomMenu`),
-`plugin/menu_widgets.cpp`; the movies and `plugin/stats_layout.h` from
+`legacy/leveling.cpp`, `plugin/menu.cpp` (`CustomMenu`),
+`legacy/menu_widgets.cpp`; the movies and `legacy/stats_layout.h` from
 `tools/generators/gen_morrowind_stats_swf.py`. The Morrowind-only first step of
 [the character sheet plan](../plans/character_sheet.md).
 
@@ -4376,14 +4684,15 @@ store loaded a sidecar, so an Oblivion or Fallout game never sees the key or
 the level-up step.
 
 **On by default, one switch.** `[CharacterSheet]` in
-`SKSE\Plugins\MorrowindRuntime\MorrowindRuntime.ini` (source
-`tes_runtime/morrowind/MorrowindRuntime.ini`, packaged by
-`package_runtime_dll.py` as `HavokWorldSize.ini` is) ships `Enabled=1` and
+`SKSE\Plugins\LegacyRuntime\LegacyRuntime.ini` (source
+`tes_runtime/legacy/LegacyRuntime.ini`) ships `Enabled=1` and
 `SkillCap=1`; a missing ini or key also means on. `Enabled=0` turns off the
 windows, the level-up step, the buffs and the cap together
 ([sheet off](#sheet-off)); `SkillCap=0` drops only the [cap](#skill-cap).
-`Hotkey` is a decimal virtual-key code, as `FalloutRuntime.ini`'s keys are, 67
-(C) when absent.
+`Hotkey` is a decimal virtual-key code, as the `[Guns]` keys are, 67
+(C) when absent. All three change mid-game from the MCM
+([settings](tes_runtime_settings.md#applied-live)): the windows install
+whichever way `Enabled` is set, and only open while it is on.
 
 **The default hotkey is C, and it works in the perks menu.** The sheet opens
 only from Skyrim's perks menu ([perks button](#perks-button)), so the key need
@@ -4664,7 +4973,10 @@ the three groups Skyrim's own skills menu draws (warrior, mage, thief) under
 Morrowind's `sSpecializationCombat/Magic/Stealth` headings, each group by
 name, with the actor value's current value. (The first sheet copied OpenMW's
 list of Morrowind's 27 skills, against [the plan](../plans/character_sheet.md#m2-swf);
-that was wrong.) The kept legacy skills join the list when they are built.
+that was wrong.) The converted games' [custom skills](tes_runtime_custom_skills.md) join
+it, each in its group: Unarmored (now the runtime's own skill 17, no longer
+Light Armor) while a Morrowind-format game runs, Science, Explosives and Guns
+while a Fallout game runs.
 
 The names and descriptions are Skyrim's own, in the install's language:
 `package_runtime_dll.py` reads the 18 skill AVIFs from the player's Skyrim.esm
@@ -4719,7 +5031,7 @@ in the same box as the attribute and skill tooltips, with no icon.
 
 ### <a id="race-attributes"></a>Race starting attributes, retroactive (2026-10-02, unconfirmed in game)
 
-**Code:** `plugin/leveling.cpp` `ApplyRaceStart`; `attribute_buffs.cpp`
+**Code:** `legacy/leveling.cpp` `ApplyRaceStart`; `attribute_buffs.cpp`
 `RescorePickBuffs`; `morrowind_sidecar_source.race_lines` → `RACE.txt`.
 
 The player starts from the race's own attributes (TES3 `RADT`, by sex), as in
@@ -4744,7 +5056,7 @@ These are the only retroactive changes: a level-up or a script's
 
 **Code:** `asset_convert/ui/menu_art.py`, `morrowind_menu_art.MorrowindArt`,
 `skyrim_menu_art.SkyrimArt`; the three generators take the art object;
-`plugin/menu_widgets.cpp` `Colors`.
+`legacy/menu_widgets.cpp` `Colors`.
 
 Every menu movie (dialogue, stats, level-up) is built from ONE art object, and
 the two objects have the same members: `compose_frame`, `compose_box`,
@@ -4767,7 +5079,40 @@ Menu style:
   portraits on a transparent 512 px square are cropped to the painted part
   and fitted whole into the 2:1 picture box). Each Skyrim skill shows its
   nearest picture (Two-handed as Axe or Blunt, Pickpocket as Sneak,
-  Enchanting as Enchant or Mysticism).
+  Enchanting as Enchant or Mysticism). Fallout's pictures are one-color
+  (white on transparent), so `menu_art.icon_tint` colors them for the look
+  they sit in: a Fallout look's own green, amber or white, Morrowind's normal
+  text gold, Oblivion's normal text brown, Skyrim's white.
+
+The Oblivion look draws its meters with `all_fill_bars.dds` (`fill_bar.xml`)
+at full strength; an earlier build blended them 45% toward the paper so the
+brown numbers read, which left them visibly dimmer than Oblivion's own.
+
+<a id="bar-numbers"></a>**Numbers over a bar.** One text field has one color, and a bar is
+partly fill and partly empty track, so no single color reads on both. A look
+may carry `bar_text = (text rgb, outline rgba)`; the stats window's
+`BarValue0-2` and the tooltip's `TipProgress` are then drawn in that color
+and placed with PlaceObject3 and a DropShadowFilter at distance 0 (an
+outline). Vanilla Skyrim places its own text that way: `hudmenu.swf` has 15
+filtered PlaceObject3 tags, all DropShadow (black, 1-2 px blur, strength
+1-1.5, flags 0x21/0x22). Only the Oblivion look sets it: paper-colored text
+with a dark brown outline. A look without it keeps PlaceObject2 and its
+normal color.
+
+Scaleform sizes a filter in SCREEN pixels, not with the movie, and the movie
+cannot learn the screen size: `Stage.width/height`,
+`System.capabilities.screenResolutionX/Y` and `Stage.visibleRect` all read
+1280x720 at every resolution, under noScale too (probed on the test instance;
+[headless_testing.md](headless_testing.md#runtime-input) opens the sheet). So
+`CustomMenu::PushScreenScale` sets `_root.screenScale` (the game window's
+client size over the stage, the smaller ratio) on every open, and the movie's
+`gen_morrowind_stats_swf.outline_script` onEnterFrame rebuilds the filters
+whenever that scale changes: blur `BAR_OUTLINE` (1 stage px) x scale,
+strength 6. Scaleform's blur value is a RADIUS (the dark halo reached 2 stage
+px with blur 2 at both 640x360 and 2560x1440), so the preview's `shadow_of`
+blurs `blur` px each way. Measured halo after the change: 1.5 stage px in game
+at 1440p, 1.25 in the preview; at 640x360 it is the one screen pixel the
+screen can show.
 
 **Where the art comes from: the installs, by content.** Every registered game
 install (`source_registry.directories`, never an imported mod) is indexed once
@@ -4808,7 +5153,15 @@ bitmap- and solid-rect shapes, sprites, placements, text fields) -- so a
 preview cannot drift from what ships. What the plugin would set at runtime
 (texts, row positions, covers, which class image shows, where a tooltip sits)
 is a sample STATE per instance name; the tooltip's state follows
-`StatTip::Place`. Text is drawn in the same MysticCards face the movie embeds.
+`StatTip::Place`. Text is drawn in the face the movie embeds (`menu_preview.face`):
+MysticCards, or a look's own glyphs such as Fallout's Monofonto, filled from the
+DefineFont2 contours at 4x and reduced (`asset_convert/ui/text_faces.py`). The
+GUI's interactive preview builds on the same renderer
+([core_gui.md](core_gui.md#menu-preview)). The sample states follow the
+plugin's own pushes: the topic list as `PushTopics` lays it (a separator is an
+18 px item and `TopicLine` sits at its bottom, so the rule falls under the
+service rows), and the level-up box with Fallout's pictures shows only the
+`AttrPic` of the attribute the most coins ride on, as `PushClassImage` does.
 
 ### <a id="sheet-off"></a>The sheet off
 
@@ -4816,11 +5169,13 @@ is a sample STATE per instance name; the tooltip's state follows
 one, and Personality reads Skyrim's Speech, which persuasion and barter weigh
 beside Speechcraft. The tick keeps running only to hand every held buff back,
 so a save made with the sheet on plays as vanilla Skyrim. NPCs keep their
-authored attributes either way.
+authored attributes either way. Switched off mid-game, an open sheet closes,
+the perks menu's button hides, and no script's class, birthsign or attribute
+menu request is taken.
 
 ### <a id="attribute-effects"></a>Attribute effects (2026-10-02, unconfirmed in game)
 
-**Code:** `plugin/game_calls_attributes.cpp`; import
+**Code:** `legacy/game_calls_attributes.cpp`; import
 `magic_morrowind.MW_ATTRIBUTE_EFFECTS`, `magic_variants.build_av_variants`,
 `morrowind_teleport.teleport_lines`.
 
@@ -4882,9 +5237,9 @@ blocks the skill forever, so it holds only when all of these are true:
 ### <a id="tes4-tables"></a>Every converted game with attributes (2026-10-02, unconfirmed in game)
 
 **Code:** `tes5_import/actors/attribute_tables.py`,
-`plugin/script_tables.cpp` (`AttributeGlobals`, `SkillCount`),
-`plugin/game_calls_attributes.cpp` (`SyncAttributeGlobals`),
-`plugin/leveling.cpp` (`SettleAttributeGlobal`)
+`tes_runtime/legacy/script_tables.cpp` (`AttributeGlobals`, `SkillCount`),
+`legacy/game_calls_attributes.cpp` (`SyncAttributeGlobals`),
+`legacy/leveling.cpp` (`SettleAttributeGlobal`)
 
 The sheet installs whenever any loaded sidecar staged a SKIL table, not
 only when a Morrowind sidecar staged dialogue. Every game uses the same
@@ -4903,9 +5258,12 @@ formats, from the plugin's own records:
 | `attributes_formid.txt` | `strength=Plugin.esm\|FormID` | the player attribute globals this plugin itself holds |
 
 **No actor index.** A TES4 sidecar must never write `NPC__index.txt`.
-That table is what routes an NPC's activation to Morrowind dialogue.
+That table is what routes an NPC's activation to Morrowind dialogue. Its
+`NPC__persuade.txt` carries the same rows for persuasion alone.
 
-**No GMST table.** Oblivion's ESM authors no `iLevelUp##Mult`; the exe
+**GMST table: persuasion only.** `GMST.txt` holds Morrowind.esm's persuasion
+settings and window text ([persuasion-in-skyrims-dialogue](#persuasion-in-skyrims-dialogue)).
+Oblivion's ESM authors no `iLevelUp##Mult`; the exe
 holds them. The runtime's fallback is Morrowind.esm's values
 (`kLevelUpMult`: 2, 2, 2, 2, 3, 3, 3, 4, 4, 5), so the step gains the same
 with or without Morrowind installed. It used to fall back to +1.
@@ -4993,7 +5351,7 @@ working in VR yet.
 ### <a id="npc-attributes"></a>NPC attributes are faction ranks (2026-10-02, unconfirmed in game)
 
 **Code:** `tes5_import/actors/stat_factions.py`; `TES4_Attributes.psc`;
-`conditions._stat_faction_rank`; `plugin/game_calls_attributes.cpp`.
+`conditions._stat_faction_rank`; `legacy/game_calls_attributes.cpp`.
 
 Skyrim has no attribute actor values, so each TES4 attribute, and each kept
 skill (Athletics, Hand-to-Hand, Acrobatics), is a hidden conversion-owned
@@ -5029,10 +5387,10 @@ Oblivion, Nehrim and Morroblivion creatures are authored above it (up to
 
 ### <a id="chargen-menus"></a>Class and birthsign menus (2026-10-02, unconfirmed in game)
 
-**Code:** `plugin/chargen_menu.cpp`, `plugin/chargen_tables.cpp`;
-`core/chargen_source.py`, `script_convert/context_setup.chargen_records`,
+**Code:** `legacy/chargen_menu.cpp`, `plugin/chargen_tables.cpp`;
+`core/chargen_source.py`, `script_convert/chargen_plan.chargen_records`,
 `message_menus.build_chargen_menus`; `tes5_import/actors/attribute_tables.chargen_lines`;
-`tools/release/package_runtime_dll.chargen_table`; `core/gui/morrowind.add_chargen_menu`;
+`tools/release/package_runtime_dll.chargen_table`; `core/gui/morrowind.menu_choices`;
 `tools/generators/gen_morrowind_chargen_swf.py`.
 
 Two windows of our own, built like the level-up dialog: a class menu
@@ -5289,6 +5647,29 @@ that the runtime evaluates against each quest's current stage, the u16 at
 TESQuest `+0x228` that `Quest.GetCurrentStageID` returns on 1.6.1170, 1.5.97
 and VR alike. Both labels are English.
 
+## <a id="a-spell-load-cancelled-in-flight"></a>A spell load cancelled in flight (2026-11-29)
+
+**Code:** `plugin/game_calls_preload.cpp`.
+
+One shape of the "job-list hang" (oblivion_quest_runs.md rows 822, 843, 863): one job worker at 100 %,
+the main thread waiting on the job list. The worker is in an actor update that releases a spell's
+preload (`0x14b860`, id 11306); at the last holder that cancels the queued load, a `QueuedMagicItem`,
+through the IOManager's cancel (`0xdfda30`, id 75637), which spins while the task's state (+0xC) is
+2, 3 or 4. A composite task that still has children re-queues itself and stays at 4 (`0xe030b0`), and
+in every capture the IO thread was idle: the rest of the load needs the main thread, which waits for
+this very job. An actor must ready and drop a spell inside one real-time load, which a sped-up game
+does and normal play almost never does.
+
+The one call from the release to the cancel is patched. The hook waits as the engine does, but for at
+most 1 s; after that it returns without cancelling and logs `preload: a spell's load was still in
+flight ...`. The release drops its own hold on the task either way, so the load finishes by itself
+and is freed by its last holder. Other callers of the cancel are untouched.
+
+Tested: the seven Kvatch cases pass on a build with the wait set to 0 (no cancel met a load in flight
+there). Then, in the first full main-quest run on the 1 s build (mq_fix1, 11-29), the give-up fired
+once, at 20:31:20 between MQ09 and MQ12; the game ran on for 20 more minutes and 30 more cases with
+no crash. One occurrence: where it used to be a hang, the log now has that line.
+
 ## <a id="disease-queries"></a>GetCommonDisease, GetBlightDisease and GetAttacked
 
 **Code:** `script_ops_query.cpp`, `game_calls_spell.cpp`, `game_calls_flight.cpp`,
@@ -5350,3 +5731,24 @@ condition (0x32cb80) clears when combat ends, so it was not used.
 1.6.1170 character controller code read so far (`bhkCharProxyController` vtable, the state
 `Simulate` functions, `bhkCharacterPointCollector::addCdPoint`) no stored supporting body
 was found.
+
+
+## <a id="ownership-globals"></a>Ownership globals: renting a bed
+
+A TES3 cell reference can name a global in `BNAM` beside its owner (`ANAM`) or
+faction (`CNAM`). While that global is nonzero the reference is unowned
+(OpenMW `MechanicsManager::isAllowedToUse`, `cellref.getGlobalVariable()`).
+Every publican's rental works this way: the rent topic sets `rent` on the
+publican's script (`Pub_Pelagiad_Halfway`), which sets `Rent_Pelagiad_Halfway`
+to 1 for the day and back to 0 on the cell change after it ends.
+
+Skyrim's REFR has no such field (xEdit: `XGLB` is TES4-only), so the export
+writes it as `XGLB.Global`, the sidecar stages `owner_gates.txt`
+(`Plugin|ref=global|OwnerPlugin|owner`), and `game_calls_owner.cpp` keeps each
+reference in line: while the global is set the player owns it, through
+`ObjectReference.SetActorOwner` (id 56223), as vanilla's `RentRoomScript` hands
+a rented bed over; once it clears, the authored owner comes back through
+`SetActorOwner` or `SetFactionOwner` (56228). A reference whose cell is not
+loaded has no form, so it is retried every 500 ms until it loads. A load
+forgets what was applied, since the save holds whatever owner the reference
+had then.

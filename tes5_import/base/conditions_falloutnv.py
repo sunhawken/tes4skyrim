@@ -10,6 +10,7 @@ See: docs/commentary/tes5_import_conditions.md#fallout-ctda
 
 import struct
 
+from ..actors.radiation_falloutnv import exposure_global, radiation_global
 from ..generated.ctda_fnv_remap import FNV_FUNC_ABSENT, FNV_FUNC_REMAP
 from ..record_types.world_falloutnv import is_fallout_source
 
@@ -56,9 +57,48 @@ FALLOUT_AV_TO_TES5 = {
     67: 73, 68: 74, 69: 75, 70: 76, 71: 77,   # Variable06-10
 }
 
+#: GetHasNote in Skyrim's numbering (Fallout's 382), which a note's flag global answers.
+GET_HAS_NOTE = 381
+
+#: This run's {note FormID: the global that is 1 once the player has it}.
+_NOTE_FLAGS: dict = {}
+
+
+def has_note_global(edid: str) -> str:
+    """EditorID of the global that is 1 once the player has note `edid`."""
+    return f'TES4HasNote{edid}'
+
+
+def set_note_flags(flags: dict) -> None:
+    """Install this run's {note FormID: flag global}."""
+    _NOTE_FLAGS.clear()
+    _NOTE_FLAGS.update(flags)
+
+
+def note_flag(note_fid: int) -> int:
+    """The flag global of note `note_fid` this run, or 0."""
+    return _NOTE_FLAGS.get(note_fid, 0)
+
+
+#: FO3/FNV GetRadiationLevel, and the index it carries past the remap (outside Skyrim's 16-bit range).
+_FALLOUT_GET_RADIATION_LEVEL, GET_RADIATION_LEVEL = 503, 0x10000 + 503
+
+
+def fallout_global(func_idx: int, param1: int, note_fid: int, reads_av: bool) -> int:
+    """The global a GetHasNote, GetRadiationLevel or Rad Level / Rad Resistance read becomes, whoever the
+    subject is, or 0.
+    See: docs/commentary/tes_runtime_radiation.md#scripts-and-conditions
+    """
+    if func_idx == GET_HAS_NOTE:
+        return note_flag(note_fid)
+    if func_idx == GET_RADIATION_LEVEL:
+        return exposure_global()
+    return radiation_global(param1) if reads_av and is_fallout_source() else 0
+
+
 #: Fallout Run On values: Subject, Target, Reference, Combat Target, Linked Ref.
 _RUN_ON_TARGET = 1
-_RUN_ON_REFERENCE = 2
+RUN_ON_REFERENCE = 2
 
 
 def fallout_ctda(raw: bytes) -> bytes:
@@ -71,8 +111,29 @@ def fallout_ctda(raw: bytes) -> bytes:
     return raw
 
 
+#: GetIsVoiceType in Fallout's own numbering (Skyrim's is 426).
+_FALLOUT_GET_IS_VOICE_TYPE = 427
+
+
+def authors_voice_type(rec: dict) -> bool:
+    """True when a FO3/FNV record already gates on GetIsVoiceType, which names its speakers.
+
+    See: docs/commentary/tes5_import_conditions.md#authored-voice-types
+    """
+    if not is_fallout_source():
+        return False
+    i = 0
+    while (raw_hex := rec.get(f'Condition[{i}].Raw')) is not None:
+        i += 1
+        if len(raw_hex) >= 20 and int.from_bytes(bytes.fromhex(raw_hex[16:20]), 'little') == _FALLOUT_GET_IS_VOICE_TYPE:
+            return True
+    return False
+
+
 def fallout_function(func_idx: int) -> 'int | None':
     """The Skyrim index for a Fallout condition function, or None if it has none."""
+    if func_idx == _FALLOUT_GET_RADIATION_LEVEL:
+        return GET_RADIATION_LEVEL if exposure_global() else None
     if func_idx in FNV_FUNC_ABSENT and func_idx != _GET_DISPOSITION:
         return None
     return FNV_FUNC_REMAP.get(func_idx, func_idx)
@@ -88,6 +149,6 @@ def fallout_run_on(raw: bytes, remap) -> tuple:
     run_on, reference = struct.unpack_from('<II', raw, 20)
     if run_on == _RUN_ON_TARGET:
         return True, 0, 0
-    if run_on == _RUN_ON_REFERENCE:
+    if run_on == RUN_ON_REFERENCE:
         reference = remap(reference)
     return False, run_on, reference

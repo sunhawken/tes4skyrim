@@ -61,9 +61,12 @@ Cache: two-phase, mirroring mesh_bounds.
     load_collision(cache_path)             — in each navmesh worker
 """
 
-from asset_convert.game_paths import ascii_path, current_namespace
+from asset_convert.game_paths import alias_borrowed, ascii_path, borrowed_roots, current_namespace
 from output_layout import assets_for
+from asset_convert.collision.cms import decode_cms_authored
+from asset_convert.collision.collision_winding import wound_to
 import hashlib
+import io
 import json
 import math
 import os
@@ -75,11 +78,10 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from asset_convert.collision.door_geometry import door_closed_geometry, mat_mul, quat_mat
-from asset_convert.nif.pyffi_monkey_patch import apply_patches
+from asset_convert.sources import output_files, source_files
 from core.worker_budget import worker_count
-from pyffi.formats.nif import NifFormat
+from asset_convert.nif.nifcore import NifFormat
 
-apply_patches()
 
 # --- Constants ----------------------------------------------------------------
 
@@ -144,26 +146,77 @@ def _convex_hull_tris(pts):
         return _aabb_tris(min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
 
 
+def _facing(tri):
+    """A triangle's unnormalized face normal (its winding's facing)."""
+    (ax, ay, az), (bx, by, bz), (cx, cy, cz) = tri
+    ux, uy, uz, vx, vy, vz = bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az
+    return (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+
+
+def _strip_normal(normals, tri):
+    """The authored normal of a strips triangle: its corners' normals averaged, None when the average is
+    too short to be this face's (a smoothed edge; collision._AUTHORED_NORMAL_MIN_LEN)."""
+    from asset_convert.collision.collision import _AUTHORED_NORMAL_MIN_LEN
+    if not normals or max(tri) >= len(normals):
+        return None
+    avg = [sum(normals[i][axis] for i in tri) / 3.0 for axis in range(3)]
+    return avg if math.sqrt(sum(v * v for v in avg)) >= _AUTHORED_NORMAL_MIN_LEN else None
+
+
 def _mesh_shape_tris(shape, s):
     """Game-unit triangles of a TES4 triangle-mesh shape; `s` is havok->game units.
 
+    Each is wound to face the way the file says it does: Havok collides with a mesh triangle on one side,
+    and Nehrim's packed strips lost the strip parity, so half a floor quad is wound backwards while its
+    stored normal still faces up (collision_winding step 0). The stored normal decides; a triangle
+    without a usable one keeps its winding.
     See: docs/commentary/asset_convert_collision.md#collision-extraction-scale
+    See: docs/commentary/asset_convert_collision.md#rewritten-2026-08-20-round-3--the-winding-is-authored-stop-inferring-it
     """
     data = getattr(shape, 'data', None)
     if data is not None and hasattr(data, 'triangles'):
         sc = getattr(shape, 'scale', None)
         f = [s * (getattr(sc, a, 1.0) or 1.0) for a in 'xyz']
-        groups = [([(v.x * f[0], v.y * f[1], v.z * f[2]) for v in data.vertices],
-                   [(t.triangle.v_1, t.triangle.v_2, t.triangle.v_3) for t in data.triangles])]
-    else:
-        k = s / TES4_HAVOK_TO_GAME
-        groups = [([(v.x * k, v.y * k, v.z * k) for v in sd.vertices], sd.get_triangles())
-                  for sd in (getattr(shape, 'strips_data', None) or ())]
-    return [tuple(pts[i] for i in tri) for pts, tris in groups for tri in tris if max(tri) < len(pts)]
+        pts = [(v.x * f[0], v.y * f[1], v.z * f[2]) for v in data.vertices]
+        out = []
+        for t in data.triangles:
+            tri = (t.triangle.v_1, t.triangle.v_2, t.triangle.v_3)
+            if max(tri) >= len(pts):
+                continue
+            n = getattr(t, 'normal', None)
+            # A normal turns by the inverse of the shape's scale.
+            n = None if n is None else tuple(c / k for c, k in zip((n.x, n.y, n.z), f))
+            out.append(wound_to(tuple(pts[i] for i in tri), n))
+        return out
+    k = s / TES4_HAVOK_TO_GAME
+    out = []
+    for sd in (getattr(shape, 'strips_data', None) or ()):
+        pts = [(v.x * k, v.y * k, v.z * k) for v in sd.vertices]
+        normals = ([(n.x, n.y, n.z) for n in sd.normals]
+                   if getattr(sd, 'has_normals', False) and sd.normals else None)
+        out.extend(wound_to(tuple(pts[i] for i in tri), _strip_normal(normals, tri))
+                   for tri in sd.get_triangles() if max(tri) < len(pts))
+    return out
+
+
+def _outward(tris):
+    """A convex solid's triangles each wound to face away from its centre (Havok's inside is solid)."""
+    if not tris:
+        return tris
+    corners = [p for tri in tris for p in tri]
+    centre = [sum(p[axis] for p in corners) / len(corners) for axis in range(3)]
+    out = []
+    for tri in tris:
+        f = _facing(tri)
+        away = [sum(p[axis] for p in tri) / 3.0 - centre[axis] for axis in range(3)]
+        out.append((tri[0], tri[2], tri[1]) if sum(a * b for a, b in zip(f, away)) < 0 else tri)
+    return out
 
 
 def _primitive_tris(shape, depth=0, scale=PRIM_TO_GAME):
-    """Game-unit triangles for a primitive, a TES4 mesh shape, or a list/transform of them."""
+    """Game-unit triangles for a primitive, a TES4 mesh shape, or a list/transform of them, each wound to
+    face the side Havok collides on: a mesh triangle by its authored normal (`_mesh_shape_tris`), a solid's
+    outward (`_outward`)."""
     if shape is None or depth > 6:
         return []
     n = type(shape).__name__
@@ -174,7 +227,7 @@ def _primitive_tris(shape, depth=0, scale=PRIM_TO_GAME):
     inner = _primitive_tris(getattr(shape, 'shape', None), depth + 1, scale)
     if n in ('bhkConvexTransformShape', 'bhkTransformShape'):
         return _transformed_tris(shape, inner, scale)
-    return _solid_tris(shape, n, scale)
+    return _outward(_solid_tris(shape, n, scale))
 
 
 def _transformed_tris(shape, inner, s):
@@ -185,8 +238,12 @@ def _transformed_tris(shape, inner, s):
         return inner
     m = ((t.m_11, t.m_12, t.m_13), (t.m_21, t.m_22, t.m_23), (t.m_31, t.m_32, t.m_33))
     tr = (t.m_14 * s, t.m_24 * s, t.m_34 * s)
-    return [tuple(tuple(sum(m[i][k] * p[k] for k in range(3)) + tr[i] for i in range(3)) for p in tri)
-            for tri in inner]
+    moved = [tuple(tuple(sum(m[i][k] * p[k] for k in range(3)) + tr[i] for i in range(3)) for p in tri)
+             for tri in inner]
+    # A mirroring matrix turns every winding around: turn it back so each still faces its own side.
+    det = (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+           + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]))
+    return [(a, c, b) for a, b, c in moved] if det < 0 else moved
 
 
 def _solid_tris(shape, n, s):
@@ -245,13 +302,19 @@ def extract_nif_collision(nif_path: str) -> Optional[dict]:
     return collision_from_data(read_nif_data(nif_path))
 
 
-def read_nif_data(nif_path: str):
-    """Parse a NIF into a pyffi Data object.
+def read_nif_data(nif_path):
+    """Parse a NIF (a path, its bytes, or an `output_files` archive Member) into a pyffi Data object.
 
     Split out so one parse can feed several analyses (bounds + collision).
     """
     data = NifFormat.Data()
-    with open(nif_path, 'rb') as fh:
+    if isinstance(nif_path, bytes):
+        data.read(io.BytesIO(nif_path))
+        return data
+    if isinstance(nif_path, output_files.Member):
+        data.read(io.BytesIO(output_files.read_member(nif_path)))
+        return data
+    with source_files.open_binary(nif_path) as fh:
         data.read(fh)
     return data
 
@@ -497,8 +560,6 @@ def _body_tris(body, havok_to_game: float = PRIM_TO_GAME):
     Non-pathing layers (clutter, biped ragdolls, triggers) are dropped
     wholesale, and bhkMoppBvTreeShape nesting is unwrapped to the real shape.
     """
-    from asset_convert.collision.cms import decode_cms
-
     try:
         layer = int(body.havok_col_filter.layer)
     except AttributeError:
@@ -521,7 +582,7 @@ def _body_tris(body, havok_to_game: float = PRIM_TO_GAME):
         return []
     try:
         return [tuple(tuple(v * CMS_TO_GAME for v in p) for p in tri)
-                for (_key, tri) in decode_cms(cms_data)]
+                for (_key, tri) in decode_cms_authored(cms_data)]
     except Exception:
         return []
 
@@ -565,6 +626,27 @@ def _body_placements(data):
         except Exception:
             continue
     return out
+
+
+def body_points(body, havok_to_game: float = PRIM_TO_GAME) -> list:
+    """Game-unit points of one rigid body's shape in its OWNING NODE's space
+    (placed by a bhkRigidBodyT's own transform), whatever its layer: the
+    corners of a body that a skeletal mesh's physics asset hangs on that
+    node's bone. [] for a body with no readable shape."""
+    shape = getattr(body, 'shape', None)
+    while shape is not None and type(shape).__name__ == 'bhkMoppBvTreeShape':
+        shape = getattr(shape, 'shape', None)
+    if shape is not None and type(shape).__name__ == 'bhkCompressedMeshShape':
+        try:
+            tris = [tuple(tuple(v * CMS_TO_GAME for v in p) for p in tri)
+                    for (_key, tri) in decode_cms_authored(shape.data)]
+        except Exception:
+            tris = []
+    else:
+        tris = _primitive_tris(shape, scale=havok_to_game)
+    points = [pt for tri in tris for pt in tri]
+    place = _body_transform(body, havok_to_game)
+    return [place(pt) for pt in points] if place else points
 
 
 def _body_transform(body, havok_to_game: float = CMS_TO_GAME):
@@ -755,19 +837,12 @@ def _deserialize(raw: bytes) -> Dict[str, dict]:
 
 
 def _list_nifs(mesh_dir_norm: str):
-    """[(abs_path, rel_key)] for every .nif under *mesh_dir_norm*.
+    """[(path or archive Member, '/'-joined lowercase key)] per .nif, loose or packed.
 
-    rel_key is lowercase with forward slashes, relative to the mesh root — the
-    same key the import pipeline builds via _navm_model_key().
+    See: docs/commentary/asset_convert_bsa.md#archive-only-output
     """
-    out = []
-    for root, _dirs, files in os.walk(mesh_dir_norm):
-        for fname in files:
-            if fname.lower().endswith('.nif'):
-                abs_path = os.path.join(root, fname)
-                rel = os.path.relpath(abs_path, mesh_dir_norm)
-                out.append((abs_path, rel.lower().replace('\\', '/')))
-    return out
+    return [(src, rel.replace('\\', '/')) for rel, src in
+            sorted(output_files.files_under(mesh_dir_norm, '.nif').items())]
 
 
 def scan_mesh_data(mesh_dir: str, collision_cache: str, bounds_cache: str,
@@ -786,7 +861,7 @@ def scan_mesh_data(mesh_dir: str, collision_cache: str, bounds_cache: str,
     See: docs/commentary/tes5_import_pipeline.md#producer-emitted-mesh-entries
     """
     mesh_dir_norm = os.path.normpath(mesh_dir)
-    if not os.path.isdir(mesh_dir_norm):
+    if not output_files.is_dir(mesh_dir_norm):
         print(f"  Mesh scan: mesh dir not found ({mesh_dir}), skipping")
         return 0, 0
 
@@ -847,6 +922,26 @@ def fold_mesh_entries(mesh_dir: str, collision_cache: str, bounds_cache: str,
                        collision_cache, bounds_cache, len(on_disk))
 
 
+def overlay_mesh_caches(base_dir, overlay_dir, dest_dir, drop) -> None:
+    """Write `dest_dir`'s bounds+collision caches: `base_dir`'s without the keys in `drop`, then `overlay_dir`'s
+    (when given).
+
+    See: docs/commentary/tes5_import_navmesh.md#published-cache-is-vanilla
+    """
+    col, bnd = {}, {}
+    for folder in filter(None, (base_dir, overlay_dir)):
+        with open(os.path.join(folder, 'mesh_bounds_cache.json'), encoding='utf-8') as fh:
+            bnd.update((k, tuple(v)) for k, v in json.load(fh).items() if k != _BOUNDS_SCHEMA_KEY)
+        with open(os.path.join(folder, 'collision_cache.bin'), 'rb') as fh:
+            col.update(_deserialize(fh.read()))
+        if folder == base_dir:
+            for key in drop:
+                col.pop(key, None)
+                bnd.pop(key, None)
+    _write_mesh_caches(col, bnd, os.path.join(dest_dir, 'collision_cache.bin'),
+                       os.path.join(dest_dir, 'mesh_bounds_cache.json'), len(bnd))
+
+
 def _write_mesh_caches(col_results, bnd_results, collision_cache,
                        bounds_cache, total) -> None:
     """Report the tallies and write both caches in their shipped formats.
@@ -894,16 +989,16 @@ def _door_model_paths(door_txt: str) -> set:
 
 
 def _closed_door_entry(args):
-    """(cache key, door_closed_geometry result or None) for one ORIGINAL NIF."""
-    path, key = args
+    """(cache key, door_closed_geometry result or None) for one ORIGINAL NIF's (bytes, key)."""
+    blob, key = args
     try:
-        return key, door_closed_geometry(read_nif_data(path))
+        return key, door_closed_geometry(read_nif_data(blob))
     except Exception:
         return key, None
 
 
 def _door_axis_jobs(export_plugin_dir: str) -> list:
-    """(original NIF path, '<ns>/<model>') for every DOOR base that exists.
+    """(original NIF path, '<ns>/<model>') for every DOOR base that exists, in the plugin's tree or one it borrows from.
 
     DOOR.txt is a RECORD file while `meshes` is an ASSET tree; they share a
     folder only in a flat export, so the mesh root resolves via assets_for.
@@ -911,12 +1006,13 @@ def _door_axis_jobs(export_plugin_dir: str) -> list:
     """
     door_txt = os.path.join(export_plugin_dir, 'DOOR.txt')
     root = str(assets_for(export_plugin_dir) / 'meshes')
-    if not os.path.exists(door_txt) or not os.path.isdir(root):
+    if not os.path.exists(door_txt) or not source_files.is_dir(root):
         return []
     jobs = []
+    roots = [root] + borrowed_roots('meshes')
     for mdl in sorted(_door_model_paths(door_txt)):
-        path = os.path.join(root, *mdl.split('/'))
-        if os.path.exists(path):
+        path = next((p for p in (os.path.join(r, *mdl.split('/')) for r in roots) if source_files.exists(p)), None)
+        if path:
             jobs.append((path, current_namespace() + '/' + mdl))
     return jobs
 
@@ -936,8 +1032,9 @@ def scan_door_axes(export_plugin_dir: str, dest: str,
     jobs = _door_axis_jobs(export_plugin_dir)
     out = {}
     if jobs:
+        blobs = [(source_files.read_bytes(path), key) for path, key in jobs]
         with ProcessPoolExecutor(max_workers=workers or worker_count()) as ex:
-            for key, res in ex.map(_closed_door_entry, jobs, chunksize=8):
+            for key, res in ex.map(_closed_door_entry, blobs, chunksize=8):
                 if res is not None:
                     axis, width, cx, cy, zmin = res
                     out[key] = [axis, round(width, 2), round(cx, 2),
@@ -1018,7 +1115,7 @@ def load_collision(cache_path, quiet: bool = False) -> int:
                 print(f"  Collision: could not load cache ({exc})")
     if not loaded:
         return 0
-    _COLLISION, _DIGESTS = merged, {}
+    _COLLISION, _DIGESTS = alias_borrowed(merged), {}
     if not quiet:
         print(f"  Collision: loaded {len(_COLLISION)} entries "
               f"from {loaded} cache(s)")

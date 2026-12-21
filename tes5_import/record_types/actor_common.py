@@ -21,8 +21,8 @@ from ..base.equivalents import ATTRIBUTE_SKILL_MAP, VOICE_TYPE_MAP
 from ..base.race_lookup import tes4_race_edid
 from ..base.conditions import FUNC_GET_IN_FACTION, build_or_chain, needs_origin_gate
 from ..base.text_reader import get_formid_index_offset
-from ..dialogue.morrowind_sidecar import is_tes3_export
-from .actors_falloutnv import aidt_tiers
+from core.plugin_masters import is_tes3_export
+from .actors_falloutnv import aggro_radius, aidt_tiers, assistance
 from .common import (
     get_float,
     get_formid,
@@ -33,8 +33,9 @@ from .common import (
     pack_string_subrecord,
     pack_subrecord,
 )
-from .race_falloutnv import fallout_race_edid
+from .race_falloutnv import fallout_child_race, fallout_race_edid
 from .trainers_morrowind import morrowind_trainers
+from .vendor_chests import mint_chest, own_placements, reset_vendor_chests
 from .vendor_stock_morrowind import claim_stock, owned_stock, plvd_in_cell
 from .world_falloutnv import is_fallout_source
 
@@ -134,13 +135,22 @@ def _load_crime_factions(by_type: dict) -> None:
 
 
 def _load_evil_factions(by_type: dict, master_export: dict) -> None:
-    """Index the raw FormIDs of every Evil FACT, this plugin's and its masters'."""
+    """Index the raw FormIDs of every Evil FACT and every FO3/FNV Track Crime FACT, this plugin's and its masters'."""
     _EVIL_FACTIONS.clear()
+    _TRACK_CRIME_FACTIONS.clear()
     rows = [(r.get('FormID', ''), r) for r in by_type.get('FACT', [])]
     rows += records_of(master_export, 'FACT')
     for key, rec in rows:
         if get_int(rec, 'DATA.Flags') & _FACT_EVIL:
             _EVIL_FACTIONS.add(int(key, 16))
+        if get_int(rec, 'DATA.Flags2') & _FACT_TRACK_CRIME:
+            _TRACK_CRIME_FACTIONS.add(int(key, 16))
+
+
+def _faction_ids(rec: dict) -> list:
+    """The raw FormIDs of the factions this actor belongs to."""
+    return [int(rec.get(f'Faction[{i}].FormID') or '0', 16)
+            for i in range(get_int(rec, 'FactionCount'))]
 
 
 def in_evil_faction(rec: dict) -> bool:
@@ -148,9 +158,18 @@ def in_evil_faction(rec: dict) -> bool:
 
     See: docs/commentary/tes5_import_actors.md#evil-factions
     """
-    factions = [int(rec.get(f'Faction[{i}].FormID') or '0', 16)
-                for i in range(get_int(rec, 'FactionCount'))]
+    factions = _faction_ids(rec)
     return bool(factions) and all(f in _EVIL_FACTIONS for f in factions)
+
+
+def no_crime_victim(rec: dict) -> bool:
+    """No bounty for crimes against it: Evil factions only, or FO3/FNV without Track Crime.
+
+    See: docs/commentary/tes5_import_actors.md#fallout-track-crime
+    """
+    if in_evil_faction(rec):
+        return True
+    return is_fallout_source() and not any(f in _TRACK_CRIME_FACTIONS for f in _faction_ids(rec))
 
 
 def load_faction_player_reactions(by_type: dict, master_export: dict = None) -> None:
@@ -189,8 +208,14 @@ _PREY_FACTIONS = set()
 #: Raw FormIDs of TES4/FO3/FNV factions flagged Evil: crimes against members carry no bounty.
 _EVIL_FACTIONS = set()
 
+#: Raw FormIDs of FO3/FNV factions flagged Track Crime: only their members are crime victims.
+_TRACK_CRIME_FACTIONS = set()
+
 #: TES4/FO3/FNV FACT DATA.Flags Evil.
 _FACT_EVIL = 0x02
+
+#: FO3/FNV FACT DATA.Flags2 Track Crime (xEdit wbDefinitionsFO3 FACT DATA Flags 2).
+_FACT_TRACK_CRIME = 0x01
 
 #: Player's mid-range starting Personality across races/classes.
 _PLAYER_PERSONALITY = 40
@@ -302,8 +327,9 @@ def build_aidt(rec: dict) -> bytes:
     Assistance U8, AggroRadiusBehavior U8, unused U8, then Warn / Warn+Attack /
     Attack U32. Morality and Assistance derive from TES4 Responsibility.
 
-    FO3/FNV stores Aggression and Confidence in the TES5 enums already, so it
-    bypasses the scalar mappings entirely.
+    FO3/FNV stores Aggression, Confidence and Assistance in the TES5 enums
+    already, so it bypasses the scalar mappings entirely, and keeps its aggro
+    radius.
 
     See: docs/commentary/tes5_import_actors.md#aggression-tiers
     """
@@ -315,13 +341,18 @@ def build_aidt(rec: dict) -> bytes:
         tes5_aggr = _aggression_tier(rec, get_int(rec, 'AIDT.Aggression'))
         tes5_conf = confidence_tier(rec)
     tes5_moral = 3 if resp >= 80 else (2 if resp >= 50 else (1 if resp >= 30 else 0))
-    tes5_assist = 1 if resp >= 30 else 0
+    if is_fallout_source():
+        tes5_assist = assistance(rec)
+        behavior, radius = aggro_radius(rec)
+    else:
+        tes5_assist = 1 if resp >= 30 else 0
+        behavior, radius = 0, 0
 
     return struct.pack('<BBBBBB BB III',
                        tes5_aggr, tes5_conf, energy,
                        tes5_moral, _MOOD_NEUTRAL, tes5_assist,
-                       0, 0,
-                       0, 0, 0)
+                       behavior, 0,
+                       radius, radius, radius)
 # ---------------------------------------------------------------------------
 #   Vendor Faction System
 # ---------------------------------------------------------------------------
@@ -353,9 +384,6 @@ _KYWD_VENDOR_NO_SALE = 0x000FF9FB
 
 #: FACT DATA 'Vendor'; vanilla vendor factions set this bit and nothing else.
 _FACT_VENDOR = 0x4000
-
-#: service_bitmask -> shared vendor FACT FormID, for chestless merchants.
-_vendor_faction_cache: dict[int, int] = {}
 
 #: The one faction every merchant joins, so Barter needs a single GetInFaction.
 _merchant_marker_faction_fid = 0
@@ -535,41 +563,33 @@ def _adopted(master_index, signature: bytes, edid: str) -> int:
 
 
 def create_vendor_factions(by_type: dict, writer, master_index=None,
-                           stock: dict = None) -> None:
+                           stock: dict = None, own_index: int = None) -> None:
     """Phase 0c: Pre-scan NPC_/CREA for services and create vendor FACTs + FLSTs.
 
-    A shared per-bitmask faction serves most merchants; a dedicated one serves
-    each merchant whose placed ref links a chest, or who owns Morrowind `stock`
-    (see `owned_stock`). All share one FLST per bitmask. With `master_index`,
-    a keyword list, shared faction or marker faction a master already defines
-    is adopted by EditorID and only the missing ones are created.
+    Each merchant gets a faction of its own; merchants with the same services
+    share one keyword FLST. With `master_index`, an FLST or the marker faction
+    a master defines is adopted by EditorID. With `own_index`, a faction with
+    no authored chest gets a minted one, so no two merchants share stock.
 
     See: docs/commentary/tes5_import_actors.md#vendor-factions
     """
     global _merchant_marker_faction_fid
-    _vendor_faction_cache.clear()
     _merchant_faction_by_npc.clear()
+    reset_vendor_chests()
     _merchant_marker_faction_fid = _adopted(master_index, b'FACT', _MERCHANT_MARKER_EDID)
 
     vendor_actors, unique_services = _collect_vendor_actors(by_type)
     if not unique_services:
         return
 
-    flst_by_svc = _vendor_lists(writer, unique_services, master_index)
-    for svc_mask, flst_fid in flst_by_svc.items():
-        edid = f'TES4VendorFaction_{svc_mask:06X}'
-        _vendor_faction_cache[svc_mask] = (
-            _adopted(master_index, b'FACT', edid)
-            or _write_vendor_faction(writer, edid, flst_fid))
-
-    n_dedicated = _write_merchant_factions(
-        writer, vendor_actors, flst_by_svc, _build_merchant_chest_map(by_type),
-        stock or {})
+    n_merchants = _write_merchant_factions(
+        writer, vendor_actors, _vendor_lists(writer, unique_services, master_index),
+        _build_merchant_chest_map(by_type), stock or {},
+        _chest_minter(writer, by_type, own_index))
     _merchant_marker_faction_fid = (_merchant_marker_faction_fid
                                     or _write_merchant_marker(writer))
 
-    print(f"  Vendor factions: {len(flst_by_svc)} shared service combos, "
-          f"{n_dedicated} chest/stock merchants, merchant marker "
+    print(f"  Vendor factions: {n_merchants} merchants, merchant marker "
           f"{_merchant_marker_faction_fid:08X}")
 
 
@@ -605,32 +625,45 @@ def _vendor_lists(writer, unique_services: set, master_index) -> dict:
     return flst_by_svc
 
 
-def _write_merchant_factions(writer, vendor_actors: list, flst_by_svc: dict,
-                             chest_by_npc: dict, stock: dict) -> int:
-    """Emit a dedicated faction per merchant with a chest or owned stock; return the count.
+def _chest_minter(writer, by_type: dict, own_index):
+    """`chest(faction edid, actor)`: a minted chest under the actor's first own placement, or 0.
 
-    A chest merchant's faction carries VENC; a Morrowind merchant owning stock
-    gets PLVD In Cell (its placement cell) and the stock is re-owned to it.
-
-    See: docs/commentary/tes5_import_actors.md#morrowind-merchant-stock
+    See: docs/commentary/tes5_import_actors.md#vendor-chest
     """
-    n_dedicated = 0
+    places = {} if own_index is None else own_placements(by_type, own_index)
+
+    def chest(edid: str, actor_fid: int) -> int:
+        """The faction's minted chest FormID, or 0 when the actor is not placed here."""
+        placed = places.get(actor_fid)
+        return mint_chest(writer, edid, placed, own_index) if placed else 0
+    return chest
+
+
+def _write_merchant_factions(writer, vendor_actors: list, flst_by_svc: dict,
+                             chest_by_npc: dict, stock: dict, mint) -> int:
+    """Emit each merchant's own vendor faction; return the count.
+
+    Its VENC is the authored merchant chest, else a chest from `mint`. A
+    Morrowind merchant owning stock gets PLVD In Cell (its placement cell) and
+    the stock is re-owned to it; any other trades Near Self.
+
+    See: docs/commentary/tes5_import_actors.md#vendor-chest
+    """
+    count = 0
     for actor_fid, bits in vendor_actors:
-        chest = chest_by_npc.get(actor_fid)
-        owned = stock.get(actor_fid)
         flst_fid = flst_by_svc.get(bits)
-        if not (chest or owned) or not flst_fid:
+        if not flst_fid:
             continue
         edid = f'TES4Merchant_{actor_fid & 0xFFFFFF:06X}'
-        if chest:
-            fact = _write_vendor_faction(writer, edid, flst_fid, chest)
-        else:
-            fact = _write_vendor_faction(writer, edid, flst_fid,
-                                         plvd=plvd_in_cell(owned[0]))
+        owned = stock.get(actor_fid)
+        fact = _write_vendor_faction(
+            writer, edid, flst_fid, chest_by_npc.get(actor_fid) or mint(edid, actor_fid),
+            plvd=plvd_in_cell(owned[0]) if owned else _PLVD_NEAR_SELF)
+        if owned:
             claim_stock(owned[1], fact)
         _merchant_faction_by_npc[actor_fid] = fact
-        n_dedicated += 1
-    return n_dedicated
+        count += 1
+    return count
 
 
 def _write_merchant_marker(writer) -> int:
@@ -650,21 +683,18 @@ def _write_merchant_marker(writer) -> int:
     return fid
 
 
-def get_vendor_faction_fids_for_actor(actor_fid: int, services: int) -> list[int]:
+def get_vendor_faction_fids_for_actor(actor_fid: int) -> list[int]:
     """Vendor FACT FormIDs this actor should belong to (SNAM memberships).
 
-    A chest-backed merchant gets ONLY its dedicated faction (VENC → its own
-    merchant chest), since the engine takes the first vendor faction that
-    qualifies; everyone else gets the shared per-service faction. Every
-    merchant also joins the marker faction the Barter topic gates on.
+    A merchant joins its own vendor faction (the engine takes the first that
+    qualifies) and the marker faction the Barter topic gates on.
 
     See: docs/commentary/tes5_import_actors.md#vendor-faction-needs-plvd
     """
     fids = []
-    dedicated = _merchant_faction_by_npc.get(actor_fid)
-    shared = _vendor_faction_cache.get(_vendor_bits(services), 0)
-    if dedicated or shared:
-        fids.append(dedicated or shared)
+    own = _merchant_faction_by_npc.get(actor_fid)
+    if own:
+        fids.append(own)
     if fids and _merchant_marker_faction_fid:
         fids.append(_merchant_marker_faction_fid)
     return fids
@@ -778,7 +808,7 @@ def _tes3_trainer_params(by_type: dict, tes3_tables):
 
 
 def create_service_records(by_type: dict, writer, ctx, export_dir: str,
-                           tes3_tables=None) -> None:
+                           tes3_tables=None, own_index: int = None) -> None:
     """Phase 0c: the vendor factions, then the trainer faction and CLAS clones.
 
     A plugin that creates its own support records makes all of them; a
@@ -794,7 +824,7 @@ def create_service_records(by_type: dict, writer, ctx, export_dir: str,
     classes = ([] if index is None else
                values_of(master_export, 'CLAS'))
     create_vendor_factions(by_type, writer, index,
-                           owned_stock(by_type, master_export, export_dir))
+                           owned_stock(by_type, master_export, export_dir), own_index)
     params_of = (_tes3_trainer_params(by_type, tes3_tables)
                  if is_tes3_export(export_dir) else _npc_trainer_params)
     create_trainer_records(by_type, writer, index, classes, params_of)
@@ -844,7 +874,8 @@ def _actor_race_edid(rec: dict) -> str:
 def resolve_npc_race(rec: dict):
     """Resolve TES4 race FormID to (race_edid, skyrim_race_fid, gender_str)."""
     race_edid = _actor_race_edid(rec)
-    skyrim_race = RACE_MAP.get(race_edid, DEFAULT_RACE)
+    skyrim_race = (fallout_child_race(get_formid(rec, 'RNAM.Race'))
+                   or RACE_MAP.get(race_edid, DEFAULT_RACE))
     tes4_flags = get_int(rec, 'ACBS.Flags')
     gender = 'Female' if (tes4_flags & 1) else 'Male'
     return race_edid, skyrim_race, gender
@@ -862,6 +893,18 @@ def resolve_actor_voice(rec: dict, gender: str) -> int:
     return (_npc_voice_map.get(get_formid(rec, 'FormID'))
             or VOICE_TYPE_MAP.get((race_edid, gender))
             or VOICE_TYPE_MAP.get(('Imperial', gender), 0))
+
+
+def _relation_reaction(rec: dict, i: int, to_self: bool) -> int:
+    """Relation `i`'s TES5 combat reaction: an export's own `Reaction`, else from its TES4 disposition."""
+    if f'Relation[{i}].Reaction' in rec:
+        return get_int(rec, f'Relation[{i}].Reaction')
+    disp = get_int(rec, f'Relation[{i}].Disposition')
+    if disp <= -50:
+        return _XNAM_ENEMY
+    if disp >= 50:
+        return _XNAM_ALLY if to_self else _XNAM_FRIEND
+    return _XNAM_NEUTRAL
 
 
 def convert_FACT(rec: dict) -> bytes:
@@ -885,14 +928,7 @@ def convert_FACT(rec: dict) -> bytes:
     rc = get_int(rec, 'RelationCount')
     for i in range(rc):
         fid = get_formid(rec, f'Relation[{i}].Faction')
-        disp = get_int(rec, f'Relation[{i}].Disposition')
-        if disp <= -50:
-            reaction = _XNAM_ENEMY
-        elif disp >= 50:
-            reaction = _XNAM_ALLY if fid == self_fid else _XNAM_FRIEND
-        else:
-            reaction = _XNAM_NEUTRAL
-        subs += pack_subrecord('XNAM', struct.pack('<IiI', fid, 0, reaction))
+        subs += pack_subrecord('XNAM', struct.pack('<IiI', fid, 0, _relation_reaction(rec, i, fid == self_fid)))
 
     tes4_flags = get_int(rec, 'DATA.Flags')
     tes5_flags = _T5F_CAN_BE_OWNER

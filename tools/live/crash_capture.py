@@ -66,8 +66,9 @@ def launch_game(out_dir: str, tag: str = 'crash') -> int:
 #: Default capture directory, kept out of the source tree.
 _OUT = os.path.join('temp', 'crash')
 
-#: Commands fed to cdb over stdin: run, then describe the fault it stops on.
+#: Commands fed to cdb over stdin: run, then describe the fault it stops on (an access violation only unhandled).
 _CAPTURE = """sxn eh
+sxd av
 sxe c0000409
 sxe -c ".echo MARKER_FASTFAIL; ~*kb 40" sbo
 .echo MARKER_ARMED
@@ -160,6 +161,20 @@ _SNAPSHOT = """.echo MARKER_THREADS
 .echo MARKER_DUMPED
 qd
 """
+
+
+#: The main thread's stack only, no dump: a cheap look at what a quiet game is doing.
+_MAIN_STACK = "~0 k 40\nqd\n"
+
+#: A SkyrimSE frame in cdb's call-site column.
+_GAME_FRAME_RE = re.compile(r'SkyrimSE\+0x([0-9a-fA-F]+)')
+
+
+def main_thread_rvas(pid) -> list:
+    """The SkyrimSE RVAs on `pid`'s main-thread stack, innermost first (non-invasive)."""
+    out = subprocess.run([_CDB, '-pv', '-p', str(pid)], input=_MAIN_STACK, capture_output=True,
+                         text=True, timeout=120, **POPEN_FLAGS).stdout
+    return [int(m, 16) for m in _GAME_FRAME_RE.findall(out)]
 
 
 def snapshot(pid, out_dir: str = _OUT, tag: str = 'hang') -> str:

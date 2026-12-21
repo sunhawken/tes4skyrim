@@ -24,6 +24,7 @@ from script_convert.command_rows import (
 from script_convert import resolve_name as _resolve_name
 from script_convert import assemble as _assemble
 from script_convert import commands as _commands
+from script_convert import package_tests as _package_tests
 from script_convert.context import ScriptContext
 from script_convert.misc_stats import page_stat_global
 from script_convert.poll_interval import update_interval
@@ -56,11 +57,12 @@ _ACTOR_ONLY_ANY_RE = re.compile(
 
 # See: docs/commentary/script_convert.md#say-line-fallback-duration
 SAY_LINE_SECONDS = 3.0
-# SayLine's start timeout: how long it waits for the engine's OnBegin fragment
-# before declaring the line dropped.  Mirrors SAY_START_WAIT in
-# TES4Polyfill.psc and bounds how long a SayLine call can block, which is what
-# the say-timer pre-charge has to outlast.
+#: SayLine's start timeout for the engine's OnBegin fragment; mirrors SAY_START_WAIT in TES4Polyfill.psc.
 SAY_START_WAIT = 1.5
+#: SayLine's longest wait for its own speaker; mirrors SAY_HOLD in TES4Polyfill.psc.
+SAY_HOLD = 600.0
+#: What a Say's timer holds while SayLine blocks: longer than any SayLine call, so only its return reopens the guard.
+SAY_TIMER_HOLD = SAY_HOLD + SAY_START_WAIT
 
 # The names the expression path treats as COMMANDS even though they are
 # absent from COMMAND_ROWS -- each has a dedicated handler in
@@ -112,6 +114,10 @@ class ScriptConverter:
     force_greet_slots: dict = {}
     #: ForceFlee destination key ('cell|ref', lower) -> (first alias, count), from build_force_flee_slots.
     force_flee_slots: dict = {}
+    #: UseWeapon key -> (first alias, slot count), from use_weapon_command.build_use_weapon_slots.
+    use_weapon_slots: dict = {}
+    #: True for an FO3/FNV source, whose commands lack TES4's limits (SetScale's 0.5-2.0 clamp).
+    fallout_source: bool = False
 
     # script EditorID (lower) -> [(mesg_edid, text, buttons)], from
     # script_convert.message_menus.build_message_plan. Populated once per run
@@ -219,10 +225,9 @@ class ScriptConverter:
         drains it, and any beat an End result adds lands on top, exactly as
         in Oblivion.
 
-        The pre-charge closes this poll's own `T <= 0` guard for the ~2s a
-        SayLine can take (a Say nothing qualifies for waits out its start
-        timeout), so a second poll tick cannot start a duplicate; SayLine also
-        keeps one waiter per speaker.
+        T holds SAY_TIMER_HOLD until SayLine returns, so the `T <= 0` guard of
+        the poll counting T down stays closed however late its passes come.
+        See: docs/commentary/script_convert.md#a-say-holds-its-timer
         """
         m = self._SAY_CALL_RE.match(say_call or '')
         ms = self._SPEAK_AS_CALL_RE.match(say_call or '')
@@ -231,39 +236,22 @@ class ScriptConverter:
             return (f'{target} = {SAY_LINE_SECONDS:g}{delay}\n'
                     f'  {say_call}')
         fallback = self._say_fallback_seconds(say_call)
+        blocks = self._say_may_block()
         if ms:
-            # A speak-as site (see _say_speak_as): the measuring variant waits
-            # for the INFO's Begin fragment the same way SayLine does and
-            # returns the same measured length.
-            pre = SAY_START_WAIT + 0.25
-            fn = 'SpeakAsLine' if self._say_may_block() else 'SpeakAsLineNoWait'
+            fn = 'SpeakAsLine' if blocks else 'SpeakAsLineNoWait'
             call = (f'TES4Polyfill.{fn}({fallback:g}, '
                     f'{ms.group("topic").strip()}, {ms.group("scene").strip()})')
-            if self.sc.var_types.get(target.lower().split('.')[-1]) == 'Int':
-                return (f'{target} = {int(pre + 0.999)}  ; TES4 Say: closed until the line is under way\n'
-                        f'  {target} = Math.Ceiling({call}){delay}')
-            return (f'{target} = {pre:g}  ; TES4 Say: closed until the line is under way\n'
-                    f'  {target} = {call}{delay}')
-        speaker = m.group('recv').strip()
-        topic = m.group('topic').strip()
-        # The pre-charge closes this poll's own `T <= 0` guard for as long as
-        # SayLine can still be BLOCKED, so a second tick cannot re-enter.
-        #
-        # The bound is SayLine's own start timeout (SAY_START_WAIT, 1.5s), NOT
-        # the line length: on a line the engine ACCEPTS it returns after the
-        # measured 0.18s median / 0.84s max (, 76 lines), and on a
-        # DROPPED line it waits the full timeout and returns 0.0.  The old
-        # `min(fallback + 1.0, 2.0)` scaled with the line instead, so a long
-        # line charged 2.0s of closed guard even though SayLine had already
-        # returned -- dead air on the timer of every line in the topic.
-        pre = SAY_START_WAIT + 0.25
-        call_fn = 'SayLine' if self._say_may_block() else 'SayLineNoWait'
-        call = f'TES4Polyfill.{call_fn}({speaker}, {topic}, {fallback:g})'
+        else:
+            fn = 'SayLine' if blocks else 'SayLineNoWait'
+            call = f'TES4Polyfill.{fn}({m.group("recv").strip()}, {m.group("topic").strip()}, {fallback:g})'
+        return self._held_say(target, call, delay)
+
+    def _held_say(self, target: str, call: str, delay: str) -> str:
+        """T set to SAY_TIMER_HOLD, then to `call`'s line length (rounded up for a TES4 `short`)."""
         if self.sc.var_types.get(target.lower().split('.')[-1]) == 'Int':
-            # A TES4 `short` holding a Say length: round UP so the tail survives.
-            return (f'{target} = {int(pre + 0.999)}  ; TES4 Say: closed until the line is under way\n'
+            return (f'{target} = {int(SAY_TIMER_HOLD + 0.999)}  ; TES4 Say: closed until the line is under way\n'
                     f'  {target} = Math.Ceiling({call}){delay}')
-        return (f'{target} = {pre:g}  ; TES4 Say: closed until the line is under way\n'
+        return (f'{target} = {SAY_TIMER_HOLD:g}  ; TES4 Say: closed until the line is under way\n'
                 f'  {target} = {call}{delay}')
 
     def _owning_scripts(self, ref_name: str, *, converted_only: bool = True,
@@ -540,7 +528,7 @@ class ScriptConverter:
         self.sc = ScriptContext(property_refs=dict(prev.property_refs),
                                 scro_aliases=dict(prev.scro_aliases),
                                 quest_delay=prev.quest_delay,
-                                on_book=prev.on_book)
+                                on_book=prev.on_book, on_item=prev.on_item, on_object=prev.on_object)
         return _assemble.build(self, name, source, extends, editor_id)
 
     def convert_fragment(self, source: str, extends: str = 'Quest') -> list[str]:
@@ -878,26 +866,20 @@ class ScriptConverter:
             todo = '  ;TODO' + value.split(';TODO', 1)[1] if ';TODO' in value else ''
             return f'{target}.SetValue({clean}){todo}'
 
-        # `set X.fQuestDelayTime to N` kicks the OWNING quest script's poll.
-        # NEVER RegisterForUpdate here: that is a REPEATING zero-interval
-        # registration -- OnUpdate every frame until something unregisters it
-        # -- and it shipped in 45 scripts.  A single update is the TES4
-        # semantics anyway: the converted OnUpdate re-arms itself, and per the
-        # TES4 CS a delay of 0 means "revert to the DEFAULT 5s cadence".
         if target.endswith('.fQuestDelayTime'):
-            quest_ref = target.rsplit('.', 1)[0]
-            try:
-                fval = float(value.strip())
-            except ValueError:
-                return (f'{quest_ref}.RegisterForSingleUpdate({value.strip()})'
-                        f'  ;fQuestDelayTime')
-            if fval <= 0:
-                return (f'{quest_ref}.RegisterForSingleUpdate(5.0)'
-                        f'  ;fQuestDelayTime = 0 (TES4 default cadence)')
-            return (f'{quest_ref}.RegisterForSingleUpdate({fval:g})'
-                    f'  ;fQuestDelayTime')
-
+            return self._quest_delay_set(target, value, value_node, extends)
         return self._typed_assign(target, value, value_node, extends)
+
+    def _quest_delay_set(self, target: str, value: str, value_node, extends: str) -> str:
+        """`set X.fQuestDelayTime to N`: store N, which X's poll re-arms at, and start X's next pass at that delay.
+
+        A single update, never RegisterForUpdate (a repeating registration).
+        See: docs/commentary/script_convert.md#a-quest-script-keeps-its-delay
+        """
+        quest_ref = target.rsplit('.', 1)[0]
+        kick = f'TES4Polyfill.QuestDelay({value.strip()})'
+        return (self._typed_assign(target, value, value_node, extends)
+                + f'\n  {quest_ref}.RegisterForSingleUpdate({kick})')
 
     def _typed_assign(self, target: str, value: str, value_node,
                       extends: str) -> str:
@@ -1027,11 +1009,8 @@ class ScriptConverter:
                           extends: str):
         """`GetCurrentAIPackage <op> <PACK|type-code>`, or None if not one.
 
-        Delegates to the string path, which owns both halves of this rule --
-        the named-package equality and the numeric type-code expansion over
-        the actor's own AIPackage list.  Reproducing it here would duplicate
-        `_packages_of_type` and its actor resolution; R4 moves the whole rule
-        onto the node instead.
+        A PACK EditorID compares exactly through Actor.GetCurrentPackage(); a type
+        code expands over the actor's own packages (`package_tests`).
         """
         if op not in ('==', '!='):
             return None
@@ -1040,8 +1019,6 @@ class ScriptConverter:
         if actor == 'Self' and extends not in ('Actor',):
             actor = '(Self as Actor)'
 
-        # A PACK EditorID compares exactly: vanilla Papyrus has
-        # Actor.GetCurrentPackage(), so the test converts one-for-one.
         if self.xref and re.match(r'^[A-Za-z_]\w*$', cand)                 and not cand.isdigit():
             fid = self.xref.edid_to_formid.get(cand.lower(), '')
             if fid and self.xref.record_type.get(fid, '') == 'PACK':
@@ -1050,23 +1027,8 @@ class ScriptConverter:
                 self.sc.property_refs[prop] = 'Package'
                 return f'{actor}.GetCurrentPackage() {op} {prop}'
 
-        # A numeric TES4 package TYPE has no Papyrus counterpart -- Skyrim
-        # exposes the package, not its type -- so the test expands over the
-        # actor's OWN packages of that type: `== N` becomes an OR chain of
-        # equalities, `!= N` an AND chain of inequalities.  Resolving the list
-        # needs the actor, which is why an unresolvable one falls through to
-        # the caller's ordinary emission rather than inventing a constant.
         if cand.isdigit():
-            packs = self._packages_of_type(recv, int(cand))
-            if not packs:
-                return None
-            joiner = ' || ' if op == '==' else ' && '
-            terms = []
-            for edid in packs:
-                prop = safe_property_name(edid)
-                self.sc.property_refs[prop] = 'Package'
-                terms.append(f'{actor}.GetCurrentPackage() {op} {prop}')
-            return '(' + joiner.join(terms) + ')' if len(terms) > 1                 else terms[0]
+            return _package_tests.package_type_test(self.sc, self.xref, recv, actor, op, int(cand))
         return None
 
     def emit_string(self, text: str, extends: str) -> str:
@@ -1965,23 +1927,13 @@ class ScriptConverter:
         """
         if not self.xref:
             return None
-        if ref_name and ref_name.lower() not in SELF_NAMES:
+        if ref_name and not _resolve_name.names_self(self.sc, ref_name):
             fids = [self.xref.actor_formid(ref_name)]
         else:
             fids = self.xref.script_owner_actors(self.sc.edid) if self.sc.edid else []
         return self.xref.walk_speed_formula(fids)
 
-    def _packages_of_type(self, ref_name: str, pkg_type: int) -> list:
-        """PACK EditorIDs backing a `GetCurrentAIPackage == <type>` test.
-
-        A named receiver resolves through that record's own AIPackage list; a
-        bare call runs on whatever actor attaches the script being converted,
-        so it resolves through SCRI instead.  Empty when nothing resolves,
-        which leaves the caller on the pre-existing no-op path.
-        """
-        if not self.xref:
-            return []
-        if ref_name and ref_name.lower() not in SELF_NAMES:
+        if ref_name and not _resolve_name.names_self(self.sc, ref_name):
             return self.xref.get_actor_packages_of_type(ref_name, pkg_type)
         if self.sc.edid:
             return self.xref.get_script_owner_packages_of_type(
@@ -2039,12 +1991,10 @@ class ScriptConverter:
         an actor, so the implicit subject is the alias's filled reference.
         """
         if extends == PLAYER_ALIAS_EXTENDS and (
-                not ref_name or ref_name.lower() in SELF_NAMES):
+                not ref_name or _resolve_name.names_self(self.sc, ref_name)):
             return 'GetActorReference()' if actor_func else 'GetReference()'
         if ref_name:
-            ref_low = ref_name.lower()
-            # Self in ActiveMagicEffect/TopicInfo should redirect actor functions
-            if actor_func and ref_low in SELF_NAMES:
+            if actor_func and _resolve_name.names_self(self.sc, ref_name):
                 if extends == 'ActiveMagicEffect':
                     return 'GetTargetActor()'
                 if extends == 'TopicInfo':
@@ -2052,7 +2002,7 @@ class ScriptConverter:
             # Upgrade property type to Actor when used with actor-only functions
             canon = self._convert_ref(ref_name, extends, as_receiver=True)
             if actor_func:
-                if canon == 'akSpeakerRef' or (
+                if canon == 'akSpeakerRef' or canon.lower() in self.sc.object_refs or (
                         self._current_event == 'Fragment'
                         and canon.lower() in self.sc.local_vars):
                     return f'({canon} as Actor)'
@@ -2172,7 +2122,7 @@ class ScriptConverter:
         """
         if not ref_name:
             return self._self_reference(extends)
-        if (ref_name.lower() in SELF_NAMES
+        if (_resolve_name.names_self(self.sc, ref_name)
                 and extends in ('ActiveMagicEffect', 'TopicInfo',
                                 PLAYER_ALIAS_EXTENDS)):
             return self._self_reference(extends)

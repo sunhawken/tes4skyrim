@@ -1,29 +1,34 @@
 """Batch NIF conversion: the worker pool, its progress and its report.
 
-Also owns the PyFFI warning capture, because a converted mesh's warnings are
+Also owns the NIF warning capture, because a converted mesh's warnings are
 only ever read in aggregate at the end of a run: the handler swallows every
-WARNING and ERROR record, and the categoriser turns the pile into per-cause
-counts. PyFFI's INFO progress chatter is not captured.
+WARNING and ERROR record of the 'nif' loggers, and the categoriser turns the
+pile into per-cause counts.
 
 See: docs/commentary/performance.md
-See: docs/commentary/asset_convert_nif.md#pyffi-log-capture
+See: docs/commentary/asset_convert_nif.md#nif-log-capture
 """
 
 import argparse
 import collections as _collections
 import logging as _logging
-import multiprocessing as mp
 import os
+import queue
+import threading
 from pathlib import Path
 
+from asset_convert.collision.collision_original import morroblivion_roots
 from asset_convert.collision.mesh_scan_fragments import set_fragment_dir
 from asset_convert.nif.fixture_plan import FIXTURE_KEY
 from asset_convert.nif.nif_converter import convert_nif
-from asset_convert.game_paths import ascii_dest, current_namespace, set_namespace
+from asset_convert.game_paths import ascii_dest, borrowed_roots, current_namespace, set_namespace
+from asset_convert.sources import source_files
+from asset_convert.sources.source_files import largest_first
 from asset_convert.nif.shaders import (default_normal_texture, SPEC_STRENGTH,
                                        master_texture_roots)
 from core.process_job import join_pool_job
-from core.worker_budget import worker_count
+from core.spawn_guard import init_once_pool
+from core.worker_budget import MemoryGate, memory_batches, worker_count
 
 #: Path segments (case-insensitive) whose NIFs batch conversion never touches.
 SKIP_PATHS = frozenset({
@@ -34,18 +39,19 @@ SKIP_PATHS = frozenset({
 
 #: Pool size for a batch run. See: docs/commentary/performance.md
 WORKER_COUNT = worker_count()
+#: Progress lines per batch (the window's countdown follows them).
+PROGRESS_LINES = 50
+#: A mesh worker's private (commit) MB at 29 workers, measured: 230-260 across Tribunal, Nehrim, FNV (Morrowind 390).
+MESH_WORKER_MB = 260
 
 
 #: Warnings seen so far, reset per file. Each worker process has its own copy.
 worker_warn_log: list = []
 
 
-class _PyFFICapture(_logging.Handler):
-    """Capture PyFFI log messages at WARNING+ without printing them.
-
-    Carries its own level: constructing any PyFFI Toaster lowers the shared
-    'pyffi' logger to INFO, which the handler level overrides.
-    See: docs/commentary/asset_convert_nif.md#pyffi-log-capture
+class _NifLogCapture(_logging.Handler):
+    """Capture NIF log messages at WARNING+ without printing them (the handler carries its own level).
+    See: docs/commentary/asset_convert_nif.md#nif-log-capture
     """
 
     def __init__(self) -> None:
@@ -57,8 +63,8 @@ class _PyFFICapture(_logging.Handler):
         worker_warn_log.append(record.getMessage())
 
 
-def pyffi_capture_init(namespace: str = None, scan_dir: str = None) -> None:
-    """Install silent PyFFI log capture and the parent's asset namespace.
+def nif_log_capture_init(namespace: str = None, scan_dir: str = None) -> None:
+    """Install silent NIF log capture and the parent's asset namespace.
 
     Called as a multiprocessing.Pool initializer (once per worker) and
     directly before single-worker processing. The worker joins the parent's
@@ -76,11 +82,11 @@ def pyffi_capture_init(namespace: str = None, scan_dir: str = None) -> None:
 
     global worker_warn_log
     worker_warn_log = []
-    pyffi_log = _logging.getLogger('pyffi')
-    pyffi_log.propagate = False
-    pyffi_log.setLevel(_logging.WARNING)
-    pyffi_log.handlers = []
-    pyffi_log.addHandler(_PyFFICapture())
+    nif_log = _logging.getLogger('nif')
+    nif_log.propagate = False
+    nif_log.setLevel(_logging.WARNING)
+    nif_log.handlers = []
+    nif_log.addHandler(_NifLogCapture())
 
 
 _WARN_CATEGORIES = {
@@ -116,8 +122,8 @@ _WARN_CATEGORIES = {
 }
 
 
-def _categorize_pyffi_warnings(messages: list) -> dict:
-    """Convert raw PyFFI WARNING messages to a {category: count} dict.
+def _categorize_warnings(messages: list) -> dict:
+    """Convert raw NIF WARNING messages to a {category: count} dict.
 
     Unrecognised messages are grouped by their leading word, typically the NIF
     block type, so the summary breaks down rather than showing one 'other'.
@@ -154,6 +160,16 @@ def _empty_batch_stats(total):
     }
 
 
+def _named_by_records(wearable_plan) -> set:
+    """Mesh keys a placed fixture or a worn item names, which SKIP_PATHS spares.
+
+    See: docs/commentary/asset_convert_nif.md#skip-paths-fixtures
+    """
+    plan = wearable_plan or {}
+    worn = {k for k in plan if isinstance(k, str) and not k.startswith('*')}
+    return worn | set(plan.get(FIXTURE_KEY, ()))
+
+
 def _collect_nifs(mesh_path, subdir_filter, fixtures=()):
     """(files to convert, how many the filters dropped).
 
@@ -168,8 +184,9 @@ def _collect_nifs(mesh_path, subdir_filter, fixtures=()):
                 for s in subdir_filter]
                if subdir_filter is not None else None)
     keep, skipped = [], 0
-    for nf in mesh_path.rglob('*.nif', case_sensitive=False):
-        parts = tuple(p.lower() for p in nf.relative_to(mesh_path).parts)
+    for rel in sorted(source_files.files_under(mesh_path, '.nif')):
+        nf = mesh_path / rel.replace('\\', '/')
+        parts = tuple(rel.lower().split('\\'))
         if (any(seg in parts for seg in SKIP_PATHS)
                 and '/'.join(parts) not in fixtures):
             skipped += 1
@@ -235,29 +252,65 @@ def _run_batch(work_args, stats, skipped_list, mesh_path, workers,
         if done % every == 0 or done == total:
             _progress(stats, mesh_path, nif_str, done, total)
 
+    every = max(1, total // PROGRESS_LINES)
+    done = 0
+    for size, batch in memory_batches(work_args, workers, MESH_WORKER_MB):
+        for status, nif_str, payload in batch_results(batch, size, scan_dir):
+            done += 1
+            handle(done, status, nif_str, payload, every)
+
+
+def batch_results(batch, size, scan_dir, worker=None):
+    """Each `worker` result (default `_batch_worker`) of one batch, in finishing order: from a gated pool of
+    `size`, or serially when `size` is 1. A worker process that dies raises BrokenProcessPool.
+
+    See: docs/commentary/asset_convert_nif_core.md#dead-worker-hangs-pool
+    """
+    worker = worker or _batch_worker
     ns = current_namespace()
-    if workers > 1:
-        with mp.Pool(processes=workers,
-                     initializer=pyffi_capture_init,
-                     initargs=(ns, scan_dir)) as pool:
-            for done, (status, nif_str, payload) in enumerate(
-                    pool.imap_unordered(_batch_worker, work_args), 1):
-                handle(done, status, nif_str, payload, 500)
+    if size <= 1:
+        nif_log_capture_init(ns, scan_dir)
+        yield from map(worker, batch)
         return
-    pyffi_capture_init(ns, scan_dir)
-    for done, args in enumerate(work_args, 1):
-        status, nif_str, payload = _batch_worker(args)
-        handle(done, status, nif_str, payload, 200)
+    gate = MemoryGate(batch)
+    finished = queue.Queue()
+    with init_once_pool(size, nif_log_capture_init, (ns, scan_dir)) as pool:
+        threading.Thread(target=_feed, args=(pool, worker, gate, finished), daemon=True).start()
+        yield from _collect(gate, finished)
+
+
+def _feed(pool, worker, gate, finished) -> None:
+    """Submit each task `gate` releases; each future lands on `finished` when done, then the submitted count."""
+    count = 0
+    try:
+        for task in gate:
+            pool.submit(worker, task).add_done_callback(finished.put)
+            count += 1
+    finally:
+        finished.put(count)
+
+
+def _collect(gate, finished):
+    """Each finished future's result until every submitted task has one; a failed future raises."""
+    total, got = None, 0
+    while total is None or got < total:
+        item = finished.get()
+        if isinstance(item, int):
+            total = item
+            continue
+        got += 1
+        gate.done()
+        yield item.result()
 
 
 def _report_warnings(stats):
-    """Summarise the pyffi warnings the capture handler swallowed."""
+    """Summarise the NIF warnings the capture handler swallowed."""
     if not stats['warn_counts']:
         return
     total_suppressed = sum(stats['warn_counts'].values())
     top = sorted(stats['warn_counts'].items(), key=lambda x: -x[1])[:30]
     shown = sum(c for _, c in top)
-    print(f'\nPyFFI warnings suppressed ({total_suppressed} total):')
+    print(f'\nNIF warnings suppressed ({total_suppressed} total):')
     for cat, cnt in top:
         print(f'  {cat}: {cnt}')
     if shown < total_suppressed:
@@ -331,7 +384,7 @@ def _report_batch(stats, skipped_list, total, parallax):
           f'{total} total')
     if skipped_list:
         print(f'\nFailed/Skipped ({len(skipped_list)}) -- '
-              f'RD=read fail, WR=write fail, EXC=exception:')
+              f'RD=read fail, WR=write fail, EXC=exception, EMPTY=empty source, VER=no supported game writes it:')
         for rel, reason in sorted(skipped_list):
             print(f'  [{reason}] {rel}')
     _report_warnings(stats)
@@ -346,26 +399,27 @@ def _report_batch(stats, skipped_list, total, parallax):
 
 def batch_convert(mesh_dir, output_dir, *, fix_textures=True,
                   remap_skeleton=None, subdir_filter=None, wearable_plan=None,
-                  parallax=False, textures_only=False, scan_dir=None):
+                  parallax=False, textures_only=False, scan_dir=None, extra_textures=()):
     """Convert every NIF under mesh_dir into output_dir; return run stats.
 
     Skip reasons are VER (unsupported version), RD (read failure) and WR
     (write failure). subdir_filter names root subfolders to include;
     wearable_plan says which _0/_1/plain variants each armor mesh needs;
     parallax carries Oblivion's height field across; textures_only analyses
-    every mesh and emits none.
+    every mesh and emits none. `extra_textures` are texture trees searched
+    first, for a mesh tree that sits outside its plugin's export.
     See: docs/commentary/performance.md#parallelism-rules
     """
     mesh_path = Path(mesh_dir)
     out_base = Path(output_dir)
     nif_files, skipped_by_path = _collect_nifs(
-        mesh_path, subdir_filter, (wearable_plan or {}).get(FIXTURE_KEY, ()))
+        mesh_path, subdir_filter, _named_by_records(wearable_plan))
     total = len(nif_files)
     stats = _empty_batch_stats(total)
     skipped_list = []
 
     workers = WORKER_COUNT
-    tex_fallback = master_texture_roots(mesh_dir)
+    tex_fallback = tuple(extra_textures) + tuple(master_texture_roots(mesh_dir)) + tuple(borrowed_roots('textures'))
     print(f'Found {total} NIF files in {mesh_dir} (workers={workers})')
     if tex_fallback:
         names = ', '.join(os.path.basename(os.path.dirname(r))
@@ -378,6 +432,8 @@ def batch_convert(mesh_dir, output_dir, *, fix_textures=True,
     if total == 0:
         return stats
 
+    source_files.warm([mesh_path, *tex_fallback, *morroblivion_roots()])
+    nif_files = largest_first(nif_files)
     work_args = [
         (str(nif_file), str(ascii_dest(out_base, nif_file.relative_to(mesh_path))),
          fix_textures, remap_skeleton, str(mesh_path), wearable_plan,
@@ -403,7 +459,7 @@ def _batch_worker(args):
                         wearable_plan=wearable_plan, parallax=parallax,
                         textures_only=textures_only,
                         tex_fallback=tex_fallback)
-        r['warn_counts'] = _categorize_pyffi_warnings(worker_warn_log)
+        r['warn_counts'] = _categorize_warnings(worker_warn_log)
         return ('ok', nif_str, r)
     except Exception as e:
         return ('error', nif_str, str(e))
@@ -417,7 +473,7 @@ if __name__ == '__main__':
     parser.add_argument('--no-fix-textures', action='store_true')
     a = parser.parse_args()
 
-    if Path(a.src).is_dir():
+    if source_files.is_dir(a.src):
         batch_convert(a.src, a.dst, fix_textures=not a.no_fix_textures)
     else:
         r = convert_nif(a.src, a.dst, fix_textures=not a.no_fix_textures)

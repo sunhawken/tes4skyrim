@@ -14,6 +14,7 @@ from script_convert.constants import ACTOR_VALUE_MAP
 from script_convert.constants_falloutnv import (FALLOUT_COMMAND_ALIASES,
                                                 FALLOUT_COMMAND_ROWS,
                                                 FALLOUT_HANDLED_COMMANDS)
+from tes5_import.base.owned_records import TALKED_TO_PC_FACTION
 
 # --------------------------------------------------------------------------
 # The row type and its lookups
@@ -89,9 +90,9 @@ class Cmd:
 
 #: See: docs/commentary/script_convert.md#command-rows
 COMMAND_ROWS = {
-    #: Int for TES4's 0/1 tests; TESRuntime answers the variable from the mesh's own animation sequences.
+    #: Int for TES4's 0/1 tests; TESRuntime answers from the mesh's sequences, only the named group's when given.
     'isanimplaying': Cmd(
-        '({ref}.GetAnimationVariableBool("TES4IsAnimPlaying") as Int)', OBJREF),
+        '({ref}.GetAnimationVariableBool("TES4IsAnimPlaying{s0}") as Int)', OBJREF, defaults={0: ''}),
 
     #: GetArmorRating -> DamageResist actor value (what armor rating feeds).
     'getarmorrating': Cmd('{ref}.GetActorValue("DamageResist")', ACTOR, flags='actor_only'),
@@ -256,24 +257,24 @@ COMMAND_ROWS = {
     'closedoor': Cmd('{ref}.SetOpen(false)', SELF),
     'getsize': Cmd('{ref}.GetScale()', SELF),
     #: ResetHealth: TES4 ResetHealth -> RestoreActorValue("Health", 9999)
-    'resethealth': Cmd('{ref}.RestoreActorValue("Health", 9999)', AV, flags='actor_only branch_only'),
+    'resethealth': Cmd('{ref}.RestoreActorValue("Health", 9999)', ACTOR, flags='actor_only branch_only'),
     #: Skyrim takes no args, so the TES4 package argument is dropped.
-    'evaluatepackage': Cmd('{ref}.EvaluatePackage()', AV, flags='actor_arg actor_only zero_arg'),
-    'evp': Cmd('{ref}.EvaluatePackage()', AV, flags='actor_arg actor_only'),
-    'addscriptpackage': Cmd('{ref}.EvaluatePackage()', AV, flags='actor_only drop_args'),
-    'removescriptpackage': Cmd('{ref}.EvaluatePackage()', AV, flags='actor_only drop_args'),
-    'stopwaiting': Cmd('{ref}.EvaluatePackage()', AV, flags='actor_only'),
+    'evaluatepackage': Cmd('{ref}.EvaluatePackage()', ACTOR, flags='actor_arg actor_only zero_arg'),
+    'evp': Cmd('{ref}.EvaluatePackage()', ACTOR, flags='actor_arg actor_only'),
+    'addscriptpackage': Cmd('{ref}.EvaluatePackage()', ACTOR, flags='actor_only drop_args'),
+    'removescriptpackage': Cmd('{ref}.EvaluatePackage()', ACTOR, flags='actor_only drop_args'),
+    'stopwaiting': Cmd('{ref}.EvaluatePackage()', ACTOR, flags='actor_only'),
     #: ClearLookAt / StopLook: Skyrim version takes no args (drop TES4 target arg)
-    'clearlookat': Cmd('{ref}.ClearLookAt()', AV, flags='actor_only'),
-    'stoplook': Cmd('{ref}.ClearLookAt()', AV, flags='actor_only zero_arg'),
-    'stoplooking': Cmd('{ref}.ClearLookAt()', AV, flags='actor_only'),
+    'clearlookat': Cmd('{ref}.ClearLookAt()', ACTOR, flags='actor_only'),
+    'stoplook': Cmd('{ref}.ClearLookAt()', ACTOR, flags='actor_only zero_arg'),
+    'stoplooking': Cmd('{ref}.ClearLookAt()', ACTOR, flags='actor_only'),
     #: GetEquippedItemType: Skyrim requires hand param (0=left, 1=right)
-    'getweaponanimtype': Cmd('{ref}.GetEquippedItemType(1)', AV, flags='actor_only zero_arg'),
+    'getweaponanimtype': Cmd('{ref}.GetEquippedItemType(1)', ACTOR, flags='actor_only zero_arg'),
     'getequippeditemtype': Cmd('{ref}.GetEquippedItemType(1)', AV, flags='branch_only'),
     #: IsRidingHorse: Actor.IsOnMount() in Skyrim
     'isridinghorse': Cmd('{ref}.IsOnMount()', AV, flags='cmp_bool'),
     #: GetRace: ref.GetRace() -> ref.GetRace()
-    'getrace': Cmd('{ref}.GetRace()', AV, flags='actor_only'),
+    'getrace': Cmd('{ref}.GetRace()', ACTOR, flags='actor_only'),
     #: IsInInterior: ref.IsInInterior -> ref.GetParentCell().IsInterior()
     'isininterior': Cmd('{ref}.GetParentCell().IsInterior()', AV, flags='bare_bool cmp_bool objref_self'),
     #: GetContainer: item.GetContainer -> item.GetContainer()
@@ -372,7 +373,9 @@ COMMAND_ROWS = {
     'getplayerhaslastriddenhorse': Cmd(note='{f} has no Skyrim equivalent', flags='bare_bool zero_arg'),
     'getrestrained': Cmd(note='GetRestrained', flags='zero_arg'),
     'getstartingpos': Cmd(note='{f}'),
-    'gettalkedtopc': Cmd(note='GetTalkedToPC', flags='cmp_bool zero_arg'),
+    #: See: docs/commentary/tes_runtime_dialogue.md#talked-to-the-player
+    'gettalkedtopc': Cmd(f'{{ref}}.IsInFaction({TALKED_TO_PC_FACTION})', ACTOR,
+                         self_type=(TALKED_TO_PC_FACTION, 'Faction'), flags='actor_only bare_bool cmp_bool zero_arg'),
     'gettalkedtopcp': Cmd(note='GetTalkedToPC'),
     'gettype': Cmd(note='{f} has no Papyrus equivalent (read as 0)'),
     'getweaponskilltype': Cmd(note='{f} has no Papyrus equivalent (read as 0)'),
@@ -405,8 +408,9 @@ COMMAND_ROWS = {
     'offerhorse': Cmd(note='{f}'),
     'opencurrentcontainer': Cmd(note='{f}'),
     'pcb': Cmd(note='{f}'),
-    'playbink': Cmd('Game.PlayBink({a0}, false, {?11}, false, true)',
-                    arms=('true', 'false'), defaults={1: '0'}),
+    #: PlayBink file [skippable 0] [pause audio 1] [fade 1] [borders 1]. See: docs/commentary/script_convert.md#playbink-flags
+    'playbink': Cmd('Game.PlayBink({a0}, {?11}, {?21}, false, {?41})',
+                    arms=('true', 'false'), defaults={1: '0', 2: '1', 4: '1'}),
     'purgecellbuffers': Cmd(note='{f}'),
     'refreshtopiclist': Cmd(note='{f}'),
     'removeflames': Cmd(note='{f} has no Skyrim equivalent', flags='zero_arg'),
@@ -532,8 +536,12 @@ COMMAND_ROWS = {
     #: --- Items / Inventory ---
     'additem': Cmd('AddItem', MAP, flags='actor_only objref_shared'),
     'removeitem': Cmd('RemoveItem', MAP, flags='actor_only objref_shared'),
-    'getitemcount': Cmd('GetItemCount', MAP, flags='actor_only objref_self objref_shared'),
-    'equipitem': Cmd('EquipItem', MAP, flags='actor_only'),
+    #: Counts an untouched inventory. See: docs/commentary/script_convert.md#getitemcount-untouched-inventory
+    'getitemcount': Cmd('TES4Polyfill.GetItemCount({ref}, {a0})', OBJREF,
+                        flags='actor_only objref_self objref_shared'),
+    #: Never adds a missing item, as Oblivion's. See: docs/commentary/script_convert.md#equipitem-never-adds
+    'equipitem': Cmd('TES4Polyfill.EquipOwned({ref}, {p0}, {b1})', ACTOR, types={0: 'Form'}, defaults={1: '0'},
+                     flags='actor_arg'),
     'unequipitem': Cmd('UnequipItem', MAP, flags='actor_only'),
     'getnumitems': Cmd('GetNumItems', MAP),
     'getinventoryobject': Cmd('GetNthForm', MAP),
@@ -560,7 +568,7 @@ COMMAND_ROWS = {
     'isenabled': Cmd('IsEnabled', MAP, flags='bare_bool cmp_bool'),
     'activate': Cmd('Activate', MAP, flags='objref_self'),
     'delete': Cmd('Delete', MAP, flags='objref_self'),
-    'markfordelete': Cmd('Delete', MAP, flags='zero_arg'),
+    'markfordelete': Cmd('Delete', MAP, flags='objref_self zero_arg'),
     'placeatme': Cmd('PlaceAtMe', MAP, flags='actor_only objref_shared'),
     #: Native SetDestroyed (4300/0x10CC) has NO reader, so the polyfill mirrors every write into TES4DestroyedRefs.
 
@@ -650,11 +658,14 @@ COMMAND_ROWS = {
     'removeitemns': Cmd('RemoveItem', MAP),
     'addspellns': Cmd('AddSpell', MAP),
     'removespellns': Cmd('RemoveSpell', MAP),
-    'equipitemsilent': Cmd('EquipItem', MAP),
-    'equipitemns': Cmd('EquipItem', MAP),
+    'equipitemsilent': Cmd('TES4Polyfill.EquipOwned({ref}, {p0}, {b1}, True)', ACTOR, types={0: 'Form'},
+                          defaults={1: '0'}, flags='actor_arg'),
+    'equipitemns': Cmd('TES4Polyfill.EquipOwned({ref}, {p0}, {b1}, True)', ACTOR, types={0: 'Form'},
+                      defaults={1: '0'}, flags='actor_arg'),
     'unequipitemns': Cmd('UnequipItem', MAP),
     #: abSilent on the same native. See: docs/commentary/script_convert.md#argument-that-looks-ignorable
-    'equipitem2ns': Cmd('EquipItem', MAP),
+    'equipitem2ns': Cmd('TES4Polyfill.EquipOwned({ref}, {p0}, {b1}, True)', ACTOR, types={0: 'Form'},
+                       defaults={1: '0'}, flags='actor_arg'),
     'unequipitem2': Cmd('UnequipItem', MAP),
     'unequipitem2ns': Cmd('UnequipItem', MAP),
     'unequipitemsilent': Cmd('UnequipItem', MAP),
@@ -671,7 +682,8 @@ COMMAND_ROWS = {
     #: See: docs/commentary/script_convert.md#equivalent-in-a-different-subsystem
     'ismodloaded': Cmd('TES4Polyfill.IsModLoaded', MAP, bare=True),
     #: See: docs/commentary/script_convert.md#zero-arg-reads-need-function-map
-    'equipitem2': Cmd('EquipItem', MAP),
+    'equipitem2': Cmd('TES4Polyfill.EquipOwned({ref}, {p0}, {b1})', ACTOR, types={0: 'Form'}, defaults={1: '0'},
+                      flags='actor_arg'),
     #: See: docs/commentary/script_convert.md#receiver-and-argument-not-interchangeable
     'isplugininstalled': Cmd('TES4Polyfill.IsPluginInstalled', MAP, bare=True),
     #: Debug.Trace is Papyrus's own log write, the same capability.
@@ -705,10 +717,12 @@ COMMAND_ROWS = {
     #: --- Misc ---
     'getparentref': Cmd('GetLinkedRef', MAP, flags='objref_self zero_arg'),
     'lock': Cmd('Lock', MAP, flags='objref_self'),
-    'getlocked': Cmd('IsLocked', MAP, flags='bare_bool cmp_bool objref_self zero_arg'),
+    #: Fallout's 0 / 1 / 2. See: docs/commentary/script_convert.md#a-bool-against-another-number
+    'getlocked': Cmd('TES4Polyfill.GetLocked({ref})', OBJREF, flags='zero_arg'),
     'getlocklevel': Cmd('GetLockLevel', MAP, flags='objref_self zero_arg'),
     'setownership': Cmd('SetActorOwner', MAP), # handled by special handler above
-    'setscale': Cmd('SetScale', MAP, flags='actor_only objref_shared'),
+    #: Oblivion.exe clamps SetScale to 0.5..2.0; FO3/FNV do not. See: docs/commentary/script_convert.md#setscale-is-clamped
+    'setscale': Cmd('{ref}.SetScale({scale_limit}({f0}))', flags='actor_only objref_shared'),
     'getscale': Cmd('GetScale', MAP, flags='actor_only objref_shared zero_arg'),
     'say': Cmd('Say', MAP, flags='actor_only objref_shared'),
     'setfactionreaction': Cmd('SetReaction', MAP, bare=True),
